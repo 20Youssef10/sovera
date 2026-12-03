@@ -97,7 +97,7 @@ enum Incremental {
     Sha256(Sha256),
     Sha1(Sha1),
     Md5(Md5),
-    Blake3(Blake3Hasher),
+    Blake3(Box<Blake3Hasher>),
 }
 
 impl Incremental {
@@ -107,7 +107,7 @@ impl Incremental {
             Algorithm::Sha256 => Self::Sha256(Sha256::new()),
             Algorithm::Sha1 => Self::Sha1(Sha1::new()),
             Algorithm::Md5 => Self::Md5(Md5::new()),
-            Algorithm::Blake3 => Self::Blake3(Blake3Hasher::new()),
+            Algorithm::Blake3 => Self::Blake3(Box::new(Blake3Hasher::new())),
         }
     }
 

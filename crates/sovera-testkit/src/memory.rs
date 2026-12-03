@@ -413,10 +413,7 @@ impl VfsBackend for MemoryVfs {
         if entry.kind != EntryKind::File {
             return Err(VfsError::Io(format!("{path}: not a regular file")));
         }
-        let content = match self.content(path.as_str()) {
-            Some(bytes) => bytes,
-            None => Vec::new(),
-        };
+        let content = self.content(path.as_str()).unwrap_or_default();
         Ok(Box::new(Cursor::new(content)))
     }
 

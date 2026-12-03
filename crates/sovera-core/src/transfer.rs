@@ -139,9 +139,16 @@ impl TransferManager {
             let backend = Arc::clone(&self.backend);
             let semaphore = Arc::clone(&semaphore);
             let cancelled = Arc::clone(&self.cancelled);
+            let task_sender = sender.clone();
             tasks.spawn(async move {
                 let _ = copy_one(
-                    &backend, &semaphore, &cancelled, &src, &dst, policy, &sender,
+                    &backend,
+                    &semaphore,
+                    &cancelled,
+                    &src,
+                    &dst,
+                    policy,
+                    &task_sender,
                 )
                 .await;
             });

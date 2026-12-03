@@ -201,7 +201,7 @@ where
         .rename(&second_source, &occupied)
         .await
         .map_err(|error| format!("rename({second_source}, {occupied}): {error}"))?;
-    if read_all(backend, &occupied).await? != &b"replacement"[..] {
+    if read_all(backend, &occupied).await? != b"replacement"[..] {
         return Err("rename did not replace the occupied destination".to_string());
     }
     Ok(())
@@ -253,7 +253,7 @@ where
     if copied != 0 {
         return Err(format!("copy_file(Skip) returned {copied}, expected 0"));
     }
-    if read_all(backend, &target).await? != &b"keep"[..] {
+    if read_all(backend, &target).await? != b"keep"[..] {
         return Err(format!("copy_file(Skip) modified {target}"));
     }
     Ok(())
@@ -281,7 +281,7 @@ where
                 content.len()
             ));
         }
-        if read_all(backend, &target).await? != &b"original"[..] {
+        if read_all(backend, &target).await? != b"original"[..] {
             return Err(format!("copy_file(Rename) modified {target}"));
         }
         let numbered = child(work, &format!("wc-numbered ({number}).txt"))?;
