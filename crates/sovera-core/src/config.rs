@@ -101,10 +101,11 @@ impl Config {
     /// or the file cannot be written, and [`ConfigError::Toml`] when the
     /// document cannot be serialised.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| ConfigError::Io(err.to_string()))?;
-            }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|err| ConfigError::Io(err.to_string()))?;
         }
         let text =
             toml::to_string_pretty(self).map_err(|err| ConfigError::Toml(err.to_string()))?;

@@ -105,10 +105,11 @@ impl Store {
     /// and [`StoreError::Sql`] when the file cannot be opened or the schema
     /// cannot be applied.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| StoreError::Io(err.to_string()))?;
-            }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|err| StoreError::Io(err.to_string()))?;
         }
         let conn = Connection::open(path).map_err(sql)?;
         Self::from_connection(conn)
