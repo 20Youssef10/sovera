@@ -169,7 +169,6 @@ impl VfsBackend for LocalBackend {
         policy: ConflictPolicy,
     ) -> Result<u64, VfsError> {
         let source = local_path(from)?;
-        let destination = local_path(to)?;
         let source_entry = self.metadata(from).await?;
         if source_entry.kind != EntryKind::File {
             return Err(VfsError::Io(format!("{from}: not a regular file")));

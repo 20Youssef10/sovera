@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write as _;
+use std::hash::Hasher as _;
 
 use blake3::Hasher as Blake3Hasher;
 use md5::Md5;
@@ -113,14 +113,16 @@ impl Incremental {
     fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Xxh3(hasher) => {
-                // Xxh3's `Write` impl is infallible; the result is intentionally
-                // ignored so hashing stays total for an in-memory hasher.
-                let _ = hasher.write(bytes);
+                // Xxh3 implements std::hash::Hasher; `write` is infallible and
+                // keeps hashing total for an in-memory hasher.
+                hasher.write(bytes);
             }
             Self::Sha256(hasher) => hasher.update(bytes),
             Self::Sha1(hasher) => hasher.update(bytes),
             Self::Md5(hasher) => hasher.update(bytes),
-            Self::Blake3(hasher) => hasher.update(bytes),
+            Self::Blake3(hasher) => {
+                hasher.update(bytes);
+            }
         }
     }
 
