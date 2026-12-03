@@ -56,14 +56,17 @@ jobs:
 
       # Deliberately no --all-features: gui/app exposes an optional Slint
       # feature that pulls in native GUI toolchains and must stay off here.
+      # gui/app is excluded: its i-slint-backend-testing dev-dependency pulls
+      # Slint/fontconfig into every host build, and the GUI is fully built by
+      # the gui-spike job (which installs the native headers).
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude sovera-gui --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --locked
+        run: cargo test --workspace --exclude sovera-gui --all-targets --locked
 
       - name: Doc tests
-        run: cargo test --workspace --doc --locked
+        run: cargo test --workspace --exclude sovera-gui --doc --locked
 
   # End-to-end proof that the walking slice actually walks: builds the binary,
   # asserts the JSON contract, and pins the documented exit code.

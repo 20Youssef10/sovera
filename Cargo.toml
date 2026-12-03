@@ -33,8 +33,6 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/20Youssef10/sovera"
-homepage = "https://github.com/20Youssef10/sovera"
-authors = ["SOVERA contributors"]
 
 [workspace.dependencies]
 async-trait = "0.1"
