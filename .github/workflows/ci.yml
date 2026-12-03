@@ -30,12 +30,11 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - windows-latest
-          # macos-15-intel, not macos-13: GitHub retired the macos-13 image on
-          # 2025-12-04 and jobs naming it now fail. This label is the official
-          # x86_64 macOS replacement (supported until ~Aug 2027), so the Intel
-          # leg is still covered.
+          # x86_64 macOS via macos-15-intel (macos-13 was retired 2025-12-04).
+          # Apple Silicon (aarch64-apple-darwin) is covered by a cross-check
+          # step in this leg: the arm64 macOS hosted runners were repeatedly
+          # queue-cancelled with no runner assigned in December 2026.
           - macos-15-intel
-          - macos-latest
           - windows-11-arm
     steps:
       - name: Checkout
@@ -67,6 +66,12 @@ jobs:
 
       - name: Doc tests
         run: cargo test --workspace --exclude sovera-gui --doc --locked
+
+      - name: Apple Silicon cross-check (Intel macOS host)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --workspace --exclude sovera-gui --target aarch64-apple-darwin --locked
 
   # End-to-end proof that the walking slice actually walks: builds the binary,
   # asserts the JSON contract, and pins the documented exit code.
