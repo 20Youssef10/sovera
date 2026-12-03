@@ -189,7 +189,7 @@ where
         }
         Ok(_) => return Err(format!("metadata({source}) succeeded after rename")),
     }
-    if read_all(backend, &target).await? != &b"moved"[..] {
+    if read_all(backend, &target).await? != b"moved"[..] {
         return Err(format!("rename({source}, {target}) lost the file content"));
     }
 
@@ -202,7 +202,7 @@ where
         .await
         .map_err(|error| format!("rename({second_source}, {occupied}): {error}"))?;
     if read_all(backend, &occupied).await? != &b"replacement"[..] {
-        return Err(format!("rename did not replace the occupied destination"));
+        return Err("rename did not replace the occupied destination".to_string());
     }
     Ok(())
 }

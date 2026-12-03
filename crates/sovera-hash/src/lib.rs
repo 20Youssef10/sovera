@@ -92,7 +92,8 @@ pub enum HashError {
 }
 
 enum Incremental {
-    Xxh3(Xxh3),
+    // Boxed: Xxh3's state is ~576 bytes, far larger than the other variants.
+    Xxh3(Box<Xxh3>),
     Sha256(Sha256),
     Sha1(Sha1),
     Md5(Md5),
@@ -102,7 +103,7 @@ enum Incremental {
 impl Incremental {
     fn new(algorithm: Algorithm) -> Self {
         match algorithm {
-            Algorithm::Xxh3 => Self::Xxh3(Xxh3::new()),
+            Algorithm::Xxh3 => Self::Xxh3(Box::new(Xxh3::new())),
             Algorithm::Sha256 => Self::Sha256(Sha256::new()),
             Algorithm::Sha1 => Self::Sha1(Sha1::new()),
             Algorithm::Md5 => Self::Md5(Md5::new()),

@@ -316,7 +316,7 @@ async fn grep_file(
     max_file_bytes: u64,
 ) -> Result<Vec<ContentMatch>, VfsError> {
     let reader = backend.open_read(path).await?;
-    let mut reader = BufReader::new(reader);
+    let reader = BufReader::new(reader);
 
     // Reading at most max+1 bytes both detects an understated size and caps
     // memory even when a single line is enormous.
@@ -346,7 +346,7 @@ async fn grep_file(
     let mut results = Vec::new();
     for (index, raw_line) in lines.into_iter().enumerate() {
         let decoded = String::from_utf8_lossy(raw_line);
-        let text = decoded.trim_end_matches(|character| character == '\r');
+        let text = decoded.trim_end_matches('\r');
         for found in regex.find_iter(text) {
             let column = text[..found.start()].chars().count() + 1;
             results.push(ContentMatch {

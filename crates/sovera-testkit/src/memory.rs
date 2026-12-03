@@ -400,10 +400,7 @@ impl VfsBackend for MemoryVfs {
             return Err(VfsError::NotFound(parent.to_owned()));
         }
 
-        let content = match self.content(from.as_str()) {
-            Some(bytes) => bytes,
-            None => Vec::new(),
-        };
+        let content = self.content(from.as_str()).unwrap_or_default();
         self.write_file(target.as_str(), &content);
         Ok(content.len() as u64)
     }
@@ -435,10 +432,10 @@ impl VfsBackend for MemoryVfs {
         if !self.is_dir(parent) {
             return Err(VfsError::NotFound(parent.to_owned()));
         }
-        if let Ok(entry) = self.entry(key) {
-            if entry.kind == EntryKind::Dir {
-                return Err(VfsError::Io(format!("{path}: is a directory")));
-            }
+        if let Ok(entry) = self.entry(key)
+            && entry.kind == EntryKind::Dir
+        {
+            return Err(VfsError::Io(format!("{path}: is a directory")));
         }
         Ok(Box::new(MemoryFileWriter {
             key: key.to_owned(),
