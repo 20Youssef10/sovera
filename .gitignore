@@ -1,0 +1,19 @@
+# Build artefacts
+/target/
+**/*.rs.bk
+dist/
+
+# Research suite (kept local; the repository carries its own docs/)
+/sovera-docs/
+
+# Local environment
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+
+# Editor/IDE
+.idea/
+.vscode/
+*.swp

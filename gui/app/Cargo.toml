@@ -1,0 +1,16 @@
+[package]
+name = "sovera-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# The Slint shell lands at M3; until then the feature only proves the
+# dependency wiring works in CI without opening a window.
+gui = ["dep:slint"]
+
+[dependencies]
+slint = { version = "1.19", optional = true }

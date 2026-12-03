@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sovera-a11y",
+    "crates/sovera-core",
+    "crates/sovera-ext",
+    "crates/sovera-extwasm",
+    "crates/sovera-search",
+    "crates/sovera-term",
+    "crates/sovera-testkit",
+    "crates/sovera-theme",
+    "crates/sovera-vfs",
+    "gui/app",
+    "gui/native",
+]
+# GUI and native bridges are excluded from local/default builds: they need
+# platform SDKs and are built by CI only (Slint/Android/iOS toolchains).
+default-members = [
+    "crates/sovera-a11y",
+    "crates/sovera-core",
+    "crates/sovera-ext",
+    "crates/sovera-extwasm",
+    "crates/sovera-search",
+    "crates/sovera-term",
+    "crates/sovera-testkit",
+    "crates/sovera-theme",
+    "crates/sovera-vfs",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/20Youssef10/sovera"
+homepage = "https://github.com/20Youssef10/sovera"
+authors = ["SOVERA contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Internal crates (path dependencies, inherited by members).
+sovera-a11y = { path = "crates/sovera-a11y" }
+sovera-core = { path = "crates/sovera-core" }
+sovera-ext = { path = "crates/sovera-ext" }
+sovera-search = { path = "crates/sovera-search" }
+sovera-term = { path = "crates/sovera-term" }
+sovera-testkit = { path = "crates/sovera-testkit" }
+sovera-theme = { path = "crates/sovera-theme" }
+sovera-vfs = { path = "crates/sovera-vfs" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

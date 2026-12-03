@@ -1,0 +1,13 @@
+[package]
+name = "sovera-a11y"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical accessibility tree for SOVERA, published to platform screen readers."
+publish = false
+
+[dependencies]
+serde.workspace = true
+sovera-vfs.workspace = true

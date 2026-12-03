@@ -1,0 +1,18 @@
+[package]
+name = "sovera-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core domain facade for SOVERA: the session model every face calls."
+publish = false
+
+[dependencies]
+serde.workspace = true
+sovera-vfs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

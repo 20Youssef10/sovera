@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: core (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      # Cheapest gate first: formatting needs no compilation.
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      # Deliberately no --all-features: gui/app exposes an optional Slint
+      # feature that pulls in native GUI toolchains and must stay off here.
+      - name: Lint (clippy, warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+  docs:
+    name: docs (link check)
+    runs-on: ubuntu-latest
+    needs: core
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # --offline keeps this gate hermetic: only local file links and
+      # fragments are resolved, so it cannot flake on third-party sites.
+      - name: Check links
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --offline README.md docs
+          fail: true

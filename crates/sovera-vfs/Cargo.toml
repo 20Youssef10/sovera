@@ -1,0 +1,16 @@
+[package]
+name = "sovera-vfs"
+description = "Universal virtual filesystem primitives for SOVERA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
