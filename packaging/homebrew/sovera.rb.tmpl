@@ -1,0 +1,43 @@
+# frozen_string_literal: true
+
+# SOVERA — Homebrew cask TEMPLATE. This file is not a loadable cask.
+#
+# Render it at release time and publish the result to the project tap
+# (`sovera/tap`), per ADR-0010. Placeholders are replaced verbatim:
+#
+#   __VERSION__       release version without the leading "v"   (e.g. 0.1.0)
+#   __SHA256_ARM__    SHA-256 of the arm64 .dmg, 64 hex chars
+#   __SHA256_INTEL__  SHA-256 of the x86_64 .dmg, 64 hex chars
+#   __URL__           https:// GitHub Releases URL of the notarised .dmg
+#
+# The digests are the ones published in the GitHub Release checksums, never
+# recomputed locally. A rendered copy is release output, not source: do not
+# commit one to this repository.
+#
+# Substitution example (see packaging/README.md for the full flow):
+#   sed -e "s|__VERSION__|0.1.0|g" ... packaging/homebrew/sovera.rb.tmpl > sovera.rb
+
+cask "sovera" do
+  version "__VERSION__"
+  sha256 arm:   "__SHA256_ARM__",
+         intel: "__SHA256_INTEL__"
+
+  url "__URL__"
+  name "SOVERA"
+  desc "Accessible, keyboard-first file manager with CLI, TUI and desktop faces"
+  homepage "https://github.com/20Youssef10/sovera"
+
+  app "Sovera.app"
+end
+
+# CLI formula variant
+# -------------------
+# `sovera` is also a single multi-call binary (ADR-0002), so a formula — not a
+# cask — is the right shape for the terminal-only install:
+#
+#   brew install sovera/tap/sovera
+#
+# Generate that formula with `dist generate` from the same GitHub Releases
+# tarballs that back the cask, rather than writing it by hand, so the cask,
+# the formula and the shell installer always describe one build. Keep it in the
+# tap alongside this cask; the two share `version` and `sha256` inputs.

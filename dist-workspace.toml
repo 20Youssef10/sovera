@@ -1,0 +1,32 @@
+# cargo-dist workspace configuration for SOVERA.
+#
+# Status: M0 packaging skeleton. This is the configuration `dist init` would
+# write; it is checked in so the release shape is reviewable before any release
+# machinery exists. No release workflow is committed yet: at M7 `dist init`
+# (or `dist generate`) emits `.github/workflows/release.yml`, the shell and
+# powershell installer scripts, and the archive/checksum layout, all driven by
+# the settings below. Until then, treat this file as intent, not a working
+# pipeline.
+#
+# Artifacts produced from this workspace:
+#   - sovera         (crates/sovera-term)      multi-call CLI + TUI (ADR-0002)
+#   - sovera-extwasm (crates/sovera-extwasm)   companion extension host (ADR-0012)
+#
+# Not cargo-dist artifacts: the Slint GUI bundles (gui/app, gui/native) and the
+# Android/iOS packages need platform SDKs and are built by dedicated CI jobs;
+# they are attached to the same GitHub Release at M7.
+#
+# Schema: only keys documented for the pinned dist version are used here. Add
+# nothing speculative; the pinned binary validates this file at M7.
+
+[dist]
+cargo-dist-version = "0.32.0"
+ci = ["github"]
+installers = ["shell", "powershell"]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+]

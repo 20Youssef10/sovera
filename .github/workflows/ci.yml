@@ -17,10 +17,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Tier-1 host targets. Every gate that needs a compiler lives here so the
+  # six-target matrix is the single source of truth for "does it build".
   core:
-    name: core (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    name: core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - windows-latest
+          # macos-15-intel, not macos-13: GitHub retired the macos-13 image on
+          # 2025-12-04 and jobs naming it now fail. This label is the official
+          # x86_64 macOS replacement (supported until ~Aug 2027), so the Intel
+          # leg is still covered.
+          - macos-15-intel
+          - macos-latest
+          - windows-11-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -49,6 +65,25 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc --locked
 
+  # End-to-end proof that the walking slice actually walks: builds the binary,
+  # asserts the JSON contract, and pins the documented exit code.
+  smoke:
+    name: smoke (CLI contract)
+    runs-on: ubuntu-latest
+    needs: core
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
       - name: CLI smoke test (walking slice)
         run: |
           set -euo pipefail
@@ -69,6 +104,42 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 6 || { echo "expected exit 6 for missing path, got $code"; exit 1; }
+
+  # Headless Slint spike: proves the optional `gui` feature links against the
+  # native toolkit on each desktop OS without opening a window. Linux needs the
+  # fontconfig/xkbcommon/GL/Wayland dev headers before Slint will build.
+  gui-spike:
+    name: gui-spike (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: core
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Slint native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Slint headless spike
+        run: cargo test -p sovera-gui --features gui --test list_spike --locked
 
   docs:
     name: docs (link check)

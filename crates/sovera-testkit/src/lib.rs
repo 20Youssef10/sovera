@@ -1,13 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SOVERA contributors
 
-//! Shared fixtures for SOVERA's test suites.
+//! Shared fixtures and fakes for SOVERA's test suites.
 //!
-//! Everything here materialises real files in a temporary directory, so tests
-//! exercise the local backend instead of a hand-rolled stub. The directory is
-//! removed when the returned [`tempfile::TempDir`] is dropped.
+//! This crate provides three VFS fakes and one contract suite:
+//!
+//! - [`MemoryVfs`] — an in-memory [`VfsBackend`](sovera_vfs::VfsBackend) with
+//!   an implicit root, deterministic listings and metadata derived from the
+//!   stored path. Use it for tests that must not touch the disk.
+//! - [`ScriptedVfs`] — wraps a [`MemoryVfs`] and replays a [`Script`] of
+//!   outcomes, so a test can inject a typed failure or a small delay into the
+//!   next `read_dir` call without a mock framework.
+//! - [`sample_tree`] — a real directory tree in a [`tempfile::TempDir`] for
+//!   tests that need the local backend.
+//!
+//! [`conformance`] contains the backend conformance suite v1.
+//! [`assert_read_dir_contract`] returns human-readable failures instead of
+//! panicking, so callers can attach backend-specific context to whichever
+//! assertion eventually fails. The suite is written once and inherited by
+//! every backend: a new backend is only considered supported once it passes
+//! the same checks as [`LocalBackend`](sovera_vfs::LocalBackend).
 
 #![forbid(unsafe_code)]
+
+pub mod conformance;
+mod memory;
+mod scripted;
+
+pub use conformance::{FixtureWriter, assert_read_dir_contract, memory_fixture};
+pub use memory::MemoryVfs;
+pub use scripted::{Script, ScriptedVfs};
 
 use std::fs;
 use std::io;

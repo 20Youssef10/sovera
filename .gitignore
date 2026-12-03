@@ -1,6 +1,8 @@
 # Build artefacts
 /target/
 **/*.rs.bk
+**/__pycache__/
+*.pyc
 dist/
 
 # Research suite (kept local; the repository carries its own docs/)

@@ -9,8 +9,16 @@ repository.workspace = true
 [features]
 default = []
 # The Slint shell lands at M3; until then the feature only proves the
-# dependency wiring works in CI without opening a window.
+# dependency wiring works in CI. It also gates the M0 ListView spike in
+# tests/list_spike.rs, which runs headless (no window, no display).
 gui = ["dep:slint"]
 
 [dependencies]
 slint = { version = "1.19", optional = true }
+
+[dev-dependencies]
+# Headless testing backend for tests/list_spike.rs: it simulates a windowing
+# system without one, so the probe runs on Linux, macOS and Windows CI runners.
+# Upstream does not follow semver for this crate and requires an exact pin that
+# matches Slint; Cargo.lock already resolves slint 1.19.1.
+i-slint-backend-testing = "=1.19.1"

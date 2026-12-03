@@ -10,13 +10,26 @@
 //! The crate re-exports the handful of VFS types that make up the facade
 //! surface, keeping downstream crates on a single import path:
 //! [`Entry`], [`EntryKind`], [`VfsError`] and [`VfsPath`].
+//!
+//! It also owns the M0 configuration and state layer: TOML user settings
+//! ([`config`]), the SQLite metadata/bookmark/audit store ([`store`]) and the
+//! Layer-2 capability grant store ([`grants`]). The main types of each module
+//! are re-exported here; free functions such as [`config::load_or_default`]
+//! remain under their module for clarity.
 
 #![forbid(unsafe_code)]
+
+pub mod config;
+pub mod grants;
+pub mod store;
 
 use sovera_vfs::{LocalBackend, VfsBackend};
 use thiserror::Error;
 
+pub use config::{BehaviourConfig, Config, ConfigError, UiConfig};
+pub use grants::{Capability, Grant, GrantError, GrantStore, scope_matches};
 pub use sovera_vfs::{Entry, EntryKind, VfsError, VfsPath};
+pub use store::{Bookmark, GENESIS_PREV_HASH, Store, StoreError};
 
 /// Errors surfaced by the core facade.
 #[derive(Debug, Error)]
