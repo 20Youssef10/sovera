@@ -1,6 +1,6 @@
 # Roadmap
 
-**Current milestone: M0 — Foundations, in progress.** The workspace crates, toolchain pin, CI skeleton and documentation are in place; the conformance suite and the remaining CI workflows land during M0.
+**Current milestone: M0 — Foundations, complete.** GitHub Actions is green on five host runners, the Apple Silicon cross-check, three GUI-spike desktop OSes, the CLI smoke test and the docs link check. M1 (core and CLI) is next.
 
 SOVERA 1.0 ships on **four GA platforms — Windows, macOS, Linux and Android — together**. **iOS is optional and best-effort**: the code stays in the workspace and nightly CI, but iOS builds do not gate milestones, releases, budgets or accessibility sign-off ([ADR-0014](adr/ADR-0014-ios-optional.md)). There is no desktop-first / mobile-later split; Android is a first-class GA platform.
 
