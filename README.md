@@ -55,6 +55,7 @@ Prerequisites: `git` and Rust via [rustup](https://rustup.rs). `rust-toolchain.t
 git clone https://github.com/20Youssef10/sovera.git
 cd sovera
 cargo test
+cargo run -p sovera-term -- ls . --json
 ```
 
 `cargo test` builds the nine portable workspace members. The GUI crates (`gui/app`, `gui/native`) and the Android targets need platform SDKs, are excluded from `default-members`, and are built in CI only.

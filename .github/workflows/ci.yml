@@ -49,6 +49,27 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc --locked
 
+      - name: CLI smoke test (walking slice)
+        run: |
+          set -euo pipefail
+          json=$(cargo run --quiet --locked -p sovera-term -- ls . --json)
+          printf '%s\n' "$json"
+          python3 - "$json" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data["schema_version"] == 1, data
+          names = {e["name"] for e in data["entries"]}
+          assert "Cargo.toml" in names, names
+          for entry in data["entries"]:
+              missing = {"name", "kind", "size", "hidden", "read_only"} - set(entry)
+              assert not missing, (missing, entry)
+          PY
+          set +e
+          cargo run --quiet --locked -p sovera-term -- ls /definitely/not/here --json >/dev/null 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 6 || { echo "expected exit 6 for missing path, got $code"; exit 1; }
+
   docs:
     name: docs (link check)
     runs-on: ubuntu-latest
