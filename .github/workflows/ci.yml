@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -41,10 +41,13 @@ jobs:
       # Deliberately no --all-features: gui/app exposes an optional Slint
       # feature that pulls in native GUI toolchains and must stay off here.
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Doc tests
+        run: cargo test --workspace --doc --locked
 
   docs:
     name: docs (link check)
@@ -53,7 +56,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # --offline keeps this gate hermetic: only local file links and
       # fragments are resolved, so it cannot flake on third-party sites.
