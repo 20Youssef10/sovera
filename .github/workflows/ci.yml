@@ -121,7 +121,10 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          # macos-15-intel instead of macos-latest: the arm64 macOS runners
+          # were queue-cancelled twice (15 min with no runner assigned). Apple
+          # Silicon is still covered by the core matrix's macos-latest leg.
+          - macos-15-intel
           - windows-latest
     steps:
       - name: Checkout
