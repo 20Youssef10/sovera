@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use sovera_vfs::{BackendCaps, Entry, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{BackendCaps, ConflictPolicy, Entry, RemoveMode, VfsBackend, VfsError, VfsPath};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::memory::MemoryVfs;
 
@@ -25,8 +26,8 @@ pub enum Script {
 /// A [`VfsBackend`] that replays a script of outcomes around a [`MemoryVfs`].
 ///
 /// Each `read_dir` pops one [`Script`]. An exhausted script delegates to the
-/// inner backend. `scheme` and `capabilities` are delegated unchanged, so the
-/// wrapper is transparent apart from the injected outcomes.
+/// inner backend. Every other backend operation is delegated unchanged, so the
+/// wrapper is transparent apart from the injected `read_dir` outcomes.
 #[derive(Debug)]
 pub struct ScriptedVfs {
     inner: MemoryVfs,
@@ -75,5 +76,44 @@ impl VfsBackend for ScriptedVfs {
             }
             Some(Script::Ok) | None => self.inner.read_dir(path).await,
         }
+    }
+
+    async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
+        self.inner.metadata(path).await
+    }
+
+    async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+        self.inner.create_dir(path, recursive).await
+    }
+
+    async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
+        self.inner.remove(path, mode).await
+    }
+
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.inner.rename(from, to).await
+    }
+
+    async fn copy_file(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        policy: ConflictPolicy,
+    ) -> Result<u64, VfsError> {
+        self.inner.copy_file(from, to, policy).await
+    }
+
+    async fn open_read(
+        &self,
+        path: &VfsPath,
+    ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+        self.inner.open_read(path).await
+    }
+
+    async fn open_write(
+        &self,
+        path: &VfsPath,
+    ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+        self.inner.open_write(path).await
     }
 }

@@ -15,8 +15,8 @@ serde.workspace = true
 sha2.workspace = true
 sovera-vfs.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true

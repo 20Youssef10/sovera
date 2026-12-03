@@ -10,13 +10,25 @@
 //! [`CliError`] onto the stable exit-code table from the terminal
 //! specification.
 
-use sovera_core::{CoreError, Session};
-use sovera_vfs::{Entry, EntryKind, VfsError, VfsPath};
+use std::path::{Component, Path};
+
+use sovera_core::{CoreError, Op, OpJournal, OperationPlan, OpsEngine, Session};
+use sovera_hash::{
+    Algorithm, Hash, HashError, hash_reader, parse_checksum_file, render_checksum_line, verify_all,
+};
+use sovera_search::{find_names, grep_content};
+use sovera_vfs::{
+    ConflictPolicy, Entry, EntryKind, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath,
+};
 
 /// Version stamped into every JSON document emitted by this crate.
 ///
 /// Bump it only together with a documented schema change.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Upper bound on file size considered by [`run_grep`]; larger files are
+/// skipped so a single huge binary cannot dominate a search.
+const GREP_MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Errors surfaced by CLI commands.
 ///
@@ -39,13 +51,17 @@ pub enum CliError {
     /// The backend is unavailable or does not support the operation.
     #[error("backend error: {0}")]
     Backend(String),
+    /// A cancellable operation was stopped before it completed.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 }
 
 impl CliError {
     /// Process exit code for this error.
     ///
     /// The mapping is part of the public contract (terminal specification
-    /// section 1): usage 2, I/O 3, permission denied 4, backend 5, not found 6.
+    /// section 1): usage 2, I/O 3, permission denied 4, backend 5, not found 6,
+    /// cancellation 1.
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
@@ -53,6 +69,7 @@ impl CliError {
             Self::PermissionDenied(_) => 4,
             Self::Backend(_) => 5,
             Self::NotFound(_) => 6,
+            Self::Cancelled(_) => 1,
         }
     }
 }
@@ -73,6 +90,17 @@ impl From<CoreError> for CliError {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::Vfs(vfs_error) => Self::from(vfs_error),
+            CoreError::Operation(message) => Self::Io(message),
+            CoreError::Cancelled => Self::Cancelled("operation was cancelled".to_owned()),
+        }
+    }
+}
+
+impl From<HashError> for CliError {
+    fn from(error: HashError) -> Self {
+        match error {
+            HashError::Io(message) => Self::Io(message),
+            HashError::InvalidChecksum(message) => Self::Usage(message),
         }
     }
 }
@@ -180,6 +208,931 @@ fn render_human(entries: &[Entry]) -> String {
         output.push('\n');
     }
     output
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON envelope and small helpers
+// ---------------------------------------------------------------------------
+
+/// Common envelope around every new non-streaming command.
+///
+/// Serialised as `{"schema_version":1,"command":...,"dry_run":...,"result":...}`.
+#[derive(serde::Serialize)]
+struct CommandOutput<'a, T: serde::Serialize> {
+    schema_version: u32,
+    command: &'a str,
+    dry_run: bool,
+    result: &'a T,
+}
+
+/// Serialises one command result inside the common envelope.
+fn render_command_json<T: serde::Serialize>(
+    command: &str,
+    dry_run: bool,
+    result: &T,
+) -> Result<String, CliError> {
+    let document = CommandOutput {
+        schema_version: SCHEMA_VERSION,
+        command,
+        dry_run,
+        result,
+    };
+    serde_json::to_string(&document).map_err(|error| CliError::Io(error.to_string()))
+}
+
+/// Serialises a single JSON Lines record, including its trailing newline.
+fn json_line<T: serde::Serialize>(value: &T) -> Result<String, CliError> {
+    let mut line = serde_json::to_string(value).map_err(|error| CliError::Io(error.to_string()))?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Parses the stable conflict-policy names used on the command line.
+fn parse_policy(name: &str) -> Result<ConflictPolicy, CliError> {
+    match name {
+        "skip" => Ok(ConflictPolicy::Skip),
+        "overwrite" => Ok(ConflictPolicy::Overwrite),
+        "rename" => Ok(ConflictPolicy::Rename),
+        "compare" => Ok(ConflictPolicy::Compare),
+        other => Err(CliError::Usage(format!(
+            "invalid conflict policy '{other}': expected skip|overwrite|rename|compare"
+        ))),
+    }
+}
+
+/// Stable label for a conflict policy in machine-readable output.
+fn policy_label(policy: ConflictPolicy) -> &'static str {
+    match policy {
+        ConflictPolicy::Skip => "skip",
+        ConflictPolicy::Overwrite => "overwrite",
+        ConflictPolicy::Rename => "rename",
+        ConflictPolicy::Compare => "compare",
+    }
+}
+
+/// Stable label for a removal mode.
+fn remove_mode_label(mode: RemoveMode) -> &'static str {
+    match mode {
+        RemoveMode::Trash => "trash",
+        RemoveMode::Permanent => "permanent",
+    }
+}
+
+/// Parses a slice of user-supplied paths into VFS paths.
+fn parse_paths(paths: &[String]) -> Result<Vec<VfsPath>, CliError> {
+    paths
+        .iter()
+        .map(|value| VfsPath::parse(value))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CliError::from)
+}
+
+/// Sorts entries by name, case-insensitively first and byte-exactly second.
+fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+    });
+}
+
+/// Builds the child path for an entry listed in `directory`.
+fn child_path(directory: &VfsPath, name: &str) -> VfsPath {
+    VfsPath::local(Path::new(directory.as_str()).join(name))
+}
+
+// ---------------------------------------------------------------------------
+// Browsing: tree, stat, du
+// ---------------------------------------------------------------------------
+
+/// One printed node of a directory tree.
+#[derive(serde::Serialize)]
+struct TreeNode {
+    /// Depth below the root; `0` is a direct child.
+    depth: usize,
+    /// Final path component.
+    name: String,
+    /// Full normalised VFS path.
+    path: String,
+    /// Entry kind label.
+    kind: &'static str,
+    /// Whether this node is the last sibling, for human connectors.
+    #[serde(skip)]
+    last: bool,
+}
+
+/// Result document for [`run_tree`].
+#[derive(serde::Serialize)]
+struct TreeResult {
+    /// Root that was walked.
+    root: String,
+    /// Nodes in pre-order.
+    nodes: Vec<TreeNode>,
+    /// Number of nodes.
+    total: usize,
+}
+
+/// Recursively collects tree nodes in deterministic, pre-order sequence.
+fn collect_tree<'a>(
+    backend: &'a LocalBackend,
+    path: &'a VfsPath,
+    depth: usize,
+    max_depth: usize,
+    nodes: &'a mut Vec<TreeNode>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CliError>> + 'a>> {
+    Box::pin(async move {
+        if depth > max_depth {
+            return Ok(());
+        }
+        let mut entries = backend.read_dir(path).await?;
+        sort_entries(&mut entries);
+        let count = entries.len();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let child = child_path(path, &entry.name);
+            let kind = entry.kind.as_str();
+            let is_dir = entry.kind == EntryKind::Dir;
+            nodes.push(TreeNode {
+                depth,
+                name: entry.name,
+                path: child.as_str().to_owned(),
+                kind,
+                last: index + 1 == count,
+            });
+            if is_dir && depth < max_depth {
+                collect_tree(backend, &child, depth + 1, max_depth, nodes).await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Renders tree nodes with box-drawing connectors.
+fn render_tree_human(root: &str, nodes: &[TreeNode]) -> String {
+    let mut output = format!("{root}\n");
+    let mut ancestors: Vec<bool> = Vec::new();
+    for node in nodes {
+        for last in &ancestors {
+            output.push_str(if *last { "    " } else { "│   " });
+        }
+        output.push_str(if node.last {
+            "└── "
+        } else {
+            "├── "
+        });
+        output.push_str(&node.name);
+        output.push('\n');
+        ancestors.truncate(node.depth);
+        ancestors.push(node.last);
+    }
+    output
+}
+
+/// Renders a directory tree under `path`.
+///
+/// `depth` counts generations of descendants: `0` lists only direct children,
+/// `1` also lists grandchildren, and so on. Symlinks are not followed. The JSON
+/// form uses the common envelope with a `result` of `{root, nodes, total}`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unparsable path, [`CliError::NotFound`]
+/// for a missing directory and [`CliError::PermissionDenied`] when a subtree
+/// cannot be read.
+pub async fn run_tree(path: &str, depth: usize, json: bool) -> Result<String, CliError> {
+    let root = VfsPath::parse(path)?;
+    let backend = LocalBackend::new();
+    let mut nodes = Vec::new();
+    collect_tree(&backend, &root, 0, depth, &mut nodes).await?;
+
+    if json {
+        render_command_json(
+            "tree",
+            false,
+            &TreeResult {
+                root: root.as_str().to_owned(),
+                total: nodes.len(),
+                nodes,
+            },
+        )
+    } else {
+        Ok(render_tree_human(root.as_str(), &nodes))
+    }
+}
+
+/// Result document for [`run_stat`].
+#[derive(serde::Serialize)]
+struct StatResult {
+    /// Normalised path that was inspected.
+    path: String,
+    /// Entry kind label.
+    kind: &'static str,
+    /// Logical size in bytes.
+    size: u64,
+    /// Modification time in Unix seconds, when known.
+    modified: Option<i64>,
+    /// Whether the name starts with a dot.
+    hidden: bool,
+    /// Whether the entry is read-only.
+    read_only: bool,
+    /// Extension without the leading dot, when present.
+    extension: Option<String>,
+}
+
+/// Reports metadata for a single path.
+///
+/// The JSON form uses the common envelope with a `result` carrying `path`,
+/// `kind`, `size`, `modified`, `hidden`, `read_only` and `extension`.
+///
+/// # Errors
+///
+/// Returns [`CliError::NotFound`] when `path` does not exist and
+/// [`CliError::Usage`] when it cannot be parsed.
+pub async fn run_stat(path: &str, json: bool) -> Result<String, CliError> {
+    let root = VfsPath::parse(path)?;
+    let backend = LocalBackend::new();
+    let entry = backend.metadata(&root).await?;
+    let result = StatResult {
+        path: root.as_str().to_owned(),
+        kind: entry.kind.as_str(),
+        size: entry.size,
+        modified: entry.modified,
+        hidden: entry.hidden,
+        read_only: entry.read_only,
+        extension: entry.extension,
+    };
+
+    if json {
+        render_command_json("stat", false, &result)
+    } else {
+        Ok(format!(
+            "{} {:>10} {}\n",
+            result.kind, result.size, result.path
+        ))
+    }
+}
+
+/// One directory's accumulated size in [`run_du`] output.
+#[derive(serde::Serialize)]
+struct DuRow {
+    /// Normalised directory path.
+    path: String,
+    /// Total bytes below this directory, within the depth limit.
+    size: u64,
+}
+
+/// Result document for [`run_du`].
+#[derive(serde::Serialize)]
+struct DuResult {
+    /// Root that was measured.
+    root: String,
+    /// Bytes counted under the root.
+    total: u64,
+    /// Directories ordered by descending size, then by path.
+    entries: Vec<DuRow>,
+}
+
+/// Recursively sums file sizes and records one row per visited directory.
+fn du_walk<'a>(
+    backend: &'a LocalBackend,
+    path: &'a VfsPath,
+    depth: usize,
+    max_depth: usize,
+    rows: &'a mut Vec<DuRow>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, CliError>> + 'a>> {
+    Box::pin(async move {
+        if depth > max_depth {
+            return Ok(0);
+        }
+        let mut entries = backend.read_dir(path).await?;
+        sort_entries(&mut entries);
+        let mut total = 0u64;
+        for entry in entries {
+            match entry.kind {
+                EntryKind::File => total = total.saturating_add(entry.size),
+                EntryKind::Dir if depth < max_depth => {
+                    let child = child_path(path, &entry.name);
+                    let subtotal = du_walk(backend, &child, depth + 1, max_depth, rows).await?;
+                    total = total.saturating_add(subtotal);
+                    rows.push(DuRow {
+                        path: child.as_str().to_owned(),
+                        size: subtotal,
+                    });
+                }
+                // Symlinks and special files are not followed or double-counted.
+                _ => {}
+            }
+        }
+        Ok(total)
+    })
+}
+
+/// Reports disk usage under `path`, largest directory first.
+///
+/// `depth` has the same meaning as in [`run_tree`]. `top` limits the number of
+/// rows; `0` means no limit. The JSON form uses the common envelope with a
+/// `result` of `{root, total, entries}`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unparsable path, [`CliError::NotFound`]
+/// for a missing directory and [`CliError::PermissionDenied`] when a subtree
+/// cannot be read.
+pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<String, CliError> {
+    let root = VfsPath::parse(path)?;
+    let backend = LocalBackend::new();
+    let mut rows = Vec::new();
+    let total = du_walk(&backend, &root, 0, depth, &mut rows).await?;
+    rows.push(DuRow {
+        path: root.as_str().to_owned(),
+        size: total,
+    });
+    rows.sort_by(|left, right| {
+        right
+            .size
+            .cmp(&left.size)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    if top > 0 {
+        rows.truncate(top);
+    }
+
+    if json {
+        render_command_json(
+            "du",
+            false,
+            &DuResult {
+                root: root.as_str().to_owned(),
+                total,
+                entries: rows,
+            },
+        )
+    } else {
+        let mut output = String::new();
+        for row in &rows {
+            output.push_str(&format!("{:>12} {}\n", row.size, row.path));
+        }
+        Ok(output)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search: find, grep
+// ---------------------------------------------------------------------------
+
+/// One JSON Lines record emitted by [`run_find`].
+#[derive(serde::Serialize)]
+struct FindLine<'a> {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    path: &'a str,
+    name: &'a str,
+    score: u32,
+}
+
+/// Searches entry names under each root with `sovera_search::find_names`.
+///
+/// When `glob` is true the pattern is a shell-style name glob; otherwise it is
+/// scored as a fuzzy subsequence. `max_depth` counts generations of children.
+/// With `jsonl`, each match is one JSON object carrying `path`, `name` and
+/// `score`; otherwise one `path<TAB>name<TAB>score` line is printed per match.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an invalid pattern or path,
+/// [`CliError::NotFound`] for a missing root and [`CliError::PermissionDenied`]
+/// when a subtree cannot be read.
+pub async fn run_find(
+    pattern: &str,
+    roots: &[String],
+    glob: bool,
+    max_depth: usize,
+    jsonl: bool,
+) -> Result<String, CliError> {
+    if roots.is_empty() {
+        return Err(CliError::Usage(
+            "find requires at least one root".to_owned(),
+        ));
+    }
+    let backend = LocalBackend::new();
+    let mut output = String::new();
+    for root in roots {
+        let path = VfsPath::parse(root)?;
+        for found in find_names(&backend, &path, pattern, glob, max_depth).await? {
+            if jsonl {
+                output.push_str(&json_line(&FindLine {
+                    schema_version: SCHEMA_VERSION,
+                    record_type: "match",
+                    path: found.path.as_str(),
+                    name: &found.name,
+                    score: found.score,
+                })?);
+            } else {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    found.path.as_str(),
+                    found.name,
+                    found.score
+                ));
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// One JSON Lines record emitted by [`run_grep`].
+#[derive(serde::Serialize)]
+struct GrepLine<'a> {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    path: &'a str,
+    line: usize,
+    column: usize,
+    text: &'a str,
+}
+
+/// Searches file contents under `root` with `sovera_search::grep_content`.
+///
+/// `pattern` is a regular expression. Files larger than 1 MiB, binary files
+/// and directories deeper than `max_depth` are skipped. With `jsonl`, each
+/// match is one JSON object carrying `path`, `line`, `column` and `text`;
+/// otherwise one `path:line:column:text` line is printed per match.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an invalid regex or path,
+/// [`CliError::NotFound`] for a missing root and [`CliError::PermissionDenied`]
+/// when a subtree cannot be read.
+pub async fn run_grep(
+    pattern: &str,
+    root: &str,
+    max_depth: usize,
+    jsonl: bool,
+) -> Result<String, CliError> {
+    let path = VfsPath::parse(root)?;
+    let backend = LocalBackend::new();
+    let matches = grep_content(&backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
+
+    let mut output = String::new();
+    for found in matches {
+        if jsonl {
+            output.push_str(&json_line(&GrepLine {
+                schema_version: SCHEMA_VERSION,
+                record_type: "match",
+                path: found.path.as_str(),
+                line: found.line,
+                column: found.column,
+                text: &found.text,
+            })?);
+        } else {
+            output.push_str(&format!(
+                "{}:{}:{}:{}\n",
+                found.path.as_str(),
+                found.line,
+                found.column,
+                found.text
+            ));
+        }
+    }
+    Ok(output)
+}
+
+// ---------------------------------------------------------------------------
+// Mutation: cp, mv, rm, mkdir, rename
+// ---------------------------------------------------------------------------
+
+/// One recorded failure inside a mutation result.
+#[derive(serde::Serialize)]
+struct FailureSummary {
+    /// Description of the action that failed.
+    action: String,
+    /// Human-readable reason for the failure.
+    error: String,
+}
+
+/// Shared result document for every mutation command.
+#[derive(serde::Serialize)]
+struct MutationResult {
+    /// Number of actions in the plan.
+    planned: usize,
+    /// Number of actions that completed successfully.
+    completed: usize,
+    /// Per-action failures, in execution order.
+    failed: Vec<FailureSummary>,
+    /// Journal identifier; zero for dry runs, which execute nothing.
+    journal_id: u64,
+    /// Description of each planned or completed action.
+    actions: Vec<String>,
+}
+
+/// Stable, human-readable description of an operation.
+fn describe_op(op: &Op) -> String {
+    match op {
+        Op::CreateDir { path, recursive } => {
+            format!("mkdir {} (parents={recursive})", path.as_str())
+        }
+        Op::Copy { src, dst, policy } => format!(
+            "copy {} -> {} [{}]",
+            src.as_str(),
+            dst.as_str(),
+            policy_label(*policy)
+        ),
+        Op::Move { src, dst, policy } => format!(
+            "move {} -> {} [{}]",
+            src.as_str(),
+            dst.as_str(),
+            policy_label(*policy)
+        ),
+        Op::Rename { from, to } => {
+            format!("rename {} -> {}", from.as_str(), to.as_str())
+        }
+        Op::Remove { path, mode } => {
+            format!("remove {} [{}]", path.as_str(), remove_mode_label(*mode))
+        }
+    }
+}
+
+/// Summarises a plan, with or without the journal from executing it.
+fn summarise_plan(plan: &OperationPlan, journal: Option<&OpJournal>) -> MutationResult {
+    let actions = plan.actions.iter().map(describe_op).collect::<Vec<_>>();
+    let planned = plan.actions.len();
+    match journal {
+        None => MutationResult {
+            planned,
+            completed: 0,
+            failed: Vec::new(),
+            journal_id: 0,
+            actions,
+        },
+        Some(journal) => MutationResult {
+            planned,
+            completed: journal.completed.len(),
+            failed: journal
+                .failed
+                .iter()
+                .map(|(op, error)| FailureSummary {
+                    action: describe_op(op),
+                    error: error.clone(),
+                })
+                .collect(),
+            journal_id: journal.id,
+            actions,
+        },
+    }
+}
+
+/// Renders a mutation result as concise human lines.
+fn render_mutation_human(dry_run: bool, result: &MutationResult) -> String {
+    let mut output = String::new();
+    for action in &result.actions {
+        output.push_str(if dry_run { "DRY-RUN " } else { "OK " });
+        output.push_str(action);
+        output.push('\n');
+    }
+    for failure in &result.failed {
+        output.push_str("FAIL ");
+        output.push_str(&failure.action);
+        output.push_str(": ");
+        output.push_str(&failure.error);
+        output.push('\n');
+    }
+    output.push_str(&format!(
+        "planned {}; completed {}; failed {}\n",
+        result.planned,
+        result.completed,
+        result.failed.len()
+    ));
+    output
+}
+
+/// Executes (or previews) a plan built from `plan`, mapping errors to CLI errors.
+async fn perform_plan(
+    plan: OperationPlan,
+    dry_run: bool,
+    command: &str,
+    json: bool,
+) -> Result<String, CliError> {
+    let journal = if dry_run {
+        None
+    } else {
+        Some(OpsEngine::new().execute(plan.clone()).await?)
+    };
+    let result = summarise_plan(&plan, journal.as_ref());
+    if json {
+        render_command_json(command, dry_run, &result)
+    } else {
+        Ok(render_mutation_human(dry_run, &result))
+    }
+}
+
+/// Copies `sources` into `dst` using the named conflict policy.
+///
+/// `policy_name` is one of `skip`, `overwrite`, `rename` or `compare`. With
+/// `dry_run`, no writes occur: every planned action is prefixed `DRY-RUN` in
+/// human output and the JSON envelope carries `dry_run: true`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an invalid policy or path,
+/// [`CliError::NotFound`] for a missing source and [`CliError::Io`] when an
+/// operation cannot be applied.
+pub async fn run_cp(
+    sources: &[String],
+    dst: &str,
+    policy_name: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let policy = parse_policy(policy_name)?;
+    let source_paths = parse_paths(sources)?;
+    let destination = VfsPath::parse(dst)?;
+    let plan = OpsEngine::plan_copy(&source_paths, &destination, policy);
+    perform_plan(plan, dry_run, "cp", json).await
+}
+
+/// Moves `sources` into `dst` using the named conflict policy.
+///
+/// Dry-run and error behaviour match [`run_cp`].
+pub async fn run_mv(
+    sources: &[String],
+    dst: &str,
+    policy_name: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let policy = parse_policy(policy_name)?;
+    let source_paths = parse_paths(sources)?;
+    let destination = VfsPath::parse(dst)?;
+    let plan = OpsEngine::plan_move(&source_paths, &destination, policy);
+    perform_plan(plan, dry_run, "mv", json).await
+}
+
+/// Removes `paths`, either permanently or to the platform recycle bin.
+///
+/// With `dry_run`, nothing is removed. Backends without a recycle bin may
+/// degrade `Trash` to a permanent removal; that choice belongs to the backend.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unparsable path and [`CliError::Io`] when
+/// a removal fails.
+pub async fn run_rm(
+    paths: &[String],
+    permanent: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let mode = if permanent {
+        RemoveMode::Permanent
+    } else {
+        RemoveMode::Trash
+    };
+    let plan = OpsEngine::plan_remove(&parse_paths(paths)?, mode);
+    perform_plan(plan, dry_run, "rm", json).await
+}
+
+/// Creates one or more directories.
+///
+/// With `parents`, missing ancestors are created and existing directories are
+/// accepted. With `dry_run`, nothing is created.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unparsable path and [`CliError::Io`] when
+/// a directory cannot be created.
+pub async fn run_mkdir(
+    paths: &[String],
+    parents: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let mut actions = Vec::with_capacity(paths.len());
+    for path in paths {
+        actions.push(Op::CreateDir {
+            path: VfsPath::parse(path)?,
+            recursive: parents,
+        });
+    }
+    perform_plan(OperationPlan { actions }, dry_run, "mkdir", json).await
+}
+
+/// Renames `from` to `to` within the same backend.
+///
+/// An existing destination is replaced. With `dry_run`, nothing is renamed.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unparsable path and [`CliError::Io`] when
+/// the rename fails.
+pub async fn run_rename(
+    from: &str,
+    to: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let plan = OperationPlan {
+        actions: vec![Op::Rename {
+            from: VfsPath::parse(from)?,
+            to: VfsPath::parse(to)?,
+        }],
+    };
+    perform_plan(plan, dry_run, "rename", json).await
+}
+
+// ---------------------------------------------------------------------------
+// Tools: hash, verify
+// ---------------------------------------------------------------------------
+
+/// One JSON Lines record emitted by [`run_hash`].
+#[derive(serde::Serialize)]
+struct HashLine<'a> {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    path: &'a str,
+    algorithm: &'static str,
+    hex: &'a str,
+    name: Option<&'a str>,
+    /// Present only when a checksum file was supplied to compare against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+}
+
+/// Loads and structurally validates a checksum file.
+async fn load_checksums(path: &str) -> Result<Vec<Hash>, CliError> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| CliError::Io(format!("{path}: {error}")))?;
+    let hashes = parse_checksum_file(&text)?;
+    if !verify_all(&hashes) {
+        return Err(CliError::Usage(format!(
+            "{path}: malformed checksum digests"
+        )));
+    }
+    Ok(hashes)
+}
+
+/// Hashes each path with `algorithm`, optionally comparing against a checksum
+/// file.
+///
+/// When `verify_file` is supplied, each computed digest is compared with the
+/// checksum entry whose file name matches; the resulting `status` is `ok` or
+/// `mismatch`. With `jsonl`, each record carries `path`, `algorithm`, `hex`,
+/// `name` and (when relevant) `status`; otherwise standard `<hex>  <name>`
+/// checksum lines are emitted via `render_checksum_line`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unknown algorithm or malformed checksum
+/// file, [`CliError::NotFound`] for a missing path and [`CliError::Io`] when a
+/// file cannot be read.
+pub async fn run_hash(
+    paths: &[String],
+    algorithm: &str,
+    verify_file: Option<&str>,
+    jsonl: bool,
+) -> Result<String, CliError> {
+    let algorithm = Algorithm::parse(algorithm)
+        .ok_or_else(|| CliError::Usage(format!("unknown algorithm '{algorithm}'")))?;
+    let expected = match verify_file {
+        Some(file) => Some(load_checksums(file).await?),
+        None => None,
+    };
+
+    let backend = LocalBackend::new();
+    let mut output = String::new();
+    for path in paths {
+        let vpath = VfsPath::parse(path)?;
+        let reader = backend.open_read(&vpath).await?;
+        let hash = hash_reader(reader, algorithm).await?;
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(str::to_owned);
+        let status = expected.as_ref().and_then(|checksums| {
+            checksums
+                .iter()
+                .find(|entry| {
+                    entry.algorithm == algorithm && entry.name.as_deref() == name.as_deref()
+                })
+                .map(|entry| {
+                    if entry.hex == hash.hex {
+                        "ok"
+                    } else {
+                        "mismatch"
+                    }
+                })
+        });
+
+        if jsonl {
+            output.push_str(&json_line(&HashLine {
+                schema_version: SCHEMA_VERSION,
+                record_type: "hash",
+                path: vpath.as_str(),
+                algorithm: algorithm.as_str(),
+                hex: &hash.hex,
+                name: name.as_deref(),
+                status,
+            })?);
+        } else {
+            let mut rendered = hash.clone();
+            rendered.name = name;
+            output.push_str(&render_checksum_line(&rendered));
+            if let Some(status) = status {
+                output.push_str(&format!("  [{status}]"));
+            }
+            output.push('\n');
+        }
+    }
+    Ok(output)
+}
+
+/// One JSON Lines record emitted by [`run_verify`].
+#[derive(serde::Serialize)]
+struct VerifyLine<'a> {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    path: &'a str,
+    algorithm: &'static str,
+    expected: &'a str,
+    actual: &'a str,
+    ok: bool,
+    status: &'static str,
+}
+
+/// Verifies every entry of a checksum file against files under `path`.
+///
+/// `path` is the base directory: each checksum entry's `name` is resolved
+/// relative to it. Absolute and parent-traversing names are rejected. With
+/// `jsonl`, each record carries `path`, `algorithm`, `expected`, `actual`,
+/// `ok` and `status`; otherwise `OK`/`FAIL`/`MISSING` lines are printed.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for an unsafe name or malformed checksum file,
+/// [`CliError::NotFound`] for a missing base directory and [`CliError::Io`]
+/// when a file cannot be read.
+pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<String, CliError> {
+    let base = VfsPath::parse(path)?;
+    let checksums = load_checksums(hashfile).await?;
+    let backend = LocalBackend::new();
+    let mut output = String::new();
+
+    for expected in &checksums {
+        let name = expected.name.as_deref().ok_or_else(|| {
+            CliError::Usage(format!("{hashfile}: checksum entry without a file name"))
+        })?;
+        let relative = Path::new(name);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(CliError::Usage(format!(
+                "{hashfile}: unsafe checksum name '{name}'"
+            )));
+        }
+        let target = child_path(&base, name);
+
+        let (actual_hex, status) = match backend.open_read(&target).await {
+            Ok(reader) => {
+                let hash = hash_reader(reader, expected.algorithm).await?;
+                let status = if hash.hex == expected.hex {
+                    "ok"
+                } else {
+                    "mismatch"
+                };
+                (hash.hex, status)
+            }
+            Err(CliError::NotFound(_)) => (String::new(), "missing"),
+            Err(error) => return Err(error),
+        };
+        let ok = status == "ok";
+
+        if jsonl {
+            output.push_str(&json_line(&VerifyLine {
+                schema_version: SCHEMA_VERSION,
+                record_type: "verify",
+                path: target.as_str(),
+                algorithm: expected.algorithm.as_str(),
+                expected: &expected.hex,
+                actual: &actual_hex,
+                ok,
+                status,
+            })?);
+        } else {
+            let label = match status {
+                "ok" => "OK",
+                "missing" => "MISSING",
+                _ => "FAIL",
+            };
+            output.push_str(&format!("{label} {}\n", target.as_str()));
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -296,5 +1249,384 @@ mod tests {
         assert_eq!(lines[0], format!("-{:>10} alpha.txt", 3));
         assert!(lines[1].starts_with('d'));
         assert!(lines[1].ends_with(" sub"));
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use sovera_core::CoreError;
+    use sovera_hash::{Algorithm, Hash, hash_bytes, render_checksum_line};
+
+    use super::{
+        CliError, SCHEMA_VERSION, run_cp, run_du, run_find, run_grep, run_hash, run_mkdir, run_mv,
+        run_rename, run_rm, run_stat, run_tree, run_verify,
+    };
+
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("temporary directory")
+    }
+
+    fn as_string(directory: &tempfile::TempDir) -> String {
+        directory
+            .path()
+            .to_str()
+            .expect("UTF-8 temp path")
+            .to_owned()
+    }
+
+    fn child(directory: &tempfile::TempDir, name: &str) -> String {
+        directory
+            .path()
+            .join(name)
+            .to_str()
+            .expect("UTF-8 child path")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn tree_json_shape() {
+        let directory = temp_dir();
+        std::fs::create_dir(directory.path().join("sub")).expect("create sub");
+        std::fs::write(directory.path().join("sub/nested.txt"), b"nested").expect("write nested");
+        let root = as_string(&directory);
+
+        let output = run_tree(&root, 2, true).await.expect("tree succeeds");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["schema_version"], SCHEMA_VERSION);
+        assert_eq!(document["command"], "tree");
+        assert_eq!(document["dry_run"], false);
+        assert_eq!(document["result"]["root"], root);
+        let nodes = document["result"]["nodes"].as_array().expect("nodes array");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["name"], "sub");
+        assert_eq!(nodes[0]["kind"], "dir");
+        assert_eq!(nodes[0]["depth"], 0);
+        assert_eq!(nodes[1]["name"], "nested.txt");
+        assert_eq!(nodes[1]["depth"], 1);
+        assert_eq!(document["result"]["total"], 2);
+    }
+
+    #[tokio::test]
+    async fn stat_json_shape() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("alpha.txt"), b"abc").expect("write file");
+        let file = child(&directory, "alpha.txt");
+
+        let output = run_stat(&file, true).await.expect("stat succeeds");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["schema_version"], SCHEMA_VERSION);
+        assert_eq!(document["command"], "stat");
+        assert_eq!(document["dry_run"], false);
+        assert_eq!(document["result"]["path"], file);
+        assert_eq!(document["result"]["kind"], "file");
+        assert_eq!(document["result"]["size"], 3);
+        assert_eq!(document["result"]["extension"], "txt");
+    }
+
+    #[tokio::test]
+    async fn du_json_shape() {
+        let directory = temp_dir();
+        std::fs::create_dir(directory.path().join("sub")).expect("create sub");
+        std::fs::write(directory.path().join("sub/big.txt"), b"1234567890").expect("write big");
+        std::fs::write(directory.path().join("small.txt"), b"xy").expect("write small");
+        let root = as_string(&directory);
+
+        let output = run_du(&root, 2, 1, true).await.expect("du succeeds");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["schema_version"], SCHEMA_VERSION);
+        assert_eq!(document["command"], "du");
+        assert_eq!(document["result"]["root"], root);
+        assert_eq!(document["result"]["total"], 12);
+        let entries = document["result"]["entries"]
+            .as_array()
+            .expect("entries array");
+        assert_eq!(entries.len(), 1, "top limits the rows");
+        assert_eq!(entries[0]["path"], root);
+        assert_eq!(entries[0]["size"], 12);
+    }
+
+    #[tokio::test]
+    async fn find_glob_and_grep_line_match() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("alpha.rs"), b"fn main() {}\n").expect("write rs");
+        std::fs::create_dir(directory.path().join("nested")).expect("create nested");
+        std::fs::write(directory.path().join("nested/beta.rs"), b"target here\n")
+            .expect("write beta");
+        let root = as_string(&directory);
+
+        let found = run_find("*.rs", &[root.clone()], true, 3, true)
+            .await
+            .expect("find succeeds");
+        let records: Vec<serde_json::Value> = found
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSONL"))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["schema_version"], SCHEMA_VERSION);
+        assert_eq!(records[0]["type"], "match");
+        assert_eq!(records[0]["score"], 0);
+        let names: Vec<&str> = records
+            .iter()
+            .map(|record| record["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["alpha.rs", "beta.rs"]);
+
+        let grepped = run_grep("target", &root, 3, true)
+            .await
+            .expect("grep succeeds");
+        let matches: Vec<serde_json::Value> = grepped
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSONL"))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["type"], "match");
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["column"], 1);
+        assert_eq!(matches[0]["text"], "target here");
+    }
+
+    #[tokio::test]
+    async fn cp_mutates_and_dry_run_does_not() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("source.txt"), b"payload").expect("write source");
+        let source = child(&directory, "source.txt");
+        let output_dir = directory.path().join("out");
+        std::fs::create_dir(&output_dir).expect("create out");
+        let destination = output_dir.to_str().expect("UTF-8").to_owned();
+        let preview = child(&directory, "preview.txt");
+
+        let dry = run_cp(&[source.clone()], &preview, "overwrite", true, true)
+            .await
+            .expect("dry copy succeeds");
+        let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["result"]["completed"], 0);
+        assert!(
+            !std::path::Path::new(&preview).exists(),
+            "dry run must not write"
+        );
+
+        let real = run_cp(&[source], &destination, "overwrite", false, true)
+            .await
+            .expect("copy succeeds");
+        let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
+        assert_eq!(real["command"], "cp");
+        assert_eq!(real["dry_run"], false);
+        assert_eq!(real["result"]["completed"], 1);
+        assert_eq!(
+            std::fs::read(output_dir.join("source.txt")).expect("read copy"),
+            b"payload".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn mv_mutates_and_dry_run_does_not() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("movable.txt"), b"move me").expect("write source");
+        let source = child(&directory, "movable.txt");
+        let destination = child(&directory, "moved.txt");
+        let preview = child(&directory, "preview-moved.txt");
+
+        let dry = run_mv(&[source.clone()], &preview, "overwrite", true, false)
+            .await
+            .expect("dry move succeeds");
+        assert!(dry.starts_with("DRY-RUN "));
+        assert!(std::path::Path::new(&source).exists());
+        assert!(!std::path::Path::new(&preview).exists());
+
+        let real = run_mv(&[source.clone()], &destination, "overwrite", false, true)
+            .await
+            .expect("move succeeds");
+        let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
+        assert_eq!(real["result"]["completed"], 1);
+        assert!(!std::path::Path::new(&source).exists());
+        assert_eq!(
+            std::fs::read(&destination).expect("read moved file"),
+            b"move me".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn rm_mutates_and_dry_run_does_not() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("doomed.txt"), b"delete me").expect("write file");
+        let file = child(&directory, "doomed.txt");
+
+        let dry = run_rm(&[file.clone()], true, true, true)
+            .await
+            .expect("dry remove succeeds");
+        let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
+        assert_eq!(dry["command"], "rm");
+        assert_eq!(dry["dry_run"], true);
+        assert!(std::path::Path::new(&file).exists());
+
+        let real = run_rm(&[file.clone()], true, false, true)
+            .await
+            .expect("remove succeeds");
+        let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
+        assert_eq!(real["result"]["completed"], 1);
+        assert!(!std::path::Path::new(&file).exists());
+    }
+
+    #[tokio::test]
+    async fn mkdir_mutates_and_dry_run_does_not() {
+        let directory = temp_dir();
+        let preview = child(&directory, "preview/a/b");
+        let wanted = child(&directory, "real/a/b");
+
+        let dry = run_mkdir(&[preview.clone()], true, true, true)
+            .await
+            .expect("dry mkdir succeeds");
+        let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
+        assert_eq!(dry["command"], "mkdir");
+        assert_eq!(dry["dry_run"], true);
+        assert!(!std::path::Path::new(&preview).exists());
+
+        let real = run_mkdir(&[wanted.clone()], true, false, true)
+            .await
+            .expect("mkdir succeeds");
+        let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
+        assert_eq!(real["result"]["completed"], 1);
+        assert!(std::path::Path::new(&wanted).is_dir());
+    }
+
+    #[tokio::test]
+    async fn rename_mutates_and_dry_run_does_not() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("old.txt"), b"rename me").expect("write file");
+        let from = child(&directory, "old.txt");
+        let preview = child(&directory, "preview.txt");
+        let to = child(&directory, "new.txt");
+
+        let dry = run_rename(&from, &preview, true, true)
+            .await
+            .expect("dry rename succeeds");
+        let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
+        assert_eq!(dry["command"], "rename");
+        assert!(std::path::Path::new(&from).exists());
+        assert!(!std::path::Path::new(&preview).exists());
+
+        let real = run_rename(&from, &to, false, true)
+            .await
+            .expect("rename succeeds");
+        let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
+        assert_eq!(real["result"]["completed"], 1);
+        assert!(!std::path::Path::new(&from).exists());
+        assert_eq!(
+            std::fs::read(&to).expect("read renamed file"),
+            b"rename me".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn hash_known_sha256_vector_and_jsonl() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("abc.txt"), b"abc").expect("write file");
+        let file = child(&directory, "abc.txt");
+
+        let output = run_hash(&[file.clone()], "sha256", None, true)
+            .await
+            .expect("hash succeeds");
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert_eq!(record["schema_version"], SCHEMA_VERSION);
+        assert_eq!(record["type"], "hash");
+        assert_eq!(record["algorithm"], "sha256");
+        assert_eq!(record["name"], "abc.txt");
+        assert_eq!(
+            record["hex"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(
+            record["status"].is_null(),
+            "no status without a checksum file"
+        );
+
+        // With a matching checksum file the status field appears.
+        let mut expected = hash_bytes(b"abc", Algorithm::Sha256);
+        expected.name = Some("abc.txt".to_owned());
+        let checksum_file = child(&directory, "SHA256SUMS");
+        std::fs::write(
+            &checksum_file,
+            format!("{}\n", render_checksum_line(&expected)),
+        )
+        .expect("write checksum file");
+        let verified = run_hash(&[file], "sha256", Some(&checksum_file), true)
+            .await
+            .expect("verified hash succeeds");
+        let record: serde_json::Value =
+            serde_json::from_str(verified.trim_end()).expect("valid JSONL");
+        assert_eq!(record["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn verify_with_generated_checksum_file() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("abc.txt"), b"abc").expect("write file");
+        let root = as_string(&directory);
+        let checksum_file = child(&directory, "SHA256SUMS");
+        let mut expected = hash_bytes(b"abc", Algorithm::Sha256);
+        expected.name = Some("abc.txt".to_owned());
+        std::fs::write(
+            &checksum_file,
+            format!("{}\n", render_checksum_line(&expected)),
+        )
+        .expect("write checksum file");
+
+        let output = run_verify(&root, &checksum_file, true)
+            .await
+            .expect("verify succeeds");
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert_eq!(record["schema_version"], SCHEMA_VERSION);
+        assert_eq!(record["type"], "verify");
+        assert_eq!(record["ok"], true);
+        assert_eq!(record["status"], "ok");
+        assert_eq!(record["expected"], record["actual"]);
+
+        std::fs::write(directory.path().join("abc.txt"), b"tampered").expect("tamper file");
+        let output = run_verify(&root, &checksum_file, true)
+            .await
+            .expect("second verify succeeds");
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert_eq!(record["ok"], false);
+        assert_eq!(record["status"], "mismatch");
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_is_usage() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("a.txt"), b"a").expect("write file");
+        let error = run_cp(
+            &[child(&directory, "a.txt")],
+            &as_string(&directory),
+            "bogus",
+            true,
+            true,
+        )
+        .await
+        .expect_err("invalid policy must fail");
+        assert!(matches!(error, CliError::Usage(_)));
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn cancellation_and_error_conversions() {
+        let cancelled = CliError::Cancelled("stopped".to_owned());
+        assert_eq!(cancelled.exit_code(), 1);
+        assert_eq!(CliError::from(CoreError::Cancelled).exit_code(), 1);
+        assert_eq!(
+            CliError::from(CoreError::Operation("boom".to_owned())).exit_code(),
+            3
+        );
+        assert_eq!(
+            CliError::from(sovera_hash::HashError::InvalidChecksum("x".to_owned())).exit_code(),
+            2
+        );
+        assert_eq!(
+            CliError::from(sovera_hash::HashError::Io("x".to_owned())).exit_code(),
+            3
+        );
     }
 }

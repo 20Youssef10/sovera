@@ -3,7 +3,7 @@
 
 //! Shared fixtures and fakes for SOVERA's test suites.
 //!
-//! This crate provides three VFS fakes and one contract suite:
+//! This crate provides three VFS fakes and two contract suites:
 //!
 //! - [`MemoryVfs`] — an in-memory [`VfsBackend`](sovera_vfs::VfsBackend) with
 //!   an implicit root, deterministic listings and metadata derived from the
@@ -14,7 +14,8 @@
 //! - [`sample_tree`] — a real directory tree in a [`tempfile::TempDir`] for
 //!   tests that need the local backend.
 //!
-//! [`conformance`] contains the backend conformance suite v1.
+//! [`conformance`] contains the backend conformance suite v1 and
+//! [`write_conformance`] the write-contract suite v2.
 //! [`assert_read_dir_contract`] returns human-readable failures instead of
 //! panicking, so callers can attach backend-specific context to whichever
 //! assertion eventually fails. The suite is written once and inherited by
@@ -26,10 +27,12 @@
 pub mod conformance;
 mod memory;
 mod scripted;
+pub mod write_conformance;
 
 pub use conformance::{FixtureWriter, assert_read_dir_contract, memory_fixture};
 pub use memory::MemoryVfs;
 pub use scripted::{Script, ScriptedVfs};
+pub use write_conformance::assert_write_contract;
 
 use std::fs;
 use std::io;

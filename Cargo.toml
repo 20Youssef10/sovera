@@ -5,6 +5,7 @@ members = [
     "crates/sovera-core",
     "crates/sovera-ext",
     "crates/sovera-extwasm",
+    "crates/sovera-hash",
     "crates/sovera-search",
     "crates/sovera-term",
     "crates/sovera-testkit",
@@ -20,6 +21,7 @@ default-members = [
     "crates/sovera-core",
     "crates/sovera-ext",
     "crates/sovera-extwasm",
+    "crates/sovera-hash",
     "crates/sovera-search",
     "crates/sovera-term",
     "crates/sovera-testkit",
@@ -38,18 +40,26 @@ repository = "https://github.com/20Youssef10/sovera"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6"
+md-5 = "0.10"
+regex = "1.11"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
 toml = "0.8"
+trash = "5"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+blake3 = "1.5"
 
 # Internal crates actually consumed today (Cargo 1.100 warns on unused
 # workspace dependencies; add others back when their milestones land).
 sovera-core = { path = "crates/sovera-core" }
+sovera-hash = { path = "crates/sovera-hash" }
+sovera-search = { path = "crates/sovera-search" }
 sovera-vfs = { path = "crates/sovera-vfs" }
 
 [profile.release]

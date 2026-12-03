@@ -19,6 +19,8 @@ tokio.workspace = true
 thiserror.workspace = true
 sovera-core.workspace = true
 sovera-vfs.workspace = true
+sovera-search.workspace = true
+sovera-hash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

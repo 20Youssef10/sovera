@@ -16,20 +16,27 @@
 //! Layer-2 capability grant store ([`grants`]). The main types of each module
 //! are re-exported here; free functions such as [`config::load_or_default`]
 //! remain under their module for clarity.
+//!
+//! M1 adds the operations engine ([`ops`]) with its undo journal and the
+//! bounded bulk-transfer manager ([`transfer`]).
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod grants;
+pub mod ops;
 pub mod store;
+pub mod transfer;
 
 use sovera_vfs::{LocalBackend, VfsBackend};
 use thiserror::Error;
 
 pub use config::{BehaviourConfig, Config, ConfigError, UiConfig};
 pub use grants::{Capability, Grant, GrantError, GrantStore, scope_matches};
-pub use sovera_vfs::{Entry, EntryKind, VfsError, VfsPath};
+pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
+pub use sovera_vfs::{ConflictPolicy, Entry, EntryKind, RemoveMode, VfsError, VfsPath};
 pub use store::{Bookmark, GENESIS_PREV_HASH, Store, StoreError};
+pub use transfer::{TransferManager, TransferProgress, TransferReport};
 
 /// Errors surfaced by the core facade.
 #[derive(Debug, Error)]
@@ -37,6 +44,12 @@ pub enum CoreError {
     /// A failure raised by the virtual file system layer.
     #[error(transparent)]
     Vfs(#[from] VfsError),
+    /// A planned operation or its undo could not be applied.
+    #[error("operation failed: {0}")]
+    Operation(String),
+    /// A transfer was cancelled before it completed.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Returns the crate version recorded by Cargo at build time.

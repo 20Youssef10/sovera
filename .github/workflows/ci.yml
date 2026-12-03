@@ -168,3 +168,78 @@ jobs:
         with:
           args: --no-progress --offline README.md docs
           fail: true
+
+  budgets:
+    name: budgets (P-C1/P-C2/P-F1/P-H1)
+    runs-on: ubuntu-latest
+    needs: core
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build -p sovera-term --locked
+
+      - name: CLI breadth smoke (JSON contracts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOVERA=./target/debug/sovera
+          work=$(mktemp -d)
+          mkdir -p "$work/sub"
+          printf 'alpha beta' > "$work/sub/a.txt"
+
+          out=$("$SOVERA" mkdir "$work/made" --json); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1; assert d["command"]=="mkdir"' "$out"
+          out=$("$SOVERA" cp "$work/copy.txt" --source "$work/sub/a.txt" --json); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1; assert d["command"]=="cp"' "$out"
+          cmp "$work/sub/a.txt" "$work/copy.txt"
+
+          out=$("$SOVERA" hash "$work/copy.txt" --algorithm sha256 --jsonl); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1; assert any(isinstance(v,str) and len(v)==64 for v in d.values())' <<< "$out"
+          out=$("$SOVERA" find alpha --root "$work" --glob --jsonl); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1' <<< "$out"
+          out=$("$SOVERA" grep beta "$work" --jsonl); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1' <<< "$out"
+
+          out=$("$SOVERA" rm "$work/copy.txt" --dry-run --json); echo "$out"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["dry_run"] is True' "$out"
+          test -f "$work/copy.txt"
+          "$SOVERA" rm "$work/copy.txt" --json >/dev/null
+          test ! -f "$work/copy.txt"
+
+      - name: Fuzzy filter budget (P-F1)
+        run: cargo test -p sovera-search --locked fuzzy_filter_handles_one_hundred_thousand_names_quickly
+
+      - name: Hashing budget (P-H1)
+        run: cargo test -p sovera-hash --locked sixteen_megabytes_streams_quickly
+
+      - name: CLI overhead budgets (P-C1/P-C2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          printf x > "$dir/a.txt"
+          ./target/debug/sovera ls "$dir" --json >/dev/null
+          python3 - "$dir" <<'PY'
+          import statistics, subprocess, sys, time
+          directory = sys.argv[1]
+          samples = []
+          for _ in range(10):
+              start = time.perf_counter()
+              subprocess.run(["./target/debug/sovera", "ls", directory, "--json"],
+                             stdout=subprocess.DEVNULL, check=True)
+              samples.append((time.perf_counter() - start) * 1000)
+          median = statistics.median(samples)
+          print(f"median CLI ls: {median:.1f} ms (budget 300 ms on shared CI)")
+          assert median < 300, median
+          PY

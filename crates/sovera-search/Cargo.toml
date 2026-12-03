@@ -7,3 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "Fuzzy name matching and search primitives for SOVERA."
 publish = false
+
+[dependencies]
+regex.workspace = true
+sovera-vfs.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

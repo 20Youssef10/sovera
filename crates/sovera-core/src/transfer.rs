@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! Bounded, cancellable bulk transfers.
+//!
+//! [`TransferManager`] runs one task per file but admits at most `workers`
+//! tasks at a time using a [`Semaphore`]. Each task emits progress over an
+//! in-memory channel; the calling face receives a single, ordered callback
+//! stream without needing `'static` closures or its own event loop.
+//!
+//! Cancellation is checked *between* files, never in the middle of a backend
+//! copy. That means a cancelled transfer leaves no partial file of its own: a
+//! file is either fully copied by the backend or not started at all. Backends
+//! that implement resumable or temporary-file writes keep their own policy.
+//!
+//! Every successful copy is verified by comparing the destination size from
+//! [`VfsBackend::metadata`] against the source size. A mismatch is counted as
+//! a failure in [`TransferReport::failed`] even though the backend reported
+//! success.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sovera_vfs::{ConflictPolicy, LocalBackend, VfsBackend, VfsPath};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+
+use crate::CoreError;
+use crate::ops::resolve_target;
+
+/// A snapshot of a transfer in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    /// Bytes verified as written so far.
+    pub bytes: u64,
+    /// Sum of the source sizes known before the transfer started.
+    pub total: u64,
+    /// Files that have finished, including skipped, failed and cancelled ones.
+    pub files_done: usize,
+    /// Total number of files submitted.
+    pub files_total: usize,
+}
+
+/// The result of a completed transfer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferReport {
+    /// Bytes verified as written.
+    pub bytes: u64,
+    /// Number of files copied and verified successfully.
+    pub files: usize,
+    /// Human-readable descriptions of failed or mismatched files.
+    pub failed: Vec<String>,
+}
+
+/// Runs bulk copies with bounded parallelism and cooperative cancellation.
+#[derive(Debug, Clone)]
+pub struct TransferManager {
+    backend: Arc<LocalBackend>,
+    workers: usize,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Default for TransferManager {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl TransferManager {
+    /// Creates a manager with `workers` concurrent file tasks.
+    ///
+    /// Values below one are clamped to one, so the constructor is infallible.
+    pub fn new(workers: usize) -> Self {
+        Self {
+            backend: Arc::new(LocalBackend::new()),
+            workers: workers.max(1),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Requests cancellation of all in-flight and future transfers.
+    ///
+    /// Cancellation is sticky: construct a new manager to start a fresh
+    /// transfer after cancelling this one.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` after [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Copies `pairs` and reports progress through `on_progress`.
+    ///
+    /// Progress is emitted at least once per started file and once more when
+    /// cancellation is observed. The callback runs on the task that drives the
+    /// transfer, so it should be cheap and must not block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Cancelled`] when cancellation was requested before
+    /// or during the transfer. Storage failures are per-file and collected in
+    /// [`TransferReport::failed`] instead.
+    pub async fn copy_many<F>(
+        &self,
+        pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)>,
+        on_progress: F,
+    ) -> Result<TransferReport, CoreError>
+    where
+        F: Fn(TransferProgress) + Send + Sync,
+    {
+        if self.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let files_total = pairs.len();
+        let mut total = 0u64;
+        for (src, _, _) in &pairs {
+            if let Ok(entry) = self.backend.metadata(src).await {
+                total = total.saturating_add(entry.size);
+            }
+        }
+
+        let emit = |bytes: u64, files_done: usize| {
+            on_progress(TransferProgress {
+                bytes,
+                total,
+                files_done,
+                files_total,
+            });
+        };
+
+        let semaphore = Arc::new(Semaphore::new(self.workers));
+        let (sender, mut receiver) = mpsc::unbounded_channel::<ProgressEvent>();
+        let mut tasks = JoinSet::new();
+
+        for (src, dst, policy) in pairs {
+            let backend = Arc::clone(&self.backend);
+            let semaphore = Arc::clone(&semaphore);
+            let cancelled = Arc::clone(&self.cancelled);
+            let sender = sender.clone();
+            tasks.spawn(async move {
+                let outcome = copy_one(
+                    &backend, &semaphore, &cancelled, &src, &dst, policy, &sender,
+                )
+                .await;
+                let _ = sender.send(ProgressEvent::Finished { outcome });
+            });
+        }
+        // With the producer handle dropped, `recv` ends once every task has
+        // sent its final event and exited.
+        drop(sender);
+
+        let mut bytes = 0u64;
+        let mut files_done = 0usize;
+        let mut files_ok = 0usize;
+        let mut failed = Vec::new();
+        let mut cancellation_emitted = false;
+
+        while let Some(event) = receiver.recv().await {
+            match event {
+                ProgressEvent::Started => emit(bytes, files_done),
+                ProgressEvent::Copied(written) => {
+                    bytes = bytes.saturating_add(written);
+                    emit(bytes, files_done);
+                }
+                ProgressEvent::Finished { outcome } => {
+                    files_done += 1;
+                    match outcome {
+                        FileOutcome::Ok => files_ok += 1,
+                        FileOutcome::Failed(message) => failed.push(message),
+                        FileOutcome::Cancelled => {
+                            if !cancellation_emitted {
+                                cancellation_emitted = true;
+                                emit(bytes, files_done);
+                            }
+                        }
+                    }
+                    emit(bytes, files_done);
+                }
+            }
+        }
+
+        // Join every task so panics are surfaced as failures rather than being
+        // silently dropped with the JoinSet.
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(error) = joined {
+                failed.push(format!("transfer task failed: {error}"));
+            }
+        }
+
+        if self.is_cancelled() || cancellation_emitted {
+            if !cancellation_emitted {
+                emit(bytes, files_done);
+            }
+            return Err(CoreError::Cancelled);
+        }
+
+        Ok(TransferReport {
+            bytes,
+            files: files_ok,
+            failed,
+        })
+    }
+}
+
+/// Outcome of one file task.
+#[derive(Debug)]
+enum FileOutcome {
+    Ok,
+    Failed(String),
+    Cancelled,
+}
+
+/// Events sent from file tasks to the progress loop.
+#[derive(Debug)]
+enum ProgressEvent {
+    Started,
+    Copied(u64),
+    Finished { outcome: FileOutcome },
+}
+
+/// Copies and verifies one file, emitting its progress events.
+async fn copy_one(
+    backend: &LocalBackend,
+    semaphore: &Semaphore,
+    cancelled: &AtomicBool,
+    src: &VfsPath,
+    dst: &VfsPath,
+    policy: ConflictPolicy,
+    sender: &mpsc::UnboundedSender<ProgressEvent>,
+) {
+    let permit = match semaphore.acquire().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            finish(
+                sender,
+                FileOutcome::Failed(format!("{src}: transfer semaphore closed: {error}")),
+            );
+            return;
+        }
+    };
+
+    // The only cancellation point: between files, before any write begins.
+    if cancelled.load(Ordering::SeqCst) {
+        finish(sender, FileOutcome::Cancelled);
+        drop(permit);
+        return;
+    }
+
+    let _ = sender.send(ProgressEvent::Started);
+
+    let source = match backend.metadata(src).await {
+        Ok(entry) => entry,
+        Err(error) => {
+            finish(sender, FileOutcome::Failed(format!("{src}: {error}")));
+            return;
+        }
+    };
+    let target = match resolve_target(backend, dst, policy).await {
+        Ok(target) => target,
+        Err(error) => {
+            finish(sender, FileOutcome::Failed(format!("{dst}: {error}")));
+            return;
+        }
+    };
+
+    match backend.copy_file(src, dst, policy).await {
+        Ok(written) => match backend.metadata(&target).await {
+            Ok(destination) if destination.size == source.size => {
+                let _ = sender.send(ProgressEvent::Copied(written));
+                finish(sender, FileOutcome::Ok);
+            }
+            Ok(destination) => finish(
+                sender,
+                FileOutcome::Failed(format!(
+                    "verification failed for {dst}: expected {} bytes, found {} at {target}",
+                    source.size, destination.size
+                )),
+            ),
+            Err(error) => finish(
+                sender,
+                FileOutcome::Failed(format!("verification failed for {dst}: {error}")),
+            ),
+        },
+        Err(error) => finish(
+            sender,
+            FileOutcome::Failed(format!("{src} -> {dst}: {error}")),
+        ),
+    }
+}
+
+/// Sends the final event for a file.
+fn finish(sender: &mpsc::UnboundedSender<ProgressEvent>, outcome: FileOutcome) {
+    let _ = sender.send(ProgressEvent::Finished { outcome });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use sovera_vfs::{ConflictPolicy, VfsPath};
+
+    use super::{TransferManager, TransferProgress};
+    use crate::CoreError;
+
+    #[tokio::test]
+    async fn copy_many_copies_twelve_files_with_three_workers() {
+        let source_dir = tempfile::tempdir().expect("source dir");
+        let destination_dir = tempfile::tempdir().expect("destination dir");
+        let mut pairs = Vec::new();
+        for index in 0..12 {
+            let name = format!("file-{index:02}.txt");
+            let payload = format!("payload {index}");
+            let source = source_dir.path().join(&name);
+            std::fs::write(&source, payload.as_bytes()).expect("write source");
+            pairs.push((
+                VfsPath::local(source),
+                VfsPath::local(destination_dir.path().join(&name)),
+                ConflictPolicy::Overwrite,
+            ));
+        }
+        let expected_bytes: u64 = (0..12)
+            .map(|index| format!("payload {index}").len() as u64)
+            .sum();
+
+        let ticks: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&ticks);
+        let manager = TransferManager::new(3);
+        let report = manager
+            .copy_many(pairs, |progress| {
+                recorder.lock().expect("lock progress").push(progress);
+            })
+            .await
+            .expect("copy many");
+
+        assert!(
+            report.failed.is_empty(),
+            "unexpected failures: {:?}",
+            report.failed
+        );
+        assert_eq!(report.files, 12);
+        assert_eq!(report.bytes, expected_bytes);
+
+        let observed = ticks.lock().expect("lock progress").clone();
+        assert!(observed.len() >= 12, "expected at least one tick per file");
+        assert_eq!(observed[0].files_total, 12);
+        assert_eq!(observed[0].total, expected_bytes);
+        assert!(observed.iter().any(|tick| tick.files_done == 12));
+        assert!(observed.iter().any(|tick| tick.bytes == expected_bytes));
+
+        for index in 0..12 {
+            let name = format!("file-{index:02}.txt");
+            let expected = format!("payload {index}");
+            assert_eq!(
+                std::fs::read(destination_dir.path().join(&name)).expect("read destination"),
+                expected.into_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_from_progress_callback_stops_before_all_files() {
+        let source_dir = tempfile::tempdir().expect("source dir");
+        let destination_dir = tempfile::tempdir().expect("destination dir");
+        let mut pairs = Vec::new();
+        for index in 0..12 {
+            let name = format!("cancel-{index:02}.txt");
+            let source = source_dir.path().join(&name);
+            std::fs::write(&source, format!("payload {index}")).expect("write source");
+            pairs.push((
+                VfsPath::local(source),
+                VfsPath::local(destination_dir.path().join(&name)),
+                ConflictPolicy::Overwrite,
+            ));
+        }
+
+        let manager = TransferManager::new(3);
+        let result = manager.copy_many(pairs, |_| manager.cancel()).await;
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        assert!(manager.is_cancelled());
+
+        let copied = std::fs::read_dir(destination_dir.path())
+            .expect("read destination")
+            .count();
+        assert!(
+            copied < 12,
+            "cancellation should stop early, got {copied} files"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_source_is_reported_but_other_files_are_copied() {
+        let source_dir = tempfile::tempdir().expect("source dir");
+        let destination_dir = tempfile::tempdir().expect("destination dir");
+        let good = source_dir.path().join("good.txt");
+        std::fs::write(&good, b"present").expect("write source");
+        let good_destination = VfsPath::local(destination_dir.path().join("good.txt"));
+
+        let pairs = vec![
+            (
+                VfsPath::local(source_dir.path().join("absent.txt")),
+                VfsPath::local(destination_dir.path().join("absent.txt")),
+                ConflictPolicy::Overwrite,
+            ),
+            (
+                VfsPath::local(&good),
+                good_destination.clone(),
+                ConflictPolicy::Overwrite,
+            ),
+        ];
+
+        let manager = TransferManager::new(2);
+        let report = manager.copy_many(pairs, |_| {}).await.expect("copy many");
+        assert_eq!(report.files, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("absent.txt"));
+        assert_eq!(report.bytes, b"present".len() as u64);
+        assert_eq!(
+            std::fs::read(good_destination.as_str()).expect("read destination"),
+            b"present".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_manager_rejects_a_transfer() {
+        let manager = TransferManager::new(4);
+        manager.cancel();
+        let result = manager.copy_many(Vec::new(), |_| {}).await;
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+    }
+}

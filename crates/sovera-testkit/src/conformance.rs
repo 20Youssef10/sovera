@@ -9,11 +9,15 @@
 //! to the assertion that eventually fails, and can run several backends in
 //! one test to compare their behaviour.
 //!
-//! [`VfsBackend`](sovera_vfs::VfsBackend) is read-only, so the suite also
-//! takes [`FixtureWriter`], a small write surface implemented by both the
-//! in-tree backends. Its checks cover the caller-seeded tree, derived entry
-//! metadata, directory probing, unknown paths, file sizes, a 1,000-entry
-//! listing and a unicode round trip.
+//! The suite also takes [`FixtureWriter`], a small seeding surface kept from
+//! the read-only days of [`VfsBackend`](sovera_vfs::VfsBackend) so the v1
+//! checks stay unchanged. Its checks cover the caller-seeded tree, derived
+//! entry metadata, directory probing, unknown paths, file sizes, a 1,000-entry
+//! listing and a unicode round trip. For the write contract itself see
+//! [`crate::write_conformance`].
+
+// The write operations now live on VfsBackend too, so every call to the
+// seeding surface uses UFCS to keep the two same-named methods unambiguous.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,11 +34,12 @@ const EMPTY_NAME: &str = "sovera-conformance-empty.bin";
 const UNICODE_NAME: &str = "café-α.txt";
 const UNICODE_CONTENT: &[u8] = b"unicode";
 
-/// The minimal write surface the conformance suite needs to seed its checks.
+/// The minimal seeding surface the read conformance suite needs.
 ///
-/// `VfsBackend` deliberately exposes no write operations, so each backend
-/// implements this companion trait. Implementations create or overwrite the
-/// named child of `parent` and tolerate an existing directory.
+/// This companion trait predates the write operations on `VfsBackend`; it is
+/// retained so the v1 suite and its fixtures remain source-compatible.
+/// Implementations create or overwrite the named child of `parent` and
+/// tolerate an existing directory.
 #[async_trait::async_trait]
 pub trait FixtureWriter: Send + Sync {
     /// Creates `parent/name` as a directory, tolerating an existing one.
@@ -304,7 +309,7 @@ async fn check_bulk_listing<B>(backend: &B, root: &VfsPath, failures: &mut Vec<S
 where
     B: FixtureWriter + VfsBackend + ?Sized,
 {
-    if let Err(error) = backend.create_dir(root, BULK_DIRECTORY).await {
+    if let Err(error) = FixtureWriter::create_dir(backend, root, BULK_DIRECTORY).await {
         failures.push(format!(
             "could not create '{BULK_DIRECTORY}' in {root}: {error}"
         ));
