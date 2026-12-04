@@ -11,6 +11,7 @@
 
 mod support;
 
+use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
 use sovera_tui::{AppState, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome, render_state};
 use sovera_vfs::{Entry, EntryKind, VfsPath};

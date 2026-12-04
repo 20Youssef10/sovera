@@ -14,9 +14,8 @@ mod support;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 
-use portable_pty::{CommandBuilder, PtySize, PtySystem, native_pty_system};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use support::FixtureDir;
 
@@ -80,7 +79,8 @@ fn tui_shows_fixture_and_terminates_on_q() {
         .unwrap();
 
     let mut command = CommandBuilder::new(binary);
-    command.arg("tui").arg(directory.path());
+    command.arg("tui");
+    command.arg(directory.path());
     let mut child = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
 
@@ -110,6 +110,6 @@ fn tui_shows_fixture_and_terminates_on_q() {
         "the rendered listing must contain the fixture name: {text}"
     );
 
-    let status: ExitStatus = child.wait().unwrap();
+    let status = child.wait().unwrap();
     assert!(status.success(), "q must exit cleanly, got {status}");
 }

@@ -33,10 +33,11 @@ fn fixture_root() -> VfsPath {
 
 /// Builds an [`Entry`] directly, so snapshot cases need no filesystem.
 fn entry(name: &str, kind: EntryKind) -> Entry {
+    let size = if kind == EntryKind::File { 12 } else { 0 };
     Entry {
         name: name.to_owned(),
         kind,
-        size: if kind == EntryKind::File { 12 } else { 0 },
+        size,
         modified: Some(1_700_000_000),
         read_only: false,
         hidden: name.starts_with('.'),
