@@ -980,11 +980,10 @@ impl TuiApp {
                 if let Some(parent) = parent {
                     self.load_dir(index, parent, None);
                 }
-                if let (Some(pane), Some(name)) = (self.state.pane_mut(index), name) {
-                    if let Some(position) = pane.entries.iter().position(|entry| entry.name == name)
-                    {
-                        pane.selected = position;
-                    }
+                if let (Some(pane), Some(name)) = (self.state.pane_mut(index), name)
+                    && let Some(position) = pane.entries.iter().position(|entry| entry.name == name)
+                {
+                    pane.selected = position;
                 }
                 self.state.status = format!("Jumped to {label}");
             }
@@ -1234,14 +1233,13 @@ impl TuiApp {
                         RowState::Done
                     };
                 }
-                self.state.transfer.progress = snapshots.last().copied().or_else(|| {
-                    Some(TransferProgress {
+                self.state.transfer.progress =
+                    snapshots.last().copied().or(Some(TransferProgress {
                         bytes: report.bytes,
                         total: report.bytes,
                         files_done: report.files,
                         files_total: rows.len(),
-                    })
-                });
+                    }));
                 self.state.transfer.running = false;
                 self.state.transfer.finished = true;
                 self.state.status = format!(
@@ -1377,12 +1375,12 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(io_error)?;
         loop {
             terminal.draw(|frame| app.render(frame)).map_err(io_error)?;
-            if let Event::Key(key) = crossterm::event::read().map_err(io_error)? {
-                if key.kind == KeyEventKind::Press {
-                    let outcome = app.handle_key(key)?;
-                    if outcome != TuiOutcome::Continue {
-                        return Ok(outcome);
-                    }
+            if let Event::Key(key) = crossterm::event::read().map_err(io_error)?
+                && key.kind == KeyEventKind::Press
+            {
+                let outcome = app.handle_key(key)?;
+                if outcome != TuiOutcome::Continue {
+                    return Ok(outcome);
                 }
             }
         }
