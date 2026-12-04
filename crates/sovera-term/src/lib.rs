@@ -1354,7 +1354,7 @@ mod command_tests {
             .expect("write beta");
         let root = as_string(&directory);
 
-        let found = run_find("*.rs", &[root.clone()], true, 3, true)
+        let found = run_find("*.rs", std::slice::from_ref(&root), true, 3, true)
             .await
             .expect("find succeeds");
         let records: Vec<serde_json::Value> = found
@@ -1395,9 +1395,15 @@ mod command_tests {
         let destination = output_dir.to_str().expect("UTF-8").to_owned();
         let preview = child(&directory, "preview.txt");
 
-        let dry = run_cp(&[source.clone()], &preview, "overwrite", true, true)
-            .await
-            .expect("dry copy succeeds");
+        let dry = run_cp(
+            std::slice::from_ref(&source),
+            &preview,
+            "overwrite",
+            true,
+            true,
+        )
+        .await
+        .expect("dry copy succeeds");
         let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
         assert_eq!(dry["dry_run"], true);
         assert_eq!(dry["result"]["completed"], 0);
@@ -1427,16 +1433,28 @@ mod command_tests {
         let destination = child(&directory, "moved.txt");
         let preview = child(&directory, "preview-moved.txt");
 
-        let dry = run_mv(&[source.clone()], &preview, "overwrite", true, false)
-            .await
-            .expect("dry move succeeds");
+        let dry = run_mv(
+            std::slice::from_ref(&source),
+            &preview,
+            "overwrite",
+            true,
+            false,
+        )
+        .await
+        .expect("dry move succeeds");
         assert!(dry.starts_with("DRY-RUN "));
         assert!(std::path::Path::new(&source).exists());
         assert!(!std::path::Path::new(&preview).exists());
 
-        let real = run_mv(&[source.clone()], &destination, "overwrite", false, true)
-            .await
-            .expect("move succeeds");
+        let real = run_mv(
+            std::slice::from_ref(&source),
+            &destination,
+            "overwrite",
+            false,
+            true,
+        )
+        .await
+        .expect("move succeeds");
         let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
         assert_eq!(real["result"]["completed"], 1);
         assert!(!std::path::Path::new(&source).exists());
@@ -1452,7 +1470,7 @@ mod command_tests {
         std::fs::write(directory.path().join("doomed.txt"), b"delete me").expect("write file");
         let file = child(&directory, "doomed.txt");
 
-        let dry = run_rm(&[file.clone()], true, true, true)
+        let dry = run_rm(std::slice::from_ref(&file), true, true, true)
             .await
             .expect("dry remove succeeds");
         let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
@@ -1460,7 +1478,7 @@ mod command_tests {
         assert_eq!(dry["dry_run"], true);
         assert!(std::path::Path::new(&file).exists());
 
-        let real = run_rm(&[file.clone()], true, false, true)
+        let real = run_rm(std::slice::from_ref(&file), true, false, true)
             .await
             .expect("remove succeeds");
         let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
@@ -1474,7 +1492,7 @@ mod command_tests {
         let preview = child(&directory, "preview/a/b");
         let wanted = child(&directory, "real/a/b");
 
-        let dry = run_mkdir(&[preview.clone()], true, true, true)
+        let dry = run_mkdir(std::slice::from_ref(&preview), true, true, true)
             .await
             .expect("dry mkdir succeeds");
         let dry: serde_json::Value = serde_json::from_str(&dry).expect("valid JSON");
@@ -1482,7 +1500,7 @@ mod command_tests {
         assert_eq!(dry["dry_run"], true);
         assert!(!std::path::Path::new(&preview).exists());
 
-        let real = run_mkdir(&[wanted.clone()], true, false, true)
+        let real = run_mkdir(std::slice::from_ref(&wanted), true, false, true)
             .await
             .expect("mkdir succeeds");
         let real: serde_json::Value = serde_json::from_str(&real).expect("valid JSON");
@@ -1524,7 +1542,7 @@ mod command_tests {
         std::fs::write(directory.path().join("abc.txt"), b"abc").expect("write file");
         let file = child(&directory, "abc.txt");
 
-        let output = run_hash(&[file.clone()], "sha256", None, true)
+        let output = run_hash(std::slice::from_ref(&file), "sha256", None, true)
             .await
             .expect("hash succeeds");
         let record: serde_json::Value =
