@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+
+[package]
+name = "sovera-tui"
+description = "Terminal user interface for SOVERA (tabs, dual panes, preview and transfers)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crossterm = { workspace = true }
+dirs = { workspace = true }
+ratatui = { workspace = true, features = ["crossterm"] }
+serde = { workspace = true }
+sovera-core = { workspace = true }
+sovera-search = { workspace = true }
+sovera-vfs = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+portable-pty = { workspace = true }

@@ -5,7 +5,20 @@
 //!
 //! Argument parsing, help rendering and exit-code mapping live here; the
 //! actual commands are implemented in the library so they stay testable.
+//!
+//! # argv dispatch: TTY versus pipe
+//!
+//! When a subcommand is present, dispatch is explicit by name: the thirteen
+//! scriptable commands and the two terminal commands ([`Command::Tui`] and
+//! [`Command::Pick`]) are dispatched without inspecting stdin, so no existing
+//! subcommand ever opens a TUI. When no subcommand is present, stdin decides:
+//! an interactive terminal launches the full-screen TUI at the current
+//! directory, while a pipe or redirect keeps the historical scriptable
+//! behaviour — help on stderr and exit status 2, which the non-TTY CI smoke
+//! test relies on.
 
+use std::error::Error;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -13,6 +26,8 @@ use sovera_term::{
     CliError, run_cp, run_du, run_find, run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename,
     run_rm, run_stat, run_tree, run_verify,
 };
+use sovera_tui::{TuiError, TuiOutcome};
+use sovera_vfs::VfsPath;
 
 /// SOVERA file manager: scriptable terminal interface.
 #[derive(Debug, Parser)]
@@ -253,6 +268,24 @@ enum Command {
         #[arg(long)]
         jsonl: bool,
     },
+
+    /// Launch the full-screen terminal interface at PATH (default ".").
+    Tui {
+        /// Directory to open; defaults to the current directory.
+        #[arg(default_value = ".")]
+        path: String,
+    },
+
+    /// Interactive path picker that prints chosen paths to stdout.
+    Pick {
+        /// Allow more than one selection; otherwise only the first is used.
+        #[arg(long)]
+        multi: bool,
+
+        /// Restrict the picker to directories.
+        #[arg(long)]
+        dir: bool,
+    },
 }
 
 #[tokio::main]
@@ -260,7 +293,12 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let Some(command) = cli.command else {
-        // No subcommand: show help on stderr and treat it as a usage error.
+        // No subcommand: an interactive stdin opens the TUI at the current
+        // directory; a pipe/redirect keeps the scriptable behaviour (help on
+        // stderr, usage status 2) so CI's non-TTY smoke test is unaffected.
+        if std::io::stdin().is_terminal() {
+            return launch_tui(".");
+        }
         let mut help = Cli::command().render_help().to_string();
         if !help.ends_with('\n') {
             help.push('\n');
@@ -335,6 +373,48 @@ async fn main() -> ExitCode {
             hashfile,
             jsonl,
         } => emit(run_verify(&path, &hashfile, jsonl).await),
+        Command::Tui { path } => launch_tui(&path),
+        Command::Pick { multi, dir } => run_pick(multi, dir),
+    }
+}
+
+/// Parses `path` and launches the full-screen TUI, mapping failures onto the
+/// stable exit-code table.
+///
+/// Every successful outcome (`Quit`, `Cancelled`, `Continue` or `Selected`)
+/// ends the invocation cleanly with status 0.
+fn launch_tui(path: &str) -> ExitCode {
+    let root = match VfsPath::parse(path) {
+        Ok(root) => root,
+        Err(error) => return emit_err(CliError::from(error)),
+    };
+    emit_tui_outcome(sovera_tui::run(root))
+}
+
+/// Runs the directory picker and prints each chosen path on its own line.
+///
+/// An empty selection or cancellation returns status 1 (nnn-style); a
+/// non-empty selection returns 0. Without `--multi` only the first selection
+/// is honoured.
+fn run_pick(multi: bool, dir: bool) -> ExitCode {
+    // `--dir` is accepted for CLI compatibility: the agreed `run_picker(root)`
+    // API has no filter parameter, so restricting the picker to directories is
+    // left to the picker crate. See the deviation notes in the handover report.
+    let _ = dir;
+    let root = match VfsPath::parse(".") {
+        Ok(root) => root,
+        Err(error) => return emit_err(CliError::from(error)),
+    };
+    match sovera_tui::run_picker(root) {
+        Ok(Some(paths)) if !paths.is_empty() => {
+            let shown = if multi { &paths[..] } else { &paths[..1] };
+            for path in shown {
+                println!("{}", path.as_str());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(_) => ExitCode::from(1),
+        Err(error) => emit_tui_error(&error),
     }
 }
 
@@ -345,11 +425,47 @@ fn emit(result: Result<String, CliError>) -> ExitCode {
             print!("{output}");
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            eprintln!("{error}");
-            exit_code(error.exit_code())
-        }
+        Err(error) => emit_err(error),
     }
+}
+
+/// Prints a [`CliError`] and converts its stable code into a process status.
+fn emit_err(error: CliError) -> ExitCode {
+    eprintln!("{error}");
+    exit_code(error.exit_code())
+}
+
+/// Turns a TUI invocation result into a process status; any successful outcome
+/// is a clean exit, failures go through [`emit_tui_error`].
+fn emit_tui_outcome(result: Result<TuiOutcome, TuiError>) -> ExitCode {
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => emit_tui_error(&error),
+    }
+}
+
+/// Prints a TUI failure and maps it onto the stable CLI exit-code table.
+fn emit_tui_error(error: &TuiError) -> ExitCode {
+    let cli_error = tui_to_cli_error(error);
+    eprintln!("{cli_error}");
+    exit_code(cli_error.exit_code())
+}
+
+/// Converts an opaque TUI error into a [`CliError`].
+///
+/// `sovera-tui` owns its `TuiError` variants, so this crate deliberately does
+/// not pattern-match them. Instead the standard error source chain is walked:
+/// an underlying [`std::io::Error`] becomes [`CliError::Io`] (exit 3) and any
+/// other terminal-backend failure becomes [`CliError::Backend`] (exit 5).
+fn tui_to_cli_error(error: &TuiError) -> CliError {
+    let mut current: Option<&(dyn Error + 'static)> = Some(error as &(dyn Error + 'static));
+    while let Some(source) = current {
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>() {
+            return CliError::Io(io_error.to_string());
+        }
+        current = source.source();
+    }
+    CliError::Backend(error.to_string())
 }
 
 /// Converts a stable CLI exit code into a process status.

@@ -10,6 +10,7 @@ members = [
     "crates/sovera-term",
     "crates/sovera-testkit",
     "crates/sovera-theme",
+    "crates/sovera-tui",
     "crates/sovera-vfs",
     "gui/app",
     "gui/native",
@@ -26,6 +27,7 @@ default-members = [
     "crates/sovera-term",
     "crates/sovera-testkit",
     "crates/sovera-theme",
+    "crates/sovera-tui",
     "crates/sovera-vfs",
 ]
 
@@ -38,9 +40,13 @@ repository = "https://github.com/20Youssef10/sovera"
 
 [workspace.dependencies]
 async-trait = "0.1"
+insta = "1"
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
 dirs = "6"
 md-5 = "0.10"
+portable-pty = "0.8"
+ratatui = "0.30"
 regex = "1.11"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -60,6 +66,7 @@ blake3 = "1.5"
 sovera-core = { path = "crates/sovera-core" }
 sovera-hash = { path = "crates/sovera-hash" }
 sovera-search = { path = "crates/sovera-search" }
+sovera-tui = { path = "crates/sovera-tui" }
 sovera-vfs = { path = "crates/sovera-vfs" }
 
 [profile.release]

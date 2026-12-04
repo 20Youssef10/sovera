@@ -21,6 +21,7 @@ sovera-core.workspace = true
 sovera-vfs.workspace = true
 sovera-search.workspace = true
 sovera-hash.workspace = true
+sovera-tui.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
