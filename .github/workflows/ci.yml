@@ -206,7 +206,7 @@ jobs:
 
           out=$("$SOVERA" hash "$work/copy.txt" --algorithm sha256 --jsonl); echo "$out"
           python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1; assert any(isinstance(v,str) and len(v)==64 for v in d.values())' <<< "$out"
-          out=$("$SOVERA" find alpha --root "$work" --glob --jsonl); echo "$out"
+          out=$("$SOVERA" find '*.txt' --root "$work" --glob --jsonl); echo "$out"
           python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1' <<< "$out"
           out=$("$SOVERA" grep beta "$work" --jsonl); echo "$out"
           python3 -c 'import json,sys; d=json.loads(sys.stdin.readline()); assert d["schema_version"]==1' <<< "$out"
