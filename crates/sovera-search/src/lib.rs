@@ -456,9 +456,11 @@ mod search_tests {
         std::fs::write(directory.path().join("alpha.txt"), b"x").expect("write alpha");
         std::fs::write(directory.path().join("beta.rs"), b"x").expect("write beta");
         std::fs::create_dir(directory.path().join("nested")).expect("create nested");
-        std::fs::write(directory.path().join("nested/gamma.rs"), b"x").expect("write gamma");
+        std::fs::write(directory.path().join("nested").join("gamma.rs"), b"x")
+            .expect("write gamma");
         std::fs::create_dir(directory.path().join(".git")).expect("create .git");
-        std::fs::write(directory.path().join(".git/config.rs"), b"x").expect("write config");
+        std::fs::write(directory.path().join(".git").join("config.rs"), b"x")
+            .expect("write config");
 
         let backend = LocalBackend::new();
         let root = VfsPath::local(directory.path());
@@ -494,7 +496,8 @@ mod search_tests {
         let directory = tempfile::tempdir().expect("temp directory");
         std::fs::write(directory.path().join("alpha.txt"), b"x").expect("write alpha");
         std::fs::create_dir(directory.path().join("nested")).expect("create nested");
-        std::fs::write(directory.path().join("nested/gamma.rs"), b"x").expect("write gamma");
+        std::fs::write(directory.path().join("nested").join("gamma.rs"), b"x")
+            .expect("write gamma");
 
         let backend = LocalBackend::new();
         let root = VfsPath::local(directory.path());
@@ -507,7 +510,7 @@ mod search_tests {
         assert!(matches[0].score > 0);
         assert_eq!(
             matches[0].path,
-            VfsPath::local(directory.path().join("nested/gamma.rs"))
+            VfsPath::local(directory.path().join("nested").join("gamma.rs"))
         );
     }
 
@@ -540,7 +543,7 @@ mod search_tests {
     #[tokio::test]
     async fn deep_tree_respects_max_depth() {
         let directory = tempfile::tempdir().expect("temp directory");
-        let leaf_directory = directory.path().join("a/b/c");
+        let leaf_directory = directory.path().join("a").join("b").join("c");
         std::fs::create_dir_all(&leaf_directory).expect("create deep tree");
         std::fs::write(leaf_directory.join("leaf.txt"), b"needle\n").expect("write leaf");
 
