@@ -537,7 +537,7 @@ mod tests {
 
         let source_path = VfsPath::local(&source);
         let plan = OpsEngine::plan_copy(
-            &[source_path.clone()],
+            std::slice::from_ref(&source_path),
             &VfsPath::local(&destination),
             ConflictPolicy::Overwrite,
         );
@@ -580,7 +580,7 @@ mod tests {
             ]
         );
 
-        let removals = OpsEngine::plan_remove(&[first.clone()], RemoveMode::Trash);
+        let removals = OpsEngine::plan_remove(std::slice::from_ref(&first), RemoveMode::Trash);
         assert_eq!(
             removals.actions,
             vec![Op::Remove {

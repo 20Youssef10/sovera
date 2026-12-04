@@ -1107,8 +1107,8 @@ pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<Strin
                 };
                 (hash.hex, status)
             }
-            Err(CliError::NotFound(_)) => (String::new(), "missing"),
-            Err(error) => return Err(error),
+            Err(VfsError::NotFound(_)) => (String::new(), "missing"),
+            Err(error) => return Err(CliError::from(error)),
         };
         let ok = status == "ok";
 
@@ -1255,7 +1255,7 @@ mod tests {
 #[cfg(test)]
 mod command_tests {
     use sovera_core::CoreError;
-    use sovera_hash::{Algorithm, Hash, hash_bytes, render_checksum_line};
+    use sovera_hash::{Algorithm, hash_bytes, render_checksum_line};
 
     use super::{
         CliError, SCHEMA_VERSION, run_cp, run_du, run_find, run_grep, run_hash, run_mkdir, run_mv,
