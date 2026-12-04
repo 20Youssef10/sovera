@@ -77,7 +77,32 @@ fn empty_directory_snapshot_shows_chrome_without_entries() {
     let state = AppState::new(fixture_root(), Vec::new());
     let rendered = render_state_text(&state);
 
-    insta::assert_snapshot!("empty_directory", rendered.as_str(), @"/fixture\nReady\n");
+    insta::assert_snapshot!(rendered.as_str(), @r###"
+ SOVERA   /fixture   Normal   keymap:vi
+┌ ● │ /fixture ────────────────────────────────────────────────────────────────┐
+│ 1 fixture                                                                    │
+│ (empty)                                                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ > Ready
+"###);
 
     assert_eq!(
         rendered.lines().count(),
@@ -96,11 +121,32 @@ fn directory_with_files_snapshot_shows_names_and_status() {
     let state = AppState::new(fixture_root(), fixture_entries());
     let rendered = render_state_text(&state);
 
-    insta::assert_snapshot!(
-        "directory_with_files",
-        rendered.as_str(),
-        @"/fixture\nalpha.txt\nbeta.rs\nREADME.md\nnested\nReady\n"
-    );
+    insta::assert_snapshot!(rendered.as_str(), @r###"
+ SOVERA   /fixture   Normal   keymap:vi
+┌ ● │ /fixture ────────────────────────────────────────────────────────────────┐
+│ 1 fixture                                                                    │
+│>   alpha.txt                                                                 │
+│    beta.rs                                                                   │
+│    README.md                                                                 │
+│  / nested                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ > Ready
+"###);
 
     for name in ["alpha.txt", "beta.rs", "README.md", "nested"] {
         assert!(
@@ -121,11 +167,32 @@ fn dual_pane_snapshot_shows_both_listings() {
     state.panes[1].all_entries = state.panes[1].entries.clone();
     let rendered = render_state_text(&state);
 
-    insta::assert_snapshot!(
-        "dual_pane",
-        rendered.as_str(),
-        @"/fixture\nalpha.txt\nbeta.rs\nalpha.txt\nbeta.rs\nReady\n"
-    );
+    insta::assert_snapshot!(rendered.as_str(), @r###"
+ SOVERA   /fixture   Normal   keymap:vi
+┌ ● │ /fixture ────────────────────────┐┌ ○ │ /fixture ────────────────────────┐
+│ 1 fixture                            ││ 1 fixture                            │
+│>   alpha.txt                         ││>   alpha.txt                         │
+│    beta.rs                           ││    beta.rs                           │
+│    README.md                         ││    README.md                         │
+│  / nested                            ││  / nested                            │
+│                                      ││    .hidden                           │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+└──────────────────────────────────────┘└──────────────────────────────────────┘
+ > Ready
+"###);
 
     for name in ["alpha.txt", "beta.rs"] {
         assert!(
