@@ -35,7 +35,9 @@ pub use state::{
 use std::collections::BTreeSet;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use sovera_core::{ConflictPolicy, Op, OpsEngine, RemoveMode, TransferManager, TransferProgress};
+use sovera_core::{
+    ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, TransferManager, TransferProgress,
+};
 
 use crate::state::TransferRowState as RowState;
 
@@ -447,7 +449,6 @@ impl TuiApp {
             pane.marked.clear();
             pane.filter.clear();
             pane.find.clear();
-            pane.matches.clear();
             pane.all_entries = entries;
             pane.apply_view();
         }
@@ -1360,7 +1361,7 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
     };
     use ratatui::Terminal;
     use ratatui::backend::CrosstermBackend;
-    use std::io::{self, Write};
+    use std::io;
 
     fn io_error(error: impl std::fmt::Display) -> TuiError {
         TuiError::Io(error.to_string())
