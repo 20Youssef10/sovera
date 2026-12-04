@@ -558,6 +558,10 @@ fn lock_error<T>(_: PoisonError<T>) -> VfsError {
 }
 
 /// Builds the `file (2).ext` sibling for a numbered copy.
+///
+/// The in-memory backend keys paths as canonical `/`-separated strings, so the
+/// sibling is assembled textually rather than through `std::path::Path::join`
+/// (which would emit `\` separators on Windows).
 fn numbered_path(path: &VfsPath, number: u32) -> Option<VfsPath> {
     let target = Path::new(path.as_str());
     let name = target.file_name()?.to_str()?;
@@ -568,11 +572,15 @@ fn numbered_path(path: &VfsPath, number: u32) -> Option<VfsPath> {
     };
     let base = if stem.is_empty() { name } else { stem };
     let numbered = format!("{base} ({number}){extension}");
-    let renamed = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(numbered),
-        _ => std::path::PathBuf::from(numbered),
+    let parent = path
+        .as_str()
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let full = match parent {
+        "" | "/" => format!("/{numbered}"),
+        _ => format!("{parent}/{numbered}"),
     };
-    Some(VfsPath::local(renamed))
+    VfsPath::parse(&full).ok()
 }
 
 /// Returns the final component of a canonical path, or `None` for the root.
