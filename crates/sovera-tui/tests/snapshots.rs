@@ -77,7 +77,7 @@ fn empty_directory_snapshot_shows_chrome_without_entries() {
     let state = AppState::new(fixture_root(), Vec::new());
     let rendered = render_state_text(&state);
 
-    insta::assert_snapshot!("empty_directory", rendered, @"/fixture\nReady\n");
+    insta::assert_snapshot!("empty_directory", rendered.as_str(), @"/fixture\nReady\n");
 
     assert_eq!(
         rendered.lines().count(),
@@ -98,7 +98,7 @@ fn directory_with_files_snapshot_shows_names_and_status() {
 
     insta::assert_snapshot!(
         "directory_with_files",
-        rendered,
+        rendered.as_str(),
         @"/fixture\nalpha.txt\nbeta.rs\nREADME.md\nnested\nReady\n"
     );
 
@@ -123,7 +123,7 @@ fn dual_pane_snapshot_shows_both_listings() {
 
     insta::assert_snapshot!(
         "dual_pane",
-        rendered,
+        rendered.as_str(),
         @"/fixture\nalpha.txt\nbeta.rs\nalpha.txt\nbeta.rs\nReady\n"
     );
 

@@ -69,7 +69,7 @@ fn tui_shows_fixture_and_terminates_on_q() {
     directory.write(FIXTURE, "pty fixture");
 
     let system = native_pty_system();
-    let mut pair = system
+    let pair = system
         .openpty(PtySize {
             rows: 24,
             cols: 80,
