@@ -1351,6 +1351,24 @@ pub fn run_picker(root: VfsPath) -> Result<Option<Vec<VfsPath>>, TuiError> {
     }
 }
 
+/// Variant of [`run_picker`] that keeps only directory selections.
+///
+/// An empty result after filtering is reported as `None`, which the CLI maps
+/// to the cancel/empty exit code.
+///
+/// # Errors
+///
+/// Returns [`TuiError`] when terminal setup or an operation fails.
+pub fn run_picker_dirs_only(root: VfsPath) -> Result<Option<Vec<VfsPath>>, TuiError> {
+    let picked = run_picker(root)?;
+    Ok(picked.map(|paths| {
+        paths
+            .into_iter()
+            .filter(|path| std::path::Path::new(path.as_str()).is_dir())
+            .collect()
+    }))
+}
+
 /// Shared raw-mode event loop for both profiles.
 fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
     use crossterm::execute;

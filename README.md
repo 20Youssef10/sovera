@@ -4,7 +4,7 @@
 
 SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in Rust. The terminal faces share one multi-call `sovera` binary; the GUI is a native Slint application. All three run on the same platform-agnostic core, with no webview and no store account.
 
-> **Status: M1 — Core and CLI complete (pre-alpha).** Operations engine with undo, transfers, search, hashing and the full CLI contract are green in GitHub Actions, alongside the M0 foundations. Next: M2 (ratatui TUI). Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
+> **Status: M2 — Terminal UI complete (pre-alpha).** The ratatui face (tabs, dual-pane, preview, batch rename, transfer overlay, picker, keymap presets) is green in GitHub Actions alongside M0/M1. Next: M3 (Slint GUI desktop alpha). Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Stack
 

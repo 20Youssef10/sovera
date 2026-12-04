@@ -1,6 +1,6 @@
 # Roadmap
 
-**Current milestone: M1 — Core and CLI, complete.** GitHub Actions is green on five host runners, the Apple Silicon cross-check, three GUI-spike desktop OSes, the CLI contract smoke, the P-C1/P-C2/P-F1/P-H1 budget job and the docs link check. M2 (terminal UI) is next.
+**Current milestone: M2 — Terminal UI, complete.** GitHub Actions is green on five host runners, the Apple Silicon cross-check, three GUI spikes, the CLI smoke, the budget gate, the TUI snapshot/key/pty suite and the docs link check. M3 (Slint GUI desktop alpha) is next.
 
 SOVERA 1.0 ships on **four GA platforms — Windows, macOS, Linux and Android — together**. **iOS is optional and best-effort**: the code stays in the workspace and nightly CI, but iOS builds do not gate milestones, releases, budgets or accessibility sign-off ([ADR-0014](adr/ADR-0014-ios-optional.md)). There is no desktop-first / mobile-later split; Android is a first-class GA platform.
 

@@ -397,15 +397,16 @@ fn launch_tui(path: &str) -> ExitCode {
 /// non-empty selection returns 0. Without `--multi` only the first selection
 /// is honoured.
 fn run_pick(multi: bool, dir: bool) -> ExitCode {
-    // `--dir` is accepted for CLI compatibility: the agreed `run_picker(root)`
-    // API has no filter parameter, so restricting the picker to directories is
-    // left to the picker crate. See the deviation notes in the handover report.
-    let _ = dir;
     let root = match VfsPath::parse(".") {
         Ok(root) => root,
         Err(error) => return emit_err(CliError::from(error)),
     };
-    match sovera_tui::run_picker(root) {
+    let outcome = if dir {
+        sovera_tui::run_picker_dirs_only(root)
+    } else {
+        sovera_tui::run_picker(root)
+    };
+    match outcome {
         Ok(Some(paths)) if !paths.is_empty() => {
             let shown = if multi { &paths[..] } else { &paths[..1] };
             for path in shown {
