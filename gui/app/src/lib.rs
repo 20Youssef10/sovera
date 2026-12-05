@@ -7,7 +7,7 @@
 //! The markup is compiled into the binary by `build.rs`; this module contains
 //! only the state mirror and event-loop wiring. No I/O happens while rendering.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod preview;
 mod state;
@@ -130,12 +130,11 @@ pub fn apply_snapshot(ui: &AppWindow, snap: &GuiSnapshot) -> Result<(), GuiError
 pub fn run_gui() -> Result<(), GuiError> {
     let ui = create_ui()?;
     let controller = Arc::new(Mutex::new(GuiApp::new()?));
-    refresh_ui(
-        &ui,
-        &controller
-            .lock()
-            .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?,
-    );
+    let guard = controller
+        .lock()
+        .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
+    refresh_ui(&ui, &guard);
+    drop(guard);
     wire_callbacks(&ui, Arc::clone(&controller));
     register_hotkeys(ui.as_weak(), Arc::clone(&controller));
     ui.run()?;
@@ -388,9 +387,10 @@ fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
 }
 
 fn fuzzy(command: &str, query: &str) -> bool {
-    let mut characters = command.to_lowercase().chars();
-    query
-        .to_lowercase()
+    let command_lower = command.to_lowercase();
+    let query_lower = query.to_lowercase();
+    let mut characters = command_lower.chars();
+    query_lower
         .chars()
         .all(|needle| characters.any(|candidate| candidate == needle))
 }

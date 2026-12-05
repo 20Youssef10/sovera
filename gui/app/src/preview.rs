@@ -48,7 +48,10 @@ pub fn theme_tokens(id: &str) -> Option<ThemeTokens> {
 pub fn preview_for_row(root: &str, name: &str) -> (String, String) {
     let path = Path::new(root).join(name).to_string_lossy().into_owned();
     let preview = preview_for(&path);
-    (preview_kind_label(&preview.kind), preview.summary())
+    (
+        preview_kind_label(&preview.kind).to_string(),
+        preview.summary(),
+    )
 }
 
 fn preview_kind_label(kind: &PreviewKind) -> &'static str {
