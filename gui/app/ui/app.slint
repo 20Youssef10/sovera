@@ -179,7 +179,7 @@ component PaletteButton inherits Rectangle {
     }
 }
 
-export component Sidebar inherits Rectangle {
+component Sidebar inherits Rectangle {
     in property <bool> mirrored: false;
     callback section(string);
 
@@ -242,7 +242,7 @@ export component Sidebar inherits Rectangle {
     }
 }
 
-export component TitleBar inherits Rectangle {
+component TitleBar inherits Rectangle {
     in property <string> root-path;
     in property <bool> pro;
     in-out property <string> breadcrumb-text;
@@ -380,7 +380,7 @@ component FileRowView inherits Rectangle {
     }
 }
 
-export component FilePane inherits Rectangle {
+component FilePane inherits Rectangle {
     in property <[FileRow]> rows;
     in property <[string]> tabs;
     in property <int> active-tab;
@@ -441,7 +441,7 @@ export component FilePane inherits Rectangle {
     }
 }
 
-export component PreviewPane inherits Rectangle {
+component PreviewPane inherits Rectangle {
     in property <bool> mirrored: false;
     in property <string> preview-name;
     in property <string> preview-kind;
@@ -513,7 +513,7 @@ export component PreviewPane inherits Rectangle {
     }
 }
 
-export component StatusBar inherits Rectangle {
+component StatusBar inherits Rectangle {
     in property <string> item-count;
     in property <string> selection-size;
     in property <string> free-space;
@@ -621,7 +621,7 @@ component WorkArea inherits Rectangle {
     }
 }
 
-export component PaletteOverlay inherits Rectangle {
+component PaletteOverlay inherits Rectangle {
     in-out property <string> query-text;
     in property <[string]> results;
     callback select-result(int);
@@ -678,8 +678,8 @@ export component AppWindow inherits Window {
     title: "SOVERA";
     width: 1280px;
     height: 800px;
-    min-width: 960px;
-    min-height: 600px;
+    // Slint forbids combining width/height with min-width/min-height on Window.
+    // Minimum-size policy is enforced by the native host at M3 follow-up.
     background: SoveraTheme.bg-primary;
     default-font-family: "Inter";
     default-font-size: SoveraTheme.body-size;
