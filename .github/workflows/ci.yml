@@ -121,6 +121,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: core
     timeout-minutes: 45
+    # Slint's ElementHandle a11y API needs debug info in generated code.
+    env:
+      SLINT_EMIT_DEBUG_INFO: "1"
     strategy:
       fail-fast: false
       matrix:
