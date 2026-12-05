@@ -320,7 +320,7 @@ component ColumnHeader inherits Rectangle {
 }
 
 component FileRowView inherits Rectangle {
-    in property <FileRow> row;
+    in property <FileRow> item;
     in property <bool> selected;
     in property <bool> mirrored;
     callback clicked();
@@ -332,40 +332,40 @@ component FileRowView inherits Rectangle {
 
     if !root.mirrored : HorizontalLayout {
         Text {
-            text: (root.row.marked ? "✓ " : "") + root.row.name;
+            text: (root.item.marked ? "✓ " : "") + root.item.name;
             width: 40%;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
         }
-        Text { text: root.row.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
         Text {
-            text: root.row.size;
+            text: root.item.size;
             width: 14%;
             color: SoveraTheme.fg-muted;
             font-family: "JetBrains Mono";
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: right;
         }
-        Text { text: root.row.kind; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: root.item.kind; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
     }
     if root.mirrored : HorizontalLayout {
         Text {
-            text: root.row.kind;
+            text: root.item.kind;
             width: 20%;
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: right;
         }
         Text {
-            text: root.row.size;
+            text: root.item.size;
             width: 14%;
             color: SoveraTheme.fg-muted;
             font-family: "JetBrains Mono";
             font-size: SoveraTheme.mono-size;
         }
-        Text { text: root.row.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
         Text {
-            text: (root.row.marked ? "✓ " : "") + root.row.name;
+            text: (root.item.marked ? "✓ " : "") + root.item.name;
             width: 40%;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
@@ -432,7 +432,7 @@ export component FilePane inherits Rectangle {
 
         ListView {
             for entry[i] in root.rows : FileRowView {
-                row: entry;
+                item: entry;
                 selected: i == root.selected;
                 mirrored: root.mirrored;
                 clicked => { root.row-clicked(i); }
