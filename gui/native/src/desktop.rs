@@ -120,21 +120,28 @@ where
         )));
     }
 
+    // Registrations are unregistered when the manager is dropped. Keep it
+    // alive in this process without moving its non-Send handle to the thread;
+    // the event channel is process-global and its receiver can be cloned.
+    let _manager = Box::leak(Box::new(manager));
+    let receiver = GlobalHotKeyEvent::receiver().clone();
+
     std::thread::Builder::new()
         .name("sovera-global-hotkeys".to_owned())
         .spawn(move || {
-            // Dropping the manager unregisters every shortcut, so keep it
-            // alive for as long as the listener thread is running.
-            let _manager = manager;
-            for event in GlobalHotKeyEvent::receiver().iter() {
-                if event.state() != HotKeyState::Pressed {
-                    continue;
+            loop {
+                if let Ok(event) = receiver.try_recv() {
+                    if event.state() != HotKeyState::Pressed {
+                        continue;
+                    }
+                    let Some((_, action)) = bindings.iter().find(|(id, _)| *id == event.id())
+                    else {
+                        continue;
+                    };
+                    // A misbehaving callback must not kill the listener thread.
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| callback(*action)));
                 }
-                let Some((_, action)) = bindings.iter().find(|(id, _)| *id == event.id()) else {
-                    continue;
-                };
-                // A misbehaving callback must not kill the listener thread.
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| callback(*action)));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         })
         .map_err(|error| {

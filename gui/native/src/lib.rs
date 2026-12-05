@@ -181,7 +181,7 @@ mod tests {
                 actions
                     .iter()
                     .skip(index + 1)
-                    .all(|other| **other != *action),
+                    .all(|other| *other != *action),
                 "duplicate action {action:?}"
             );
         }

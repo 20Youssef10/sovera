@@ -55,23 +55,23 @@ jobs:
 
       # Deliberately no --all-features: gui/app exposes an optional Slint
       # feature that pulls in native GUI toolchains and must stay off here.
-      # gui/app is excluded: its i-slint-backend-testing dev-dependency pulls
-      # Slint/fontconfig into every host build, and the GUI is fully built by
-      # the gui-spike job (which installs the native headers).
+      # gui/app and gui/native are excluded: the app's Slint dev-dependency
+      # and the native rfd/global-hotkey bridges need platform headers that
+      # only the gui-spike job installs. Both are built and tested there.
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --exclude sovera-gui --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude sovera-gui --exclude sovera-gui-native --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --exclude sovera-gui --all-targets --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --all-targets --locked
 
       - name: Doc tests
-        run: cargo test --workspace --exclude sovera-gui --doc --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --doc --locked
 
       - name: Apple Silicon cross-check (Intel macOS host)
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin
-          cargo check --workspace --exclude sovera-gui --target aarch64-apple-darwin --locked
+          cargo check --workspace --exclude sovera-gui --exclude sovera-gui-native --target aarch64-apple-darwin --locked
 
   # End-to-end proof that the walking slice actually walks: builds the binary,
   # asserts the JSON contract, and pins the documented exit code.
