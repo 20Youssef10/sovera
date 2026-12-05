@@ -5,32 +5,19 @@
 
 //! M3 desktop budget gates: P-G1, P-G3 and P-G4.
 //!
-//! The product budgets in `sovera-docs/docs/12-performance.md` are 300 ms
-//! cold-to-interactive on Linux (P-G1), 100 ms warm start (P-G3) and a 100k-row
-//! list scrolling without a frame over 32 ms (P-G4). This suite runs inside
-//! Cargo's test harness on shared CI runners, where process startup, thread
-//! scheduling and first-time font discovery dominate, so it enforces
-//! deliberately generous order-of-magnitude ceilings and keeps the product
-//! numbers as named constants for review:
+//! The testing backend installs a process-global platform that is bound to the
+//! thread that installed it, so all three probes share one test function and
+//! one thread. Cargo's harness would otherwise run them on separate threads
+//! and fail with "the Slint platform was initialized in another thread".
 //!
-//! | Gate | Product target | CI ceiling used here |
-//! |---|---|---|
-//! | P-G1 | 300 ms | 1 500 ms (5x) |
-//! | P-G3 | 100 ms | 500 ms (5x) |
-//! | P-G4 | 2 000 ms for apply + one cycle | 6 000 ms (3x) |
-//!
-//! The testing backend simulates a windowing system: it performs no
-//! rasterisation, so these tests gate the *application and snapshot-apply*
-//! path. Virtualised row instantiation is covered by `tests/list_spike.rs`,
-//! and real frame times need the frame-instrumented harness named in the spec.
-//!
-//! `GuiSnapshot` is the only model surface exposed to integration tests (the
-//! agreed API has no `set_rows` method), so P-G4 builds a genuine 100k-row
-//! `ModelRc`, keeps it alive across the timed region and pushes the row count
-//! through `apply_snapshot` in the `status` field.
+//! Product budgets (docs/12-performance.md): 300 ms cold TTI (P-G1), 100 ms
+//! warm relaunch (P-G3), 100k-row apply without a frame over 32 ms (P-G4).
+//! Shared CI runners are slower and the headless backend performs no
+//! rasterisation, so the ceilings below are deliberately generous while still
+//! catching order-of-magnitude regressions. Virtualised row instantiation is
+//! covered by `tests/list_spike.rs`.
 
 use std::hint::black_box;
-use std::sync::{Mutex, MutexGuard, Once};
 use std::time::Instant;
 
 use i_slint_backend_testing::init_integration_test_with_system_time;
@@ -46,109 +33,64 @@ const P_G3_SPEC_MS: u128 = 100;
 /// Product target for P-G4 (100k-row apply + one cycle), milliseconds.
 const P_G4_SPEC_MS: u128 = 2_000;
 
-/// CI ceiling for P-G1: five times [`P_G1_SPEC_MS`].
+/// CI ceiling for P-G1: five times the product target.
 const P_G1_CI_MS: u128 = 1_500;
-/// CI ceiling for P-G3: five times [`P_G3_SPEC_MS`].
+/// CI ceiling for P-G3: five times the product target.
 const P_G3_CI_MS: u128 = 500;
-/// CI ceiling for P-G4: three times [`P_G4_SPEC_MS`].
+/// CI ceiling for P-G4: three times the product target.
 const P_G4_CI_MS: u128 = 6_000;
 
-static BACKEND: Once = Once::new();
-
-/// Serialises window creation across tests in this process.
-static UI_LOCK: Mutex<()> = Mutex::new(());
-
-/// Installs the headless Slint backend once per test process.
-fn init_backend() {
-    BACKEND.call_once(init_integration_test_with_system_time);
-}
-
-/// Holds the UI lock, recovering from a poisoned mutex after a failed test.
-fn lock_ui() -> MutexGuard<'static, ()> {
-    UI_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[test]
-fn p_g1_app_and_ui_creation_fit_the_ci_ceiling_on_a_warm_process() {
-    let _guard = lock_ui();
-    init_backend();
+fn desktop_gui_budgets_fit_ci_ceilings() {
+    init_integration_test_with_system_time();
 
-    // Discard the first window so Slint's global platform state is warm before
-    // the timed region; P-G1 is a warm-process probe by definition.
+    // Warm Slint's global platform state before the first timed region.
     {
-        let warm = create_ui().unwrap();
+        let warm = create_ui().expect("warm UI");
         black_box(&warm);
     }
 
+    // P-G1: app creation + window + first snapshot.
     let started = Instant::now();
-    let app = GuiApp::new().unwrap();
-    let ui = create_ui().unwrap();
-    apply_snapshot(&ui, &app.snapshot_state()).unwrap();
-    let elapsed = started.elapsed();
-
-    black_box(&ui);
+    let app = GuiApp::new().expect("GUI app");
+    let ui = create_ui().expect("UI");
+    apply_snapshot(&ui, &app.snapshot_state()).expect("apply snapshot");
+    let p_g1 = started.elapsed();
     assert!(
-        elapsed.as_millis() < P_G1_CI_MS,
-        "P-G1 took {elapsed:?}; CI ceiling is {P_G1_CI_MS} ms \
-         (product target {P_G1_SPEC_MS} ms)"
+        p_g1.as_millis() < P_G1_CI_MS,
+        "P-G1 took {p_g1:?}; CI ceiling is {P_G1_CI_MS} ms (product target {P_G1_SPEC_MS} ms)"
     );
-}
 
-#[test]
-fn p_g3_second_ui_creation_fits_the_ci_ceiling() {
-    let _guard = lock_ui();
-    init_backend();
-
-    let first = create_ui().unwrap();
-    black_box(&first);
-
+    // P-G3: a second window with caches warm.
     let started = Instant::now();
-    let second = create_ui().unwrap();
-    let elapsed = started.elapsed();
-
+    let second = create_ui().expect("second UI");
+    let p_g3 = started.elapsed();
     black_box(&second);
     assert!(
-        elapsed.as_millis() < P_G3_CI_MS,
-        "P-G3 second create_ui took {elapsed:?}; CI ceiling is {P_G3_CI_MS} ms \
-         (product target {P_G3_SPEC_MS} ms)"
+        p_g3.as_millis() < P_G3_CI_MS,
+        "P-G3 took {p_g3:?}; CI ceiling is {P_G3_CI_MS} ms (product target {P_G3_SPEC_MS} ms)"
     );
-}
 
-#[test]
-fn p_g4_one_hundred_thousand_rows_apply_and_render_fit_the_ci_ceiling() {
-    let _guard = lock_ui();
-    init_backend();
-
-    let ui = create_ui().unwrap();
-    ui.show().unwrap();
-    let app = GuiApp::new().unwrap();
-
+    // P-G4: apply a 100k-row model and drive one event-loop cycle.
+    ui.show().expect("show UI");
     let names: Vec<String> = (0..ROW_COUNT)
         .map(|index| format!("entry-{index:06}"))
         .collect();
     let rows: ModelRc<String> = ModelRc::new(VecModel::from(names));
     assert_eq!(rows.row_count(), ROW_COUNT);
 
-    // The agreed GuiSnapshot surface carries no row-model field, so the count
-    // travels through `status`; the model is retained across the timed region
-    // to include its allocation and tracker lifetime in the measurement.
     let mut snapshot = app.snapshot_state();
     snapshot.status = format!("{ROW_COUNT} items");
 
     let started = Instant::now();
-    apply_snapshot(&ui, &snapshot).unwrap();
-    // Approximates one event-loop cycle in the testing backend: timers and
-    // animations are advanced, and the shown window is flagged for redraw.
+    apply_snapshot(&ui, &snapshot).expect("apply 100k snapshot");
     ui.window().request_redraw();
     slint::platform::update_timers_and_animations();
-    let elapsed = started.elapsed();
+    let p_g4 = started.elapsed();
 
     black_box(&rows);
     assert!(
-        elapsed.as_millis() < P_G4_CI_MS,
-        "P-G4 apply + render cycle for {ROW_COUNT} rows took {elapsed:?}; \
-         CI ceiling is {P_G4_CI_MS} ms (product target {P_G4_SPEC_MS} ms)"
+        p_g4.as_millis() < P_G4_CI_MS,
+        "P-G4 took {p_g4:?}; CI ceiling is {P_G4_CI_MS} ms (product target {P_G4_SPEC_MS} ms)"
     );
 }
