@@ -443,6 +443,7 @@ component FilePane inherits Rectangle {
 
 component PreviewPane inherits Rectangle {
     in property <bool> mirrored: false;
+    in property <string> a11y-label: "Preview";
     in property <string> preview-name;
     in property <string> preview-kind;
     in property <string> preview-detail;
@@ -451,7 +452,7 @@ component PreviewPane inherits Rectangle {
     border-color: SoveraTheme.border-subtle;
     border-width: 1px;
     accessible-role: region;
-    accessible-label: root.mirrored ? "Inspector RTL" : "Preview";
+    accessible-label: root.a11y-label;
 
     VerticalLayout {
         spacing: 10px;
@@ -771,6 +772,7 @@ export component AppWindow inherits Window {
 
         if root.rtl : HorizontalLayout {
             PreviewPane {
+                a11y-label: "Inspector RTL";
                 mirrored: true;
                 preview-name: root.preview-name;
                 preview-kind: root.preview-kind;
