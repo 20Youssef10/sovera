@@ -83,7 +83,7 @@ fn p_g1_app_and_ui_creation_fit_the_ci_ceiling_on_a_warm_process() {
     }
 
     let started = Instant::now();
-    let mut app = GuiApp::new().unwrap();
+    let app = GuiApp::new().unwrap();
     let ui = create_ui().unwrap();
     apply_snapshot(&ui, &app.snapshot_state()).unwrap();
     let elapsed = started.elapsed();
@@ -123,7 +123,7 @@ fn p_g4_one_hundred_thousand_rows_apply_and_render_fit_the_ci_ceiling() {
 
     let ui = create_ui().unwrap();
     ui.show().unwrap();
-    let mut app = GuiApp::new().unwrap();
+    let app = GuiApp::new().unwrap();
 
     let names: Vec<String> = (0..ROW_COUNT)
         .map(|index| format!("entry-{index:06}"))

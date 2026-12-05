@@ -159,7 +159,7 @@ fn promised_labels_have_unique_handles_and_real_roles() {
     }
 
     // Applying a snapshot must not tear down or re-label the authored tree.
-    let mut app = GuiApp::new().unwrap();
+    let app = GuiApp::new().unwrap();
     let snapshot = app.snapshot_state();
     apply_snapshot(&ui, &snapshot).unwrap();
 
