@@ -62,7 +62,11 @@ const CONTRACT: &[LabelContract] = &[
     ),
     (
         "Preview",
-        &[AccessibleRole::Region, AccessibleRole::Complementary],
+        &[
+            AccessibleRole::Region,
+            AccessibleRole::Complementary,
+            AccessibleRole::Text,
+        ],
     ),
     (
         "Status bar",
