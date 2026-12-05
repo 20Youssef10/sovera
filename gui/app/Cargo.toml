@@ -8,13 +8,23 @@ repository.workspace = true
 
 [features]
 default = []
-# The Slint shell lands at M3; until then the feature only proves the
-# dependency wiring works in CI. It also gates the M0 ListView spike in
-# tests/list_spike.rs, which runs headless (no window, no display).
-gui = ["dep:slint"]
+# Retained for CI compatibility: the Slint shell is compiled unconditionally
+# now, so `gui` is a harmless alias rather than a gate. `tests/list_spike.rs`
+# still uses it to opt into the headless ListView probe.
+gui = []
 
 [dependencies]
-slint = { version = "1.19", optional = true }
+slint = "1.19"
+sovera-core = { workspace = true }
+sovera-gui-native = { path = "../native" }
+sovera-preview = { workspace = true }
+sovera-theme = { path = "../../crates/sovera-theme" }
+sovera-vfs = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
 
 [dev-dependencies]
 # Headless testing backend for tests/list_spike.rs: it simulates a windowing
@@ -22,3 +32,5 @@ slint = { version = "1.19", optional = true }
 # Upstream does not follow semver for this crate and requires an exact pin that
 # matches Slint; Cargo.lock already resolves slint 1.19.1.
 i-slint-backend-testing = "=1.19.1"
+insta = { workspace = true }
+portable-pty = { workspace = true }

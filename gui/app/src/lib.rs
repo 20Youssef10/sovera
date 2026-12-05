@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! SOVERA's native Slint shell: a light friendly default face and a dark,
+//! dense Pro face toggled with `F8` (docs/design.md, ADR-0015).
+//!
+//! The markup is compiled into the binary by `build.rs`; this module contains
+//! only the state mirror and event-loop wiring. No I/O happens while rendering.
+
+#![forbid(unsafe_code)]
+
+mod preview;
+mod state;
+
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel};
+use sovera_theme::ThemeTokens;
+use thiserror::Error;
+
+pub use preview::theme_tokens;
+pub use state::GuiApp;
+
+slint::include_modules!();
+
+/// Errors surfaced by the shell.
+#[derive(Debug, Error)]
+pub enum GuiError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("virtual filesystem error: {0}")]
+    Vfs(#[from] sovera_vfs::VfsError),
+    #[error("Slint platform error: {0}")]
+    Slint(#[from] slint::PlatformError),
+    #[error("preview error: {0}")]
+    Preview(String),
+}
+
+/// A value-free view of the shell state, stable across runs and platforms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSnapshot {
+    pub theme: String,
+    pub pro: bool,
+    pub rtl: bool,
+    pub root: String,
+    pub tab_count: usize,
+    pub selected: usize,
+    pub status: String,
+}
+
+impl fmt::Display for GuiSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "theme={} pro={} rtl={} root={} tabs={} selected={} status={}",
+            self.theme, self.pro, self.rtl, self.root, self.tab_count, self.selected, self.status
+        )
+    }
+}
+
+/// Intents understood by [`GuiApp::handle_action`].
+#[derive(Debug)]
+pub enum GuiAction {
+    Open(String),
+    Up,
+    Back,
+    Forward,
+    NewTab,
+    CloseTab,
+    Select(usize),
+    ToggleMark(usize),
+    Search(String),
+    TogglePro,
+    NextView,
+    Help,
+    Quit,
+}
+
+const PALETTE_COMMANDS: [&str; 13] = [
+    "Open",
+    "Parent",
+    "Back",
+    "Forward",
+    "New tab",
+    "Close tab",
+    "Toggle Pro mode",
+    "Next view",
+    "Search",
+    "Help",
+    "Open file…",
+    "Pick folder…",
+    "Save preview…",
+];
+
+/// Instantiates the compiled component without touching the state machine.
+pub fn create_ui() -> Result<AppWindow, slint::PlatformError> {
+    AppWindow::new()
+}
+
+/// Mirrors a snapshot into the UI. Pure with respect to the filesystem: all
+/// values are already computed by the caller, so this is safe in a callback.
+pub fn apply_snapshot(ui: &AppWindow, snap: &GuiSnapshot) -> Result<(), GuiError> {
+    ui.set_theme(SharedString::from(snap.theme.as_str()));
+    ui.set_pro(snap.pro);
+    ui.set_rtl(snap.rtl);
+    ui.set_root_path(SharedString::from(snap.root.as_str()));
+    ui.set_tab_count(as_i32(snap.tab_count));
+    ui.set_selected(as_i32(snap.selected));
+    ui.set_status(SharedString::from(snap.status.as_str()));
+    ui.set_breadcrumb_text(SharedString::from(snap.root.as_str()));
+
+    let fallback = ThemeTokens {
+        bg_primary: String::from("#f8f9ff"),
+        fg_primary: String::from("#0b1c30"),
+        accent_primary: String::from("#2563eb"),
+    };
+    let tokens = theme_tokens(&snap.theme).unwrap_or(fallback);
+    let globals = SoveraTheme::get(ui);
+    globals.set_theme_id(SharedString::from(snap.theme.as_str()));
+    globals.set_bg_primary(parse_colour(&tokens.bg_primary));
+    globals.set_fg_primary(parse_colour(&tokens.fg_primary));
+    globals.set_accent(parse_colour(&tokens.accent_primary));
+    Ok(())
+}
+
+/// Runs the raw Slint event loop. There is no alternate screen and no
+/// terminal takeover: this is a native window, not a TUI.
+pub fn run_gui() -> Result<(), GuiError> {
+    let ui = create_ui()?;
+    let controller = Arc::new(Mutex::new(GuiApp::new()?));
+    refresh_ui(
+        &ui,
+        &controller
+            .lock()
+            .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?,
+    );
+    wire_callbacks(&ui, Arc::clone(&controller));
+    register_hotkeys(ui.as_weak(), Arc::clone(&controller));
+    ui.run()?;
+    Ok(())
+}
+
+fn wire_callbacks(ui: &AppWindow, controller: Arc<Mutex<GuiApp>>) {
+    let weak = ui.as_weak();
+
+    ui.on_request_action({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        move |command| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                return;
+            };
+            dispatch(&ui, &mut app, &command);
+            let quitting = app.quitting;
+            refresh_ui(&ui, &app);
+            if quitting {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
+
+    ui.on_request_open({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        move |path| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                return;
+            };
+            app.handle_action(GuiAction::Open(path.to_string()));
+            refresh_ui(&ui, &app);
+        }
+    });
+
+    ui.on_request_select({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        move |index| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                return;
+            };
+            app.handle_action(GuiAction::Select(index.max(0) as usize));
+            refresh_ui(&ui, &app);
+        }
+    });
+
+    ui.on_request_tab({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        move |index| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                return;
+            };
+            app.active_tab = (index.max(0) as usize).min(app.tabs.len().saturating_sub(1));
+            app.root = app
+                .tabs
+                .get(app.active_tab)
+                .cloned()
+                .unwrap_or_else(|| app.root.clone());
+            app.status = format!("Tab {}", app.active_tab + 1);
+            refresh_ui(&ui, &app);
+        }
+    });
+}
+
+/// Global shortcuts arrive from a native thread. `Weak` is Send but upgrades
+/// only on the event-loop thread, so every action is marshalled through
+/// `invoke_from_event_loop` before touching Slint properties.
+fn register_hotkeys(weak: slint::Weak<AppWindow>, controller: Arc<Mutex<GuiApp>>) {
+    use sovera_gui_native::HotkeyAction;
+
+    let registration = sovera_gui_native::register_global_shortcuts(move |hotkey| {
+        let command = match hotkey {
+            HotkeyAction::Palette => "palette",
+            HotkeyAction::NewTab => "new-tab",
+            HotkeyAction::CloseTab => "close-tab",
+            HotkeyAction::TogglePro => "toggle-pro",
+            HotkeyAction::Search => "search",
+        };
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                return;
+            };
+            dispatch(&ui, &mut app, command);
+            refresh_ui(&ui, &app);
+        }) {
+            eprintln!("sovera-gui: could not deliver hotkey: {error}");
+        }
+    });
+
+    if let Err(error) = registration {
+        eprintln!("sovera-gui: global shortcuts unavailable: {error}");
+    }
+}
+
+fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
+    if let Some(index) = command.strip_prefix("palette:") {
+        let index = index.parse::<usize>().unwrap_or(0);
+        if let Some(name) = PALETTE_COMMANDS.get(index) {
+            dispatch(ui, app, name);
+        }
+        return;
+    }
+
+    match command {
+        "palette" => {
+            app.palette_open = !app.palette_open;
+            app.status = if app.palette_open {
+                String::from("Palette")
+            } else {
+                String::from("Palette closed")
+            };
+        }
+        "escape" => {
+            app.palette_open = false;
+            app.help_open = false;
+            app.status = String::from("Ready");
+        }
+        "next-pane" => {
+            let count = app.tabs.len().max(1);
+            app.active_tab = (app.active_tab + 1) % count;
+            app.status = format!("Pane {}", app.active_tab + 1);
+        }
+        "down" => app.handle_action(GuiAction::Select(app.selected.saturating_add(1))),
+        "up-row" => app.handle_action(GuiAction::Select(app.selected.saturating_sub(1))),
+        "parent" | "Parent" => app.handle_action(GuiAction::Up),
+        "back" | "Back" => app.handle_action(GuiAction::Back),
+        "forward" | "Forward" => app.handle_action(GuiAction::Forward),
+        "open" | "Open" => {
+            let action = open_action(ui, app);
+            app.handle_action(action);
+        }
+        "new-tab" | "New tab" => app.handle_action(GuiAction::NewTab),
+        "close-tab" | "Close tab" => app.handle_action(GuiAction::CloseTab),
+        "toggle-pro" | "Toggle Pro mode" => app.handle_action(GuiAction::TogglePro),
+        "next-view" | "Next view" => app.handle_action(GuiAction::NextView),
+        "search" | "Search" => {
+            let query = app.search.clone();
+            app.handle_action(GuiAction::Search(query));
+        }
+        "help" | "Help" => app.handle_action(GuiAction::Help),
+        "Open file…" => match sovera_gui_native::NativeBridge::open_file() {
+            Some(path) => app.status = format!("Open file: {path}"),
+            None => app.status = String::from("File dialog cancelled"),
+        },
+        "Pick folder…" => match sovera_gui_native::NativeBridge::pick_folder() {
+            Some(path) => app.handle_action(GuiAction::Open(path)),
+            None => app.status = String::from("Folder dialog cancelled"),
+        },
+        "Save preview…" => {
+            let suggested = ui
+                .get_rows()
+                .row_data(app.selected)
+                .map(|row| row.name.to_string())
+                .unwrap_or_else(|| String::from("sovera-preview.txt"));
+            match sovera_gui_native::NativeBridge::save_file(&suggested) {
+                Some(path) => app.status = format!("Preview saved: {path}"),
+                None => app.status = String::from("Save dialog cancelled"),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Uses the selected row from the model, keeping the Rust state machine free
+/// of widget knowledge.
+fn open_action(ui: &AppWindow, app: &GuiApp) -> GuiAction {
+    let Some(row) = ui.get_rows().row_data(app.selected) else {
+        return GuiAction::Open(app.root.clone());
+    };
+    let name = row.name.to_string();
+    if name.is_empty() || name.starts_with('↑') {
+        return GuiAction::Open(app.root.clone());
+    }
+    let target = Path::new(app.root.as_str())
+        .join(name.as_str())
+        .to_string_lossy()
+        .into_owned();
+    GuiAction::Open(target)
+}
+
+fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
+    let _ = apply_snapshot(ui, &app.snapshot_state());
+
+    let rows = preview::rows_for(&app.root);
+    ui.set_rows(rows_model(rows.clone()));
+    ui.set_tabs(strings_model(
+        app.tabs
+            .iter()
+            .map(|tab| SharedString::from(tab.as_str()))
+            .collect(),
+    ));
+    ui.set_active_tab(as_i32(app.active_tab));
+    ui.set_tab_count(as_i32(app.tabs.len()));
+    ui.set_palette_open(app.palette_open);
+    ui.set_help_open(app.help_open);
+    ui.set_item_count(SharedString::from(format!("{} items", rows.len())));
+    ui.set_view_name(SharedString::from(app.view.label()));
+    ui.set_active_pane(SharedString::from(format!("Pane {}", app.active_tab + 1)));
+
+    let selection = rows.get(app.selected);
+    let size = selection.map_or(String::from("0 B"), |row| row.size.to_string());
+    ui.set_selection_size(SharedString::from(format!("Selected: {size}")));
+
+    // `sovera_preview::preview_for` reads a bounded head of the selected file
+    // in response to a user action; no preview I/O happens in a render pass.
+    match selection {
+        Some(row) => {
+            let (kind, summary) = preview::preview_for_row(&app.root, row.name.as_str());
+            ui.set_preview_name(row.name.clone());
+            ui.set_preview_kind(SharedString::from(kind.as_str()));
+            ui.set_preview_detail(SharedString::from(format!(
+                "{summary}\nModified: {}\nSize: {}",
+                row.modified, row.size
+            )));
+        }
+        None => {
+            ui.set_preview_name(SharedString::from(""));
+            ui.set_preview_kind(SharedString::from("Nothing selected"));
+            ui.set_preview_detail(SharedString::from("Select a file to preview"));
+        }
+    }
+
+    let results = PALETTE_COMMANDS
+        .iter()
+        .filter(|command| fuzzy(command, &app.search))
+        .map(|command| SharedString::from(*command))
+        .collect();
+    ui.set_palette_results(strings_model(results));
+}
+
+fn fuzzy(command: &str, query: &str) -> bool {
+    let mut characters = command.to_lowercase().chars();
+    query
+        .to_lowercase()
+        .chars()
+        .all(|needle| characters.any(|candidate| candidate == needle))
+}
+
+fn rows_model(rows: Vec<FileRow>) -> ModelRc<FileRow> {
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn strings_model(values: Vec<SharedString>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(values))
+}
+
+fn as_i32(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn parse_colour(value: &str) -> slint::Color {
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if digits.len() != 6 {
+        return slint::Color::from_rgb_u8(0, 0, 0);
+    }
+    let red = u8::from_str_radix(&digits[0..2], 16).unwrap_or(0);
+    let green = u8::from_str_radix(&digits[2..4], 16).unwrap_or(0);
+    let blue = u8::from_str_radix(&digits[4..6], 16).unwrap_or(0);
+    slint::Color::from_rgb_u8(red, green, blue)
+}

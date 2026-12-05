@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+// SOVERA desktop shell — one component tree, two faces (docs/design.md,
+// ADR-0015). The light face is the default; F8 switches to the dense Pro
+// face. High contrast is a theme shared by both faces. RTL is mirrored
+// explicitly: Slint has no automatic full-layout mirroring.
+
+import { ListView, LineEdit } from "std-widgets.slint";
+
+export struct FileRow {
+    name: string,
+    modified: string,
+    size: string,
+    kind: string,
+    marked: bool,
+}
+
+// Token values are the canonical M3 values from docs/design.md. The first
+// three are mirrored from `sovera_theme::ThemeTokens` by `apply_snapshot`.
+export global SoveraTheme {
+    in-out property <string> theme-id: "sovera.light";
+    in-out property <color> bg-primary: #f8f9ff;
+    in-out property <color> fg-primary: #0b1c30;
+    in-out property <color> accent: #2563eb;
+
+    out property <color> bg-pane: theme-id == "sovera.dark" ? #0f172a : #ffffff;
+    out property <color> bg-selected: theme-id == "sovera.dark"
+        ? #164e63
+        : (theme-id == "sovera.high-contrast" ? #ffe680 : #eff6ff);
+    out property <color> border-subtle: theme-id == "sovera.dark"
+        ? #334155
+        : (theme-id == "sovera.high-contrast" ? #000000 : #e2e8f0);
+    out property <color> fg-muted: theme-id == "sovera.dark"
+        ? #bcc9cd
+        : (theme-id == "sovera.high-contrast" ? #1a1a1a : #434655);
+    out property <color> focus-ring: theme-id == "sovera.dark"
+        ? #22d3ee
+        : (theme-id == "sovera.high-contrast" ? #000000 : #2563eb);
+    out property <length> focus-width: theme-id == "sovera.high-contrast"
+        ? 3px
+        : (theme-id == "sovera.dark" ? 1px : 2px);
+    out property <length> row-height: theme-id == "sovera.high-contrast"
+        ? 44px
+        : (theme-id == "sovera.dark" ? 30px : 40px);
+    out property <length> body-size: theme-id == "sovera.high-contrast"
+        ? 16px
+        : (theme-id == "sovera.dark" ? 13px : 14px);
+    out property <length> mono-size: theme-id == "sovera.high-contrast"
+        ? 14px
+        : (theme-id == "sovera.dark" ? 11px : 12px);
+    out property <length> radius: theme-id == "sovera.high-contrast"
+        ? 0px
+        : (theme-id == "sovera.dark" ? 4px : 8px);
+}
+
+component NavButton inherits Rectangle {
+    in property <string> caption;
+    in property <string> glyph;
+    callback clicked();
+
+    height: 34px;
+    border-radius: SoveraTheme.radius;
+    background: area.has-hover ? SoveraTheme.bg-selected : transparent;
+    accessible-role: button;
+    accessible-label: caption;
+
+    HorizontalLayout {
+        spacing: 10px;
+        padding-left: 8px;
+        Text {
+            text: root.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+        }
+        Text {
+            text: root.caption;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> hint;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: SoveraTheme.radius;
+    background: area.has-hover ? SoveraTheme.bg-selected : transparent;
+    accessible-role: button;
+    accessible-label: hint;
+
+    Text {
+        text: root.glyph;
+        color: SoveraTheme.fg-primary;
+        font-size: SoveraTheme.body-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ProToggle inherits Rectangle {
+    in property <bool> active;
+    callback clicked();
+
+    width: 86px;
+    height: 32px;
+    border-radius: SoveraTheme.radius;
+    border-width: SoveraTheme.focus-width;
+    border-color: root.active ? SoveraTheme.accent : SoveraTheme.border-subtle;
+    background: root.active ? SoveraTheme.bg-selected : transparent;
+    accessible-role: button;
+    accessible-label: "Toggle Pro mode";
+
+    HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: "⌘";
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+        }
+        Text {
+            text: root.active ? "Pro on" : "Pro off";
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Always-present entry point for the command palette. The overlay itself is
+// instantiated only while open; this keeps the promised "Palette" node in the
+// accessibility tree at rest so screen-reader users can discover it.
+component PaletteButton inherits Rectangle {
+    callback clicked();
+
+    width: 116px;
+    height: 32px;
+    border-radius: SoveraTheme.radius;
+    border-width: SoveraTheme.focus-width;
+    border-color: SoveraTheme.border-subtle;
+    background: area.has-hover ? SoveraTheme.bg-selected : transparent;
+    accessible-role: combobox;
+    accessible-label: "Palette";
+
+    Text {
+        text: "Commands  ⌘K";
+        color: SoveraTheme.fg-primary;
+        font-size: SoveraTheme.body-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <bool> mirrored: false;
+    callback section(string);
+
+    width: 212px;
+    background: SoveraTheme.bg-pane;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: complementary;
+    accessible-label: "Sidebar";
+
+    VerticalLayout {
+        spacing: 6px;
+        padding: 14px;
+
+        Text {
+            text: "SOVERA";
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size * 1.4;
+            font-weight: 700;
+        }
+        Text {
+            text: "QUICK ACCESS";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+        }
+        NavButton { caption: "Desktop"; glyph: "▣"; clicked => { root.section("Desktop"); } }
+        NavButton { caption: "Downloads"; glyph: "↓"; clicked => { root.section("Downloads"); } }
+        NavButton { caption: "Documents"; glyph: "▤"; clicked => { root.section("Documents"); } }
+        NavButton { caption: "Recent"; glyph: "◷"; clicked => { root.section("Recent"); } }
+
+        Text {
+            text: "BOOKMARKS";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+        }
+        NavButton { caption: "Projects"; glyph: "★"; clicked => { root.section("Projects"); } }
+        NavButton { caption: "Archive"; glyph: "◆"; clicked => { root.section("Archive"); } }
+
+        Text {
+            text: "MOUNTS";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+        }
+        NavButton { caption: "Local disk · connected"; glyph: "●"; clicked => { root.section("/"); } }
+
+        Text {
+            text: "TAGS";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+        }
+        NavButton { caption: "work"; glyph: "#"; clicked => { root.section("work"); } }
+        NavButton { caption: "important"; glyph: "#"; clicked => { root.section("important"); } }
+
+        Text {
+            text: "DEVICES";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+        }
+        NavButton { caption: "Camera · connected"; glyph: "◎"; clicked => { root.section("Camera"); } }
+    }
+}
+
+export component TitleBar inherits Rectangle {
+    in property <string> root-path;
+    in property <bool> pro;
+    in-out property <string> breadcrumb-text;
+    in-out property <string> search-text;
+    callback back();
+    callback forward();
+    callback open-path(string);
+    callback toggle-pro();
+    callback palette();
+    callback help();
+
+    height: 54px;
+    background: SoveraTheme.bg-pane;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding: 8px;
+
+        IconButton { glyph: "←"; hint: "Back"; clicked => { root.back(); } }
+        IconButton { glyph: "→"; hint: "Forward"; clicked => { root.forward(); } }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-subtle;
+            border-radius: SoveraTheme.radius;
+            accessible-role: groupbox;
+            accessible-label: "Breadcrumb";
+            LineEdit {
+                text <=> root.breadcrumb-text;
+                font-size: SoveraTheme.body-size;
+                accepted(text) => { root.open-path(text); }
+            }
+        }
+
+        Rectangle {
+            width: 240px;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-subtle;
+            border-radius: SoveraTheme.radius;
+            accessible-role: search;
+            accessible-label: "Search";
+            LineEdit {
+                placeholder-text: "Search  ⌘K";
+                text <=> root.search-text;
+                font-size: SoveraTheme.body-size;
+            }
+        }
+
+        PaletteButton { clicked => { root.palette(); } }
+        ProToggle { active: root.pro; clicked => { root.toggle-pro(); } }
+        IconButton { glyph: "i"; hint: "Help"; clicked => { root.help(); } }
+    }
+}
+
+component ColumnHeader inherits Rectangle {
+    in property <bool> mirrored: false;
+    height: 26px;
+    background: SoveraTheme.bg-primary;
+
+    if !root.mirrored : HorizontalLayout {
+        Text { text: "Name"; width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: "Modified"; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: "Size"; width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text { text: "Kind"; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+    }
+    if root.mirrored : HorizontalLayout {
+        Text { text: "Kind"; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text { text: "Size"; width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: "Modified"; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text { text: "Name"; width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+    }
+}
+
+component FileRowView inherits Rectangle {
+    in property <FileRow> row;
+    in property <bool> selected;
+    in property <bool> mirrored;
+    callback clicked();
+
+    height: SoveraTheme.row-height;
+    background: root.selected ? SoveraTheme.bg-selected : transparent;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+
+    if !root.mirrored : HorizontalLayout {
+        Text {
+            text: (root.row.marked ? "✓ " : "") + root.row.name;
+            width: 40%;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+        }
+        Text { text: root.row.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text {
+            text: root.row.size;
+            width: 14%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: right;
+        }
+        Text { text: root.row.kind; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+    }
+    if root.mirrored : HorizontalLayout {
+        Text {
+            text: root.row.kind;
+            width: 20%;
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: right;
+        }
+        Text {
+            text: root.row.size;
+            width: 14%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+        }
+        Text { text: root.row.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text {
+            text: (root.row.marked ? "✓ " : "") + root.row.name;
+            width: 40%;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            horizontal-alignment: right;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FilePane inherits Rectangle {
+    in property <[FileRow]> rows;
+    in property <[string]> tabs;
+    in property <int> active-tab;
+    in property <int> selected;
+    in property <bool> mirrored: false;
+    in property <bool> show-tabs: false;
+    in property <bool> show-parent: false;
+    callback row-clicked(int);
+    callback tab-clicked(int);
+
+    background: SoveraTheme.bg-pane;
+    accessible-role: list;
+    accessible-label: "File list";
+
+    VerticalLayout {
+        spacing: 2px;
+
+        if root.show-tabs : HorizontalLayout {
+            height: 32px;
+            for tab[i] in root.tabs : Rectangle {
+                border-radius: SoveraTheme.radius;
+                background: i == root.active-tab ? SoveraTheme.bg-selected : transparent;
+                Text {
+                    text: tab;
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                area := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.tab-clicked(i); }
+                }
+            }
+        }
+
+        if root.show-parent : Rectangle {
+            height: 26px;
+            Text {
+                text: root.mirrored ? "↑ الأصل" : "↑ Parent";
+                color: SoveraTheme.accent;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: root.mirrored ? right : left;
+            }
+        }
+
+        ColumnHeader { mirrored: root.mirrored; }
+
+        ListView {
+            for entry[i] in root.rows : FileRowView {
+                row: entry;
+                selected: i == root.selected;
+                mirrored: root.mirrored;
+                clicked => { root.row-clicked(i); }
+            }
+        }
+    }
+}
+
+export component PreviewPane inherits Rectangle {
+    in property <bool> mirrored: false;
+    in property <string> preview-name;
+    in property <string> preview-kind;
+    in property <string> preview-detail;
+    width: 280px;
+    background: SoveraTheme.bg-pane;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: region;
+    accessible-label: "Preview";
+
+    VerticalLayout {
+        spacing: 10px;
+        padding: 16px;
+
+        Rectangle {
+            height: 140px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-subtle;
+            background: SoveraTheme.bg-primary;
+            Text {
+                text: root.mirrored ? "معاينة" : "Preview";
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.preview-name;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            font-weight: 600;
+            horizontal-alignment: root.mirrored ? right : left;
+        }
+        Rectangle {
+            height: 24px;
+            border-radius: SoveraTheme.radius;
+            background: SoveraTheme.bg-selected;
+            Text {
+                text: root.preview-kind;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.mono-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: "Information";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: root.mirrored ? right : left;
+        }
+        Text {
+            text: root.preview-detail;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            wrap: word-wrap;
+            horizontal-alignment: root.mirrored ? right : left;
+        }
+        Text {
+            text: "Tags";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: root.mirrored ? right : left;
+        }
+    }
+}
+
+export component StatusBar inherits Rectangle {
+    in property <string> item-count;
+    in property <string> selection-size;
+    in property <string> free-space;
+    in property <bool> mirrored: false;
+    height: 30px;
+    background: SoveraTheme.bg-pane;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: content-info;
+    accessible-label: "Status bar";
+
+    HorizontalLayout {
+        spacing: 12px;
+        padding-left: 12px;
+        padding-right: 12px;
+        if !root.mirrored : HorizontalLayout {
+            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        }
+        if root.mirrored : HorizontalLayout {
+            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        }
+    }
+}
+
+component WorkArea inherits Rectangle {
+    in property <[FileRow]> rows;
+    in property <[string]> tabs;
+    in property <int> active-tab;
+    in property <int> selected;
+    in property <bool> pro;
+    in property <bool> rtl;
+    callback row-clicked(int);
+    callback tab-clicked(int);
+
+    if root.pro && !root.rtl : HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 1px;
+        FilePane {
+            rows: root.rows;
+            tabs: root.tabs;
+            active-tab: root.active-tab;
+            selected: root.selected;
+            show-tabs: true;
+            show-parent: true;
+            row-clicked(index) => { root.row-clicked(index); }
+            tab-clicked(index) => { root.tab-clicked(index); }
+        }
+        FilePane {
+            rows: root.rows;
+            tabs: root.tabs;
+            active-tab: 0;
+            selected: 0;
+            show-tabs: true;
+            show-parent: true;
+            row-clicked(index) => { root.row-clicked(index); }
+            tab-clicked(index) => { root.tab-clicked(index); }
+        }
+    }
+
+    if root.pro && root.rtl : HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 1px;
+        FilePane {
+            mirrored: true;
+            rows: root.rows;
+            tabs: root.tabs;
+            active-tab: 0;
+            selected: 0;
+            show-tabs: true;
+            show-parent: true;
+            row-clicked(index) => { root.row-clicked(index); }
+            tab-clicked(index) => { root.tab-clicked(index); }
+        }
+        FilePane {
+            mirrored: true;
+            rows: root.rows;
+            tabs: root.tabs;
+            active-tab: root.active-tab;
+            selected: root.selected;
+            show-tabs: true;
+            show-parent: true;
+            row-clicked(index) => { root.row-clicked(index); }
+            tab-clicked(index) => { root.tab-clicked(index); }
+        }
+    }
+
+    if !root.pro : FilePane {
+        width: 100%;
+        height: 100%;
+        mirrored: root.rtl;
+        rows: root.rows;
+        tabs: root.tabs;
+        active-tab: root.active-tab;
+        selected: root.selected;
+        row-clicked(index) => { root.row-clicked(index); }
+        tab-clicked(index) => { root.tab-clicked(index); }
+    }
+}
+
+export component PaletteOverlay inherits Rectangle {
+    in-out property <string> query-text;
+    in property <[string]> results;
+    callback select-result(int);
+    callback close();
+
+    background: #0b1326;
+    opacity: 0.96;
+    accessible-role: combobox;
+    accessible-label: "Palette";
+
+    VerticalLayout {
+        spacing: 8px;
+        padding: 18px;
+        Text {
+            text: "SOVERA — command palette";
+            color: #06b6d4;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        LineEdit {
+            placeholder-text: "Type a command…";
+            text <=> root.query-text;
+            font-size: 14px;
+        }
+        ListView {
+            for item[i] in root.results : Rectangle {
+                height: 32px;
+                background: area.has-hover ? #164e63 : transparent;
+                Text { text: item; color: #dae2fd; font-size: 13px; }
+                area := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.select-result(i); }
+                }
+            }
+        }
+        Text {
+            text: "↑↓ navigate  ↵ run  Esc close";
+            color: #bcc9cd;
+            font-size: 11px;
+        }
+    }
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.close(); accept } else { reject }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "SOVERA";
+    width: 1280px;
+    height: 800px;
+    min-width: 960px;
+    min-height: 600px;
+    background: SoveraTheme.bg-primary;
+    default-font-family: "Inter";
+    default-font-size: SoveraTheme.body-size;
+    forward-focus: keys;
+
+    in property <string> theme: "sovera.light";
+    in property <bool> pro: false;
+    in property <bool> rtl: false;
+    in property <string> root-path: "/";
+    in property <int> tab-count: 1;
+    in property <int> active-tab: 0;
+    in property <int> selected: 0;
+    in property <string> status: "Ready";
+    in property <[string]> tabs: ["/"];
+    in property <[string]> palette-results: [];
+    in property <[FileRow]> rows: [];
+    in property <string> preview-name: "";
+    in property <string> preview-kind: "";
+    in property <string> preview-detail: "Select a file to preview";
+    in property <string> item-count: "0 items";
+    in property <string> selection-size: "Selected: 0 B";
+    in property <string> free-space: "Free space: —";
+    in property <string> view-name: "List";
+    in property <string> active-pane: "1";
+    in-out property <string> breadcrumb-text: "/";
+    in-out property <string> search-text: "";
+    in-out property <bool> palette-open: false;
+    in-out property <bool> help-open: false;
+
+    callback request-action(string);
+    callback request-open(string);
+    callback request-select(int);
+    callback request-tab(int);
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.F8) { root.request-action("toggle-pro"); accept }
+            else if (event.text == Key.F7) { root.request-action("next-pane"); accept }
+            else if (event.modifiers.control && (event.text == "k" || event.text == "p")) {
+                root.request-action("palette");
+                accept
+            }
+            else if (event.text == Key.Escape) { root.request-action("escape"); accept }
+            else if (event.text == "h") { root.request-action("parent"); accept }
+            else if (event.text == "j") { root.request-action("down"); accept }
+            else if (event.text == "k") { root.request-action("up-row"); accept }
+            else if (event.text == "l") { root.request-action("open"); accept }
+            else if (event.text == Key.Return) { root.request-action("open"); accept }
+            else { reject }
+        }
+    }
+
+    VerticalLayout {
+        TitleBar {
+            root-path: root.root-path;
+            pro: root.pro;
+            breadcrumb-text <=> root.breadcrumb-text;
+            search-text <=> root.search-text;
+            back => { root.request-action("back"); }
+            forward => { root.request-action("forward"); }
+            open-path(text) => { root.request-open(text); }
+            toggle-pro => { root.request-action("toggle-pro"); }
+            palette => { root.request-action("palette"); }
+            help => { root.request-action("help"); }
+        }
+
+        if !root.rtl : HorizontalLayout {
+            Sidebar {
+                section(text) => { root.request-open(text); }
+            }
+            WorkArea {
+                rows: root.rows;
+                tabs: root.tabs;
+                active-tab: root.active-tab;
+                selected: root.selected;
+                pro: root.pro;
+                rtl: false;
+                row-clicked(index) => { root.request-select(index); }
+                tab-clicked(index) => { root.request-tab(index); }
+            }
+            PreviewPane {
+                preview-name: root.preview-name;
+                preview-kind: root.preview-kind;
+                preview-detail: root.preview-detail;
+            }
+        }
+
+        if root.rtl : HorizontalLayout {
+            PreviewPane {
+                mirrored: true;
+                preview-name: root.preview-name;
+                preview-kind: root.preview-kind;
+                preview-detail: root.preview-detail;
+            }
+            WorkArea {
+                rows: root.rows;
+                tabs: root.tabs;
+                active-tab: root.active-tab;
+                selected: root.selected;
+                pro: root.pro;
+                rtl: true;
+                row-clicked(index) => { root.request-select(index); }
+                tab-clicked(index) => { root.request-tab(index); }
+            }
+            Sidebar {
+                mirrored: true;
+                section(text) => { root.request-open(text); }
+            }
+        }
+
+        StatusBar {
+            item-count: root.item-count;
+            selection-size: root.selection-size;
+            free-space: root.free-space;
+            mirrored: root.rtl;
+        }
+    }
+
+    if root.palette-open : PaletteOverlay {
+        query-text <=> root.search-text;
+        results: root.palette-results;
+        select-result(index) => { root.request-action("palette:" + index); }
+        close => { root.request-action("escape"); }
+    }
+
+    if root.help-open : Rectangle {
+        background: #0b1326;
+        opacity: 0.96;
+        accessible-role: content-info;
+        accessible-label: "Help";
+        VerticalLayout {
+            spacing: 10px;
+            padding: 24px;
+            Text { text: "SOVERA — keyboard"; color: #dae2fd; font-size: 20px; font-weight: 700; }
+            Text { text: "h parent   j next row   k previous row   l / ↵ open"; color: #dae2fd; font-size: 14px; }
+            Text { text: "F8 Pro mode   F7 cycle pane   ⌘K / Ctrl-P palette   Esc close"; color: #dae2fd; font-size: 14px; }
+            Text { text: "Click to dismiss"; color: #bcc9cd; font-size: 12px; }
+        }
+        area := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.request-action("help"); }
+        }
+    }
+}

@@ -145,12 +145,26 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: clippy
 
       - name: Cache cargo artefacts
         uses: Swatinem/rust-cache@v2
 
       - name: Slint headless spike
         run: cargo test -p sovera-gui --features gui --test list_spike --locked
+
+      # M3 GUI gate: keep the cheapest headless probe above as the fast-fail
+      # step, then lint and run the full GUI suite (a11y tree assertions, insta
+      # snapshots, P-G1/P-G3/P-G4 budgets and scripted actions). The explicit
+      # preview step mirrors the core job so the gate is visible here too.
+      - name: Lint GUI (clippy, warnings are errors)
+        run: cargo clippy -p sovera-gui --features gui --all-targets --locked -- -D warnings
+
+      - name: Test GUI (a11y, snapshots, budgets and scripted actions)
+        run: cargo test -p sovera-gui --features gui --locked
+
+      - name: Test preview renderer
+        run: cargo test -p sovera-preview --locked
 
   docs:
     name: docs (link check)

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+
+[package]
+name = "sovera-preview"
+description = "Lightweight preview descriptors for the SOVERA GUI inspector."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+image.workspace = true
+pulldown-cmark.workspace = true
+syntect.workspace = true
+thiserror.workspace = true
+
+pdfium-render = { version = "0.8", optional = true }
+zip = { version = "2", optional = true }
+
+[features]
+default = []
+pdf = ["dep:pdfium-render"]
+archives = ["dep:zip"]

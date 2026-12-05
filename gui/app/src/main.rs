@@ -3,16 +3,13 @@
 
 //! SOVERA desktop GUI entry point.
 //!
-//! At M0 this binary only reports its build configuration. The Slint 1.19
-//! application (compiled `.slint` markup, models over the core change feed)
-//! lands at M3 (docs/06-gui-spec.md, ADR-0009). No window or display is
-//! required to run it. The M0 renderer spike lives in `tests/list_spike.rs`
-//! and probes `ListView` virtualisation under the headless testing backend.
+//! The Slint shell is now the default implementation (ADR-0015). `main` only
+//! starts the native event loop; all state transitions live in the library so
+//! headless tests can drive them without a window.
 
 fn main() {
-    #[cfg(feature = "gui")]
-    println!("sovera-gui: Slint enabled (UI at M3); ListView spike: tests/list_spike.rs");
-
-    #[cfg(not(feature = "gui"))]
-    println!("sovera-gui: scaffold (M3); use --features gui for the ListView spike");
+    if let Err(error) = sovera_gui::run_gui() {
+        eprintln!("sovera-gui: {error}");
+        std::process::exit(1);
+    }
 }

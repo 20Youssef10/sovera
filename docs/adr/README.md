@@ -20,5 +20,6 @@ ADRs capture the *why* behind every significant SOVERA decision. Each is immutab
 | [ADR-0012](ADR-0012-process-architecture.md) | Process architecture — extension host isolation, hybrid native UI layer | Accepted |
 | [ADR-0013](ADR-0013-mobile-screen-reader-bridge.md) | Mobile screen-reader bridge (resolves TalkBack/VoiceOver M4 gates) | Accepted |
 | [ADR-0014](ADR-0014-ios-optional.md) | iOS is an optional, best-effort target | Accepted |
+| [ADR-0015](ADR-0015-gui-design-direction.md) | GUI design direction: light default, dark Pro, high-contrast theme | Accepted |
 
 Template: Context / Decision / Consequences / Alternatives considered. New ADRs follow the same structure and are numbered sequentially.

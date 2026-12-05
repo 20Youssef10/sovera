@@ -6,6 +6,7 @@ members = [
     "crates/sovera-ext",
     "crates/sovera-extwasm",
     "crates/sovera-hash",
+    "crates/sovera-preview",
     "crates/sovera-search",
     "crates/sovera-term",
     "crates/sovera-testkit",
@@ -23,6 +24,7 @@ default-members = [
     "crates/sovera-ext",
     "crates/sovera-extwasm",
     "crates/sovera-hash",
+    "crates/sovera-preview",
     "crates/sovera-search",
     "crates/sovera-term",
     "crates/sovera-testkit",
@@ -44,15 +46,21 @@ insta = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 dirs = "6"
+global-hotkey = "0.7"
+image = "0.25"
 md-5 = "0.10"
 portable-pty = "0.8"
+pulldown-cmark = "0.12"
 ratatui = "0.30"
 regex = "1.11"
+rfd = "0.15"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
+slint-build = "1.19"
+syntect = "5"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
@@ -65,6 +73,7 @@ blake3 = "1.5"
 # workspace dependencies; add others back when their milestones land).
 sovera-core = { path = "crates/sovera-core" }
 sovera-hash = { path = "crates/sovera-hash" }
+sovera-preview = { path = "crates/sovera-preview" }
 sovera-search = { path = "crates/sovera-search" }
 sovera-tui = { path = "crates/sovera-tui" }
 sovera-vfs = { path = "crates/sovera-vfs" }
