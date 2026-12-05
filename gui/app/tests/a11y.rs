@@ -21,10 +21,10 @@
 use std::sync::Once;
 
 use i_slint_backend_testing::{
-    init_integration_test_with_system_time, AccessibleRole, ElementHandle,
+    AccessibleRole, ElementHandle, init_integration_test_with_system_time,
 };
 use slint::ComponentHandle as _;
-use sovera_gui::{apply_snapshot, create_ui, GuiApp};
+use sovera_gui::{GuiApp, apply_snapshot, create_ui};
 
 static BACKEND: Once = Once::new();
 
