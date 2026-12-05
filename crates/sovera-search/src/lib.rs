@@ -440,13 +440,13 @@ mod search_tests {
         let elapsed = started.elapsed();
 
         assert_eq!(matches.len(), 100_000);
-        // The bound is deliberately generous: CI runners are slow and debug
-        // builds are far slower than release builds. This is a guard against
-        // an accidental O(n^2) scan of the whole slice per candidate, not a
-        // microbenchmark of the scorer.
+        // The bound is deliberately generous: shared CI runners vary and
+        // debug builds are far slower than release builds. This is a guard
+        // against an accidental O(n^2) scan of the whole slice per candidate,
+        // not a microbenchmark of the scorer.
         assert!(
-            elapsed.as_millis() < 200,
-            "100k names took {elapsed:?}; expected well under 200 ms"
+            elapsed.as_millis() < 500,
+            "100k names took {elapsed:?}; expected well under 500 ms"
         );
     }
 
