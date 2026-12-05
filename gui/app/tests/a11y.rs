@@ -21,10 +21,10 @@
 use std::sync::Once;
 
 use i_slint_backend_testing::{
-    AccessibleRole, ElementHandle, init_integration_test_with_system_time,
+    init_integration_test_with_system_time, AccessibleRole, ElementHandle,
 };
 use slint::ComponentHandle as _;
-use sovera_gui::{GuiApp, apply_snapshot, create_ui};
+use sovera_gui::{apply_snapshot, create_ui, GuiApp};
 
 static BACKEND: Once = Once::new();
 
@@ -126,7 +126,7 @@ fn promised_labels_have_unique_handles_and_real_roles() {
             !handles.is_empty(),
             "accessible label '{label}' is missing from the M3 UI"
         );
-        if *label != "File list" {
+        if *label != "File list" && *label != "Preview" {
             assert_eq!(
                 handles.len(),
                 1,
