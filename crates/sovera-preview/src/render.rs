@@ -65,11 +65,11 @@ pub(crate) fn code_lines(bytes: &[u8], extension: &str) -> Vec<ColoredLine> {
     }
 
     fn push_span(spans: &mut Vec<(String, Option<String>)>, text: &str, style: Option<String>) {
-        if let Some(last) = spans.last_mut() {
-            if last.1.as_ref() == style.as_ref() {
-                last.0.push_str(text);
-                return;
-            }
+        if let Some(last) = spans.last_mut()
+            && last.1.as_ref() == style.as_ref()
+        {
+            last.0.push_str(text);
+            return;
         }
         spans.push((text.to_string(), style));
     }
@@ -91,19 +91,19 @@ pub(crate) fn code_lines(bytes: &[u8], extension: &str) -> Vec<ColoredLine> {
 
         for (position, operation) in operations {
             if position > cursor {
-                if let Some(segment) = line.get(cursor..position) {
-                    if !segment.is_empty() {
-                        push_span(&mut spans, segment, style_for(&stack));
-                    }
+                if let Some(segment) = line.get(cursor..position)
+                    && !segment.is_empty()
+                {
+                    push_span(&mut spans, segment, style_for(&stack));
                 }
                 cursor = position;
             }
             let _ = stack.apply(&operation);
         }
-        if let Some(segment) = line.get(cursor..) {
-            if !segment.is_empty() {
-                push_span(&mut spans, segment, style_for(&stack));
-            }
+        if let Some(segment) = line.get(cursor..)
+            && !segment.is_empty()
+        {
+            push_span(&mut spans, segment, style_for(&stack));
         }
         result.push(ColoredLine { spans });
     }
