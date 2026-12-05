@@ -162,7 +162,7 @@ component PaletteButton inherits Rectangle {
     border-color: SoveraTheme.border-subtle;
     background: area.has-hover ? SoveraTheme.bg-selected : transparent;
     accessible-role: combobox;
-    accessible-label: "Palette";
+    accessible-label: "Open palette";
 
     Text {
         text: "Commands  ⌘K";
@@ -451,7 +451,7 @@ component PreviewPane inherits Rectangle {
     border-color: SoveraTheme.border-subtle;
     border-width: 1px;
     accessible-role: region;
-    accessible-label: "Preview";
+    accessible-label: root.mirrored ? "Preview RTL" : "Preview";
 
     VerticalLayout {
         spacing: 10px;
