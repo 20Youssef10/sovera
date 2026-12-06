@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! AccessKit injected-adapter bridge (ADR-0016 D3/D5, docs/m4-security.md A11-1/A11-4/A11-5).
+//!
+//! `A11yBridge.java` finds the root `View`, checks that no accessibility
+//! delegate exists and posts `nativeInjectA11y(View)` via `runOnUiThread`.
+//! This module constructs the `InjectingAdapter` inside that JNI call, so the
+//! environment and the view are both valid on the Android UI thread. The only
+//! JNI state retained is a `JavaVM` and a view ref; no `JNIEnv` is ever cached.
+//!
+//! No Rust unwind may cross the `extern "system"` boundary (that is UB): the
+//! native entry wraps all work in `catch_unwind` and reports failure through
+//! `JniFacade::on_a11y_injected(false)`. Java sets its one-shot guard only
+//! when that report says success.
+//!
+//! This module contains unsafe site **2 of 2** in `sovera-gui-native`:
+//! [`construct_injecting_adapter`]. Site 1 is `super::jni::env_from_raw`.
+
+#![allow(unsafe_code)]
+
+use super::contract::{A11yAction, A11yHost, JniBridgeError, facade};
+use super::jni::env_from_raw;
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+use accesskit_android::{InjectingAdapter, QueuedEvents};
+use jni::JavaVM;
+use jni::objects::{GlobalRef, JObject};
+use jni::sys::jclass;
+use sovera_a11y::A11yIntent;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Produces a full or incremental `TreeUpdate` from the current GUI snapshot.
+///
+/// `gui/android` builds it from `sovera_a11y::tree_for_snapshot(...)` and
+/// `A11yTree::to_tree_update()`, and must call [`configure_a11y`] before Java
+/// invokes `SoveraBridge.init(Activity)`.
+pub type TreeSource = Arc<dyn Fn() -> Option<TreeUpdate> + Send + Sync>;
+
+/// Receives allow-listed `A11yIntent`s without any JNI type crossing the seam.
+pub type IntentSink = Arc<dyn Fn(A11yIntent) + Send + Sync>;
+
+static TREE_SOURCE: OnceLock<TreeSource> = OnceLock::new();
+static INTENT_SINK: OnceLock<IntentSink> = OnceLock::new();
+
+/// Replaceable host slot. `Mutex<Option<_>>` (not `OnceLock`) so a release
+/// clears the root View GlobalRef and a later attach can install a new host.
+static HOST: Mutex<Option<Arc<AndroidA11yHost>>> = Mutex::new(None);
+
+/// Installs the tree source and intent sink before injection happens.
+pub fn configure_a11y(tree: TreeSource, sink: IntentSink) -> Result<(), &'static str> {
+    if TREE_SOURCE.set(tree).is_err() || INTENT_SINK.set(sink).is_err() {
+        return Err("a11y seams are already configured");
+    }
+    Ok(())
+}
+
+/// Snapshot of the installed host, if injection succeeded.
+pub fn a11y_host() -> Option<Arc<AndroidA11yHost>> {
+    HOST.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Removes and drops the host, clearing the cached View ref (A11-5).
+pub fn release_a11y_host() {
+    let previous = HOST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    // Dropping the adapter posts a delegate-removal callback to Java; do it
+    // after the lock is released to avoid re-entrant deadlock.
+    drop(previous);
+}
+
+struct SoveraActivation {
+    source: TreeSource,
+}
+
+impl ActivationHandler for SoveraActivation {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        (self.source)()
+    }
+}
+
+struct SoveraActions;
+
+impl ActionHandler for SoveraActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        // A11-1: only the four allow-listed intents from `sovera-a11y` may
+        // reach the GUI; unknown actions and stale node ids are ignored.
+        let Some(intent) = sovera_a11y::intent_from_action(request.action, request.target_node)
+        else {
+            return;
+        };
+        if let Some(sink) = INTENT_SINK.get() {
+            sink(intent);
+            return;
+        }
+        if let Some(facade) = facade() {
+            facade.on_a11y_action(intent_to_wire(intent));
+        }
+    }
+}
+
+fn intent_to_wire(intent: A11yIntent) -> A11yAction {
+    match intent {
+        A11yIntent::Activate(node) => A11yAction::Activate(u64::from(node)),
+        A11yIntent::Focus(node) => A11yAction::Focus(u64::from(node)),
+        A11yIntent::Select(node) => A11yAction::Select(u64::from(node)),
+        A11yIntent::Dismiss(node) => A11yAction::Dismiss(u64::from(node)),
+    }
+}
+
+/// Owns the injected adapter and the cached `JavaVM`/view ref.
+pub struct AndroidA11yHost {
+    vm: JavaVM,
+    view: GlobalRef,
+    adapter: Mutex<Option<InjectingAdapter>>,
+}
+
+impl AndroidA11yHost {
+    fn borrow_env(&self) -> Result<jni::JNIEnv<'_>, jni::errors::Error> {
+        match self.vm.get_env() {
+            Ok(env) => Ok(env),
+            Err(_) => self.vm.attach_current_thread(),
+        }
+    }
+}
+
+impl A11yHost for AndroidA11yHost {
+    type Update = TreeUpdate;
+    type Events = QueuedEvents;
+
+    fn update(&self, factory: Box<dyn FnOnce() -> Self::Update + Send>) {
+        let mut guard = self
+            .adapter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(adapter) = guard.as_mut() else {
+            return;
+        };
+        // `update_if_active` invokes the factory only while TalkBack is active.
+        // AccessKit Android raises the resulting QueuedEvents with
+        // `events.raise(env, host)` on the UI thread itself (0.9.1).
+        adapter.update_if_active(move || factory());
+    }
+
+    fn raise(&self, events: Self::Events) {
+        let mut env = match self.borrow_env() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("sovera a11y: cannot borrow JNIEnv for raise: {error}");
+                return;
+            }
+        };
+        // SAFETY: the view ref is a live global ref to the root View captured
+        // on the UI thread, and queued events are raised on that same UI
+        // thread while no lock required by the view's callbacks is held.
+        events.raise(&mut env, self.view.as_obj());
+    }
+}
+
+/// Unsafe site 2/2: construct the injected adapter.
+///
+/// # Safety / invariant
+///
+/// `env` must be the `JNIEnv` of the **current UI-thread** JNI frame, and
+/// `view` must be a live `android.view.View` with no pre-existing
+/// accessibility delegate — verified in `A11yBridge.attach`. The adapter
+/// retains only a `JavaVM`, a global class ref and a weak view ref; no local
+/// JNI reference outlives this call.
+unsafe fn construct_injecting_adapter<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    view: &JObject<'local>,
+) -> Result<InjectingAdapter, JniBridgeError> {
+    let source: TreeSource = TREE_SOURCE
+        .get()
+        .ok_or(JniBridgeError::A11yNotConfigured)?
+        .clone();
+    let activation = SoveraActivation { source };
+    Ok(InjectingAdapter::new(env, view, activation, SoveraActions))
+}
+
+/// Work for `nativeInjectA11y`, kept fallible so nothing unwinds into Java.
+fn inject_impl(env: *mut jni::sys::JNIEnv, view: JObject<'static>) -> Result<(), JniBridgeError> {
+    let mut env = env_from_raw(env)?;
+    let vm = env
+        .get_java_vm()
+        .map_err(|error| JniBridgeError::Jni(format!("getJavaVM: {error}")))?;
+    let view_ref = env
+        .new_global_ref(&view)
+        .map_err(|error| JniBridgeError::Jni(format!("view ref: {error}")))?;
+
+    // SAFETY: called from the JNI frame posted by `Activity.runOnUiThread` in
+    // `A11yBridge.attach`; env and view come from that frame, delegate absence
+    // was checked in Java, and no local reference is retained past this call.
+    let adapter = unsafe { construct_injecting_adapter(&mut env, &view)? };
+
+    let host = Arc::new(AndroidA11yHost {
+        vm,
+        view: view_ref,
+        adapter: Mutex::new(Some(adapter)),
+    });
+    let previous = HOST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .replace(host);
+    drop(previous);
+    Ok(())
+}
+
+/// `A11yBridge.nativeInjectA11y(View)` — never unwinds into the JVM.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_exapps_sovera_A11yBridge_nativeInjectA11y(
+    env: *mut jni::sys::JNIEnv,
+    _class: jclass,
+    view: JObject<'static>,
+) -> jni::sys::jboolean {
+    let outcome = match catch_unwind(AssertUnwindSafe(|| inject_impl(env, view))) {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            eprintln!("sovera a11y injection failed: {error}");
+            false
+        }
+        Err(_) => {
+            eprintln!("sovera a11y injection panicked; reported failure to Java");
+            false
+        }
+    };
+    if let Some(facade) = facade() {
+        facade.on_a11y_injected(outcome);
+    }
+    if outcome {
+        jni::sys::JNI_TRUE
+    } else {
+        jni::sys::JNI_FALSE
+    }
+}
+
+/// `A11yBridge.nativeReleaseA11y()` — clears the slot and drops its delegate.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_exapps_sovera_A11yBridge_nativeReleaseA11y(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jclass,
+) {
+    release_a11y_host();
+}

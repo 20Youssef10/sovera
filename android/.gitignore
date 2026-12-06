@@ -1,0 +1,18 @@
+# Gradle / AGP build outputs
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+
+# cargo-ndk output is generated in CI, never committed
+app/src/main/jniLibs/
+
+# Keystores are injected by CI from secrets; local signing material stays local
+*.jks
+*.keystore
+/app/release-keystore.jks
+
+# IDE / OS noise
+.idea/
+.DS_Store

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Gradle 8.9 wrapper entry point.
+#
+# The official wrapper JAR is committed at gradle/wrapper/gradle-wrapper.jar,
+# so ./gradlew works standalone in CI. The system-Gradle branch below is only
+# a defensive fallback for hosts where the JAR was stripped.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JAR="$HERE/gradle/wrapper/gradle-wrapper.jar"
+
+if [ -f "$JAR" ]; then
+    exec java -classpath "$JAR" org.gradle.wrapper.GradleWrapperMain "$@"
+fi
+
+if command -v gradle >/dev/null 2>&1; then
+    exec gradle --project-dir "$HERE" "$@"
+fi
+
+echo "gradlew: no wrapper JAR and no system Gradle on PATH." >&2
+echo "Run: gradle wrapper --gradle-version 8.9  (inside android/)" >&2
+exit 1

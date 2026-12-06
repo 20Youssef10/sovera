@@ -1,0 +1,27 @@
+{
+  "note": "SIMULATED device-farm sample for CI smoke only — NOT real hardware evidence. Real P-G2/P-M3 numbers come from the device farm per docs/m4-acceptance.md §3.",
+  "budgets": [
+    {
+      "budget": "P-G2",
+      "device": { "model": "emulator-simulated", "android": "35", "thermal_profile": "performance-frozen" },
+      "runs": 5,
+      "unit": "ms",
+      "values": [402, 418, 399, 431, 410],
+      "p95": null,
+      "target": 600,
+      "pass": null,
+      "artefacts": []
+    },
+    {
+      "budget": "P-M3",
+      "device": { "model": "emulator-simulated", "android": "35", "thermal_profile": "performance-frozen" },
+      "runs": 5,
+      "unit": "MB",
+      "values": [212, 224, 230, 218, 227],
+      "p95": null,
+      "target": 300,
+      "pass": null,
+      "artefacts": []
+    }
+  ]
+}

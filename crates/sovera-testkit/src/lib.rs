@@ -34,6 +34,62 @@ pub use memory::MemoryVfs;
 pub use scripted::{Script, ScriptedVfs};
 pub use write_conformance::assert_write_contract;
 
+/// SAF conformance fixtures, available only with the `saf` feature.
+///
+/// [`SafFixtureWriter`] is the alias used by `assert_read_dir_contract` and
+/// `assert_write_contract` when a `SafBackend` is the backend under test.
+#[cfg(feature = "saf")]
+pub mod saf_fixture {
+    use sovera_vfs::VfsBackend;
+    use sovera_vfs::saf::SafBackend;
+    use sovera_vfs::{VfsError, VfsPath};
+    use tokio::io::AsyncWriteExt;
+
+    use crate::FixtureWriter;
+
+    /// The SAF backend used as a conformance fixture.
+    ///
+    /// `SafBackend` implements [`VfsBackend`] in `sovera-vfs`; this module adds
+    /// the small seeding surface the v1 read suite expects, so the same
+    /// contract checks run against SAF, local and in-memory backends.
+    pub type SafFixtureWriter = SafBackend;
+
+    #[async_trait::async_trait]
+    impl FixtureWriter for SafBackend {
+        async fn create_dir(&self, parent: &VfsPath, name: &str) -> Result<(), VfsError> {
+            let path = parent.join(name)?;
+            VfsBackend::create_dir(self, &path, true).await
+        }
+
+        async fn write_file(
+            &self,
+            parent: &VfsPath,
+            name: &str,
+            content: &[u8],
+        ) -> Result<(), VfsError> {
+            let path = parent.join(name)?;
+            // SAF cannot open an absent document for writing; create it first.
+            if matches!(
+                VfsBackend::metadata(self, &path).await,
+                Err(VfsError::NotFound(_))
+            ) {
+                self.create_file(&path).await?;
+            }
+            let mut file = VfsBackend::open_write(self, &path).await?;
+            file.write_all(content)
+                .await
+                .map_err(|error| VfsError::Io(error.to_string()))?;
+            file.shutdown()
+                .await
+                .map_err(|error| VfsError::Io(error.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "saf")]
+pub use saf_fixture::SafFixtureWriter;
+
 use std::fs;
 use std::io;
 

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- SOVERA is fully usable with touch, keyboard or mouse; none is mandatory. -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/SoveraTheme"
+        android:useEmbeddedDex="true">
+
+        <!-- Plain framework NativeActivity (ADR-0016 amendment): no custom
+             Activity subclass. The JNI agent owns the A11yBridge/SafBridge
+             Java helpers under src/main/java, not the activity component.
+             CI launches: com.exapps.sovera/android.app.NativeActivity -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Must equal [lib] name in gui/android/Cargo.toml. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="sovera_android" />
+        </activity>
+    </application>
+</manifest>

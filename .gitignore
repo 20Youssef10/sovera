@@ -19,3 +19,9 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Android release signing secrets (local only; CI injects these as Actions secrets)
+/secrets/
+*.jks
+*.keystore
+secrets/*.env

@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+# Enables SAF conformance fixtures. Forwarded to sovera-vfs; off by default
+# so portable CI needs no Android bridge.
+saf = ["sovera-vfs/saf"]
+
 [dependencies]
 async-trait.workspace = true
 sovera-vfs.workspace = true

@@ -19,6 +19,19 @@
 //!
 //! M1 adds the operations engine ([`ops`]) with its undo journal and the
 //! bounded bulk-transfer manager ([`transfer`]).
+//!
+//! # Backend injection and the M4 SAF limit
+//!
+//! [`Session`] holds its backend as an `Arc<dyn VfsBackend>`. [`Session::open`]
+//! keeps its original signature and behaviour and always builds a
+//! [`LocalBackend`]; Android storage-access-framework (SAF) roots use
+//! [`Session::with_backend`] to inject a different backend.
+//!
+//! Only [`Session::list`] is backend-agnostic today. [`ops::OpsEngine`] and
+//! [`transfer::TransferManager`] still own a [`LocalBackend`] in M4: a SAF or
+//! otherwise non-local path reaching them is rejected up front with
+//! [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]) instead of being
+//! silently interpreted as a local filename.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +40,8 @@ pub mod grants;
 pub mod ops;
 pub mod store;
 pub mod transfer;
+
+use std::sync::Arc;
 
 use sovera_vfs::{LocalBackend, VfsBackend};
 use thiserror::Error;
@@ -62,22 +77,35 @@ pub fn version() -> &'static str {
 /// A session owns its root path and the backend used to read it. Later
 /// milestones add panes, tabs and the operations engine on top of this
 /// structure; today it is the minimal handle the faces need to list a folder.
+///
+/// [`Session::open`] keeps the local backend. Android SAF roots are opened with
+/// [`Session::with_backend`]; see the [module docs](self#backend-injection-and-the-m4-saf-limit)
+/// for the M4 limitation on operations and transfers.
 pub struct Session {
     root: VfsPath,
-    backend: LocalBackend,
+    backend: Arc<dyn VfsBackend>,
 }
 
 impl Session {
-    /// Opens a session rooted at `root`.
+    /// Opens a session rooted at `root` on the local filesystem.
     ///
-    /// Construction performs no I/O: the root is stored and only resolved on
-    /// the first listing, so an unreachable root surfaces as an error from
-    /// [`Session::list`] rather than from opening the session.
+    /// This signature and behaviour are unchanged: construction performs no
+    /// I/O, the root is stored and only resolved on the first listing, so an
+    /// unreachable root surfaces as an error from [`Session::list`] rather than
+    /// from opening the session. The session is backed by
+    /// `Arc::new(LocalBackend::new())`.
     pub fn open(root: VfsPath) -> Self {
-        Self {
-            root,
-            backend: LocalBackend::new(),
-        }
+        Self::with_backend(root, Arc::new(LocalBackend::new()))
+    }
+
+    /// Opens a session rooted at `root` using an explicitly injected backend.
+    ///
+    /// Used for SAF roots, whose paths address a content provider rather than
+    /// the local filesystem. The backend is shared so panes and watchers can
+    /// hold the same session handle. No I/O happens here: errors surface from
+    /// [`Session::list`].
+    pub fn with_backend(root: VfsPath, backend: Arc<dyn VfsBackend>) -> Self {
+        Self { root, backend }
     }
 
     /// Returns the root path this session was opened on.
@@ -85,7 +113,8 @@ impl Session {
         &self.root
     }
 
-    /// Lists the direct children of the session root.
+    /// Lists the direct children of the session root through the injected
+    /// backend (the local backend for [`Session::open`]).
     ///
     /// # Errors
     ///
@@ -97,21 +126,162 @@ impl Session {
     }
 }
 
+/// Returns `true` when `path` addresses a backend other than the local one.
+///
+/// `VfsPath::scheme()` identifies SAF roots exactly. The `://` fallback keeps
+/// parity with `LocalBackend`, which rejects URI-shaped local paths instead of
+/// treating them as filenames. The engines use this to fail before applying
+/// any local action to a SAF root.
+pub(crate) fn is_non_local_path(path: &VfsPath) -> bool {
+    path.scheme() != "local" || path.as_str().contains("://")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use sovera_vfs::{
+        BackendCaps, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsBackend, VfsError, WatchLevel,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite};
+
     use super::{Session, VfsPath, version};
 
+    /// A read-only backend that records every `read_dir` call.
+    struct FakeBackend {
+        entries: Vec<Entry>,
+        read_dir_calls: Arc<AtomicUsize>,
+        expected_root: &'static str,
+    }
+
+    #[async_trait]
+    impl VfsBackend for FakeBackend {
+        fn scheme(&self) -> &'static str {
+            "fake"
+        }
+
+        fn capabilities(&self) -> BackendCaps {
+            BackendCaps {
+                watch: WatchLevel::None,
+                random_write: false,
+                atomic_rename: false,
+                symlink: false,
+                hardlink: false,
+            }
+        }
+
+        async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+            assert_eq!(
+                path.as_str(),
+                self.expected_root,
+                "session root was not passed through"
+            );
+            self.read_dir_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.entries.clone())
+        }
+
+        async fn metadata(&self, _path: &VfsPath) -> Result<Entry, VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn create_dir(&self, _path: &VfsPath, _recursive: bool) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn remove(&self, _path: &VfsPath, _mode: RemoveMode) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn rename(&self, _from: &VfsPath, _to: &VfsPath) -> Result<(), VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn copy_file(
+            &self,
+            _from: &VfsPath,
+            _to: &VfsPath,
+            _policy: ConflictPolicy,
+        ) -> Result<u64, VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn open_read(
+            &self,
+            _path: &VfsPath,
+        ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+
+        async fn open_write(
+            &self,
+            _path: &VfsPath,
+        ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+            Err(VfsError::Unsupported(
+                "fake backend is listing-only".to_owned(),
+            ))
+        }
+    }
+
     #[tokio::test]
-    async fn lists_files_in_a_temporary_directory() {
+    async fn default_session_lists_real_local_files() {
         let dir = tempfile::tempdir().expect("create temp dir");
         std::fs::write(dir.path().join("alpha.txt"), b"alpha").expect("write alpha");
         std::fs::write(dir.path().join("beta.rs"), b"fn main() {}").expect("write beta");
 
+        // Same constructor the CLI/TUI/GUI use, with its unchanged signature.
         let session = Session::open(VfsPath::local(dir.path()));
         let entries = session.list().await.expect("list session root");
 
-        let count = entries.len();
-        assert!(count >= 2, "expected at least two entries, got {count}");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(
+            names.contains(&"alpha.txt"),
+            "missing alpha.txt in {names:?}"
+        );
+        assert!(names.contains(&"beta.rs"), "missing beta.rs in {names:?}");
+    }
+
+    #[tokio::test]
+    async fn with_backend_uses_the_injected_backend_for_read_dir() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(FakeBackend {
+            entries: vec![Entry {
+                name: "from-fake.txt".to_owned(),
+                kind: EntryKind::File,
+                size: 7,
+                modified: None,
+                read_only: false,
+                hidden: false,
+                extension: Some("txt".to_owned()),
+            }],
+            read_dir_calls: Arc::clone(&calls),
+            expected_root: "fake-root",
+        });
+
+        let session: Session = Session::with_backend(VfsPath::local("fake-root"), backend);
+        let entries = session.list().await.expect("list through fake backend");
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "from-fake.txt");
+        assert_eq!(entries[0].size, 7);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "fake read_dir was not called once"
+        );
     }
 
     #[test]

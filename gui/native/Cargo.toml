@@ -10,3 +10,21 @@ repository.workspace = true
 global-hotkey.workspace = true
 rfd.workspace = true
 thiserror.workspace = true
+
+# ADR-0016 D5: the real JNI/AccessKit bridge is Android-only. Target-scoped
+# dependencies keep every portable CI job free of NDK/DEX tooling; there is no
+# feature flag to wire in `gui/android`, building for an Android target is
+# sufficient.
+#
+# Version note: ADR-0016 named accesskit_android 0.7.3, but the landed
+# `sovera-a11y` crate pins accesskit 0.25.2. 0.7.3 depends on accesskit 0.24,
+# whose TreeUpdate cannot be passed to it from `A11yTree::to_tree_update()`.
+# accesskit_android 0.9.1 is the release built on accesskit 0.25.2 and keeps
+# the mandated `embedded-dex` feature, so it is required for a type-correct
+# bridge. jni 0.21.1 is the version both releases use.
+[target.'cfg(target_os = "android")'.dependencies]
+accesskit = "=0.25.2"
+accesskit_android = { version = "=0.9.1", features = ["embedded-dex"] }
+jni = "=0.21.1"
+sovera-a11y = { path = "../../crates/sovera-a11y" }
+sovera-vfs = { path = "../../crates/sovera-vfs", features = ["saf"] }

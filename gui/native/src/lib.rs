@@ -28,9 +28,11 @@
 //! claimed by another application is skipped rather than aborting start-up,
 //! and a complete failure is reported as [`NativeError::Unavailable`].
 //!
-//! `unsafe` remains forbidden in this crate.
+//! `unsafe` is denied by default (ADR-0016 D5). Exactly two localised sites
+//! are allowed in the Android bridge: the JNIEnv borrow from the calling
+//! thread's frame and the InjectingAdapter construction on the UI thread.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod desktop;
@@ -41,6 +43,10 @@ mod fallback;
 use desktop as imp;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use fallback as imp;
+
+/// Android JNI/AccessKit bridge. The contract module and its fakes are
+/// portable; the real JNI and adapter modules are gated on `target_os`.
+pub mod android;
 
 /// Operating system the current binary targets.
 ///

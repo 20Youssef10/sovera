@@ -17,15 +17,24 @@
 //! [`VfsBackend::metadata`] against the source size. A mismatch is counted as
 //! a failure in [`TransferReport::failed`] even though the backend reported
 //! success.
+//!
+//! # Local-only limit (M4)
+//!
+//! [`TransferManager`] owns a [`LocalBackend`] and does not use the backend
+//! injected into a [`Session`](crate::Session). A SAF root or any other
+//! non-local source or destination is rejected by [`Self::copy_many`] up front
+//! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]); it is never
+//! attempted as a local path.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sovera_vfs::{ConflictPolicy, LocalBackend, VfsBackend, VfsPath};
+use sovera_vfs::{ConflictPolicy, LocalBackend, VfsBackend, VfsError, VfsPath};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::CoreError;
+use crate::is_non_local_path;
 use crate::ops::resolve_target;
 
 /// A snapshot of a transfer in progress.
@@ -101,7 +110,9 @@ impl TransferManager {
     ///
     /// Returns [`CoreError::Cancelled`] when cancellation was requested before
     /// or during the transfer. Storage failures are per-file and collected in
-    /// [`TransferReport::failed`] instead.
+    /// [`TransferReport::failed`] instead. Returns [`CoreError::Vfs`] wrapping
+    /// [`VfsError::Unsupported`] when a source or destination is a SAF or
+    /// otherwise non-local path; no task is spawned in that case.
     pub async fn copy_many<F>(
         &self,
         pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)>,
@@ -112,6 +123,16 @@ impl TransferManager {
     {
         if self.is_cancelled() {
             return Err(CoreError::Cancelled);
+        }
+
+        for (src, dst, _) in &pairs {
+            for path in [src, dst] {
+                if is_non_local_path(path) {
+                    return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                        "{path}: transfer manager is local-only in M4; SAF roots are not supported"
+                    ))));
+                }
+            }
         }
 
         let files_total = pairs.len();
@@ -305,7 +326,7 @@ fn finish(sender: &mpsc::UnboundedSender<ProgressEvent>, outcome: FileOutcome) {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use sovera_vfs::{ConflictPolicy, VfsPath};
+    use sovera_vfs::{ConflictPolicy, VfsError, VfsPath};
 
     use super::{TransferManager, TransferProgress};
     use crate::CoreError;
@@ -434,5 +455,20 @@ mod tests {
         manager.cancel();
         let result = manager.copy_many(Vec::new(), |_| {}).await;
         assert!(matches!(result, Err(CoreError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn saf_destination_is_rejected_without_starting_a_transfer() {
+        let source_dir = tempfile::tempdir().expect("source dir");
+        let source = source_dir.path().join("file.txt");
+        std::fs::write(&source, b"payload").expect("write source");
+        let saf = VfsPath::saf("content://com.example.provider/tree/docs");
+        let pairs = vec![(VfsPath::local(source), saf, ConflictPolicy::Overwrite)];
+
+        let result = TransferManager::new(1).copy_many(pairs, |_| {}).await;
+        assert!(
+            matches!(&result, Err(CoreError::Vfs(VfsError::Unsupported(_)))),
+            "expected a documented unsupported error, got {result:?}"
+        );
     }
 }

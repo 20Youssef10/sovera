@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel};
+use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_ID_BASE};
 use sovera_theme::ThemeTokens;
 use thiserror::Error;
 
@@ -60,6 +61,68 @@ impl fmt::Display for GuiSnapshot {
     }
 }
 
+impl From<&GuiSnapshot> for A11ySnapshot {
+    /// Adapts the value-free GUI view onto the canonical a11y view.
+    ///
+    /// `root`, `tab_count`, `selected` and `status` are carried across verbatim.
+    /// `GuiSnapshot` deliberately has no `active_tab` field (its public shape is
+    /// frozen for existing callers), so `active_tab` falls back to `0`: the
+    /// first tab always exists whenever `tab_count > 0`, and an empty tab set
+    /// marks no tab selected. Likewise the transient overlay and preview state
+    /// is absent from `GuiSnapshot`, so `dialog_open`, `dialog_label`,
+    /// `preview_label` and `status_assertive` take their neutral defaults.
+    /// Callers that own a [`GuiApp`] should prefer [`GuiApp::a11y_snapshot`],
+    /// which fills in the real active tab and overlay flags.
+    fn from(snapshot: &GuiSnapshot) -> Self {
+        Self {
+            root: snapshot.root.clone(),
+            tab_count: snapshot.tab_count,
+            active_tab: 0,
+            selected: snapshot.selected,
+            status: snapshot.status.clone(),
+            dialog_open: false,
+            dialog_label: String::new(),
+            preview_label: String::new(),
+            status_assertive: false,
+        }
+    }
+}
+
+impl GuiApp {
+    /// Builds the canonical a11y snapshot from the live state machine.
+    ///
+    /// This is the desktop counterpart of the Android adapter: it adds the
+    /// `active_tab` and visible overlay state that [`GuiSnapshot`] intentionally
+    /// omits. [`GuiApp::snapshot_state`] is unchanged and keeps its existing
+    /// seven-field shape.
+    ///
+    /// # Limitation
+    ///
+    /// `preview_label` stays empty: the preview text is derived from Slint row
+    /// data during a render pass, which this headless state machine never sees,
+    /// so the canonical tree omits the preview node rather than announcing a
+    /// stale label. `status_assertive` also stays `false` because no core event
+    /// currently marks a transfer as urgent. Both can be filled by a platform
+    /// adapter that has that information without changing this mapping.
+    pub fn a11y_snapshot(&self) -> A11ySnapshot {
+        let mut snapshot = A11ySnapshot::from(&self.snapshot_state());
+        snapshot.active_tab = self.active_tab;
+
+        // The palette and help overlays are the shell's only modal surfaces.
+        // Mapping either one onto the canonical dialog node lets TalkBack trap
+        // focus in the same place the Slint face does; the palette is not itself
+        // a `GuiAction`, so it is reported with its spoken label.
+        if self.palette_open {
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Palette");
+        } else if self.help_open {
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Help");
+        }
+        snapshot
+    }
+}
+
 /// Intents understood by [`GuiApp::handle_action`].
 #[derive(Debug)]
 pub enum GuiAction {
@@ -76,6 +139,76 @@ pub enum GuiAction {
     NextView,
     Help,
     Quit,
+}
+
+/// The families of canonical node ids that carry a GUI action.
+///
+/// Ids come from `sovera-a11y` and are positional: snapshot rows occupy
+/// `LIST_ID + 1 .. TAB_ID_BASE` (row `index` is `3 + index`), tabs occupy
+/// `TAB_ID_BASE .. STATUS_ID`, and the dialog has its own reserved id. Keeping
+/// the ranges here in sync with the canonical crate is what makes an AccessKit
+/// `NodeId` safe to route back into the state machine.
+enum CanonicalNode {
+    List,
+    Row(usize),
+    Tab,
+    Dialog,
+    Other,
+}
+
+fn canonical_node(id: u64) -> CanonicalNode {
+    match id {
+        LIST_ID => CanonicalNode::List,
+        DIALOG_ID => CanonicalNode::Dialog,
+        id if (TAB_ID_BASE..STATUS_ID).contains(&id) => CanonicalNode::Tab,
+        id if (LIST_ID + 1..TAB_ID_BASE).contains(&id) => {
+            CanonicalNode::Row((id - (LIST_ID + 1)) as usize)
+        }
+        _ => CanonicalNode::Other,
+    }
+}
+
+/// Maps an accessibility intent back onto the GUI action the bridge dispatches.
+///
+/// This is the desktop-side converse of `sovera_a11y::intent_from_action`: the
+/// Android bridge receives an `A11yIntent` (derived from an AccessKit action on
+/// a canonical node), passes the node's spoken label, and receives the
+/// [`GuiAction`] to feed to [`GuiApp::handle_action`].
+///
+/// - `Activate` on a row or the file list opens the announced item. `label` is
+///   the node's spoken label; a platform bridge that needs a full path should
+///   resolve it against the current root before dispatching.
+/// - `Focus` and `Select` on a row move the shell's selection, so focus and
+///   screen-reader selection cannot diverge.
+/// - `Dismiss` on a tab closes it; `Dismiss` on the modal dialog toggles the
+///   help overlay closed (the palette has no public `GuiAction` toggle yet).
+/// - Every other combination returns `None` so the bridge can ignore it safely.
+pub fn a11y_intent_for_gui_action(intent: A11yIntent, label: &str) -> Option<GuiAction> {
+    match intent {
+        A11yIntent::Activate(node) => match canonical_node(u64::from(node)) {
+            CanonicalNode::List | CanonicalNode::Row(_) => Some(GuiAction::Open(label.to_owned())),
+            _ => None,
+        },
+        A11yIntent::Focus(node) | A11yIntent::Select(node) => {
+            match canonical_node(u64::from(node)) {
+                CanonicalNode::Row(index) => Some(GuiAction::Select(index)),
+                _ => None,
+            }
+        }
+        A11yIntent::Dismiss(node) => match canonical_node(u64::from(node)) {
+            CanonicalNode::Tab => Some(GuiAction::CloseTab),
+            CanonicalNode::Dialog => Some(GuiAction::Help),
+            _ => None,
+        },
+    }
+}
+
+/// Alias with the arguments-first reading of the same mapping.
+///
+/// Kept so platform bridges can spell the conversion either way without
+/// duplicating the node-id classification above.
+pub fn gui_action_for_a11y_intent(intent: A11yIntent, label: &str) -> Option<GuiAction> {
+    a11y_intent_for_gui_action(intent, label)
 }
 
 const PALETTE_COMMANDS: [&str; 13] = [

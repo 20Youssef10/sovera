@@ -6,7 +6,7 @@
 // face. High contrast is a theme shared by both faces. RTL is mirrored
 // explicitly: Slint has no automatic full-layout mirroring.
 
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ListView, LineEdit, ScrollView, SwipeGestureHandler } from "std-widgets.slint";
 
 export struct FileRow {
     name: string,
@@ -826,6 +826,339 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             clicked => { root.request-action("help"); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 / ADR-0016 mobile face. Everything above is the M3 desktop face and is
+// deliberately left byte-for-byte intact: its geometry, authored accessible
+// labels and conditional overlays are what the snapshot/a11y tests pin.
+//
+// MobileWindow is the *same* shared tree's second face, not a second UI file.
+// `mobile` is the variant discriminant (true here, false for AppWindow) so a
+// host can select a face without forking state logic. Touch idioms are mobile
+// only: long-press selects/marks, horizontal swipe changes tab, tap on the
+// preview opens the inspector. ScrollView inherits Slint 1.19's inertial
+// Flickable behaviour and auto-scrolls the focused LineEdit above the keyboard.
+// ---------------------------------------------------------------------------
+
+component MobileFileRow inherits Rectangle {
+    in property <FileRow> item;
+    in property <bool> selected;
+    callback tapped();
+    callback long-pressed();
+
+    // A long press fires once; the following release must not also tap.
+    property <bool> press-held: false;
+
+    height: 56px;
+    background: root.selected ? SoveraTheme.bg-selected : transparent;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    border-radius: SoveraTheme.radius;
+    accessible-role: list;
+    accessible-label: "File " + root.item.name;
+
+    VerticalLayout {
+        spacing: 2px;
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.item.name;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            Text { text: root.item.kind; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text { text: root.item.modified; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text {
+                text: root.item.size;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                horizontal-alignment: right;
+            }
+        }
+    }
+
+    hold-timer := Timer {
+        interval: 500ms;
+        single-shot: true;
+        triggered => {
+            if (root.press-held) {
+                root.press-held = false;
+                root.long-pressed();
+            }
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.press-held = true;
+                hold-timer.start();
+            } else if (event.kind == PointerEventKind.up) {
+                if (root.press-held) {
+                    hold-timer.stop();
+                    root.press-held = false;
+                    root.tapped();
+                }
+            } else if (event.kind == PointerEventKind.cancel) {
+                hold-timer.stop();
+                root.press-held = false;
+            }
+        }
+    }
+}
+
+export component MobileWindow inherits Window {
+    // Variant discriminant: desktop AppWindow uses the implicit false.
+    in property <bool> mobile: true;
+
+    in property <string> theme: "sovera.light";
+    in property <bool> pro: false;
+    in property <bool> rtl: false;
+    in property <string> root-path: "/";
+    in property <int> active-tab: 0;
+    in property <int> selected: 0;
+    in property <string> status: "Ready";
+    in property <[string]> tabs: ["/"];
+    in property <[FileRow]> rows: [];
+    in property <string> preview-name: "";
+    in property <string> preview-kind: "";
+    in property <string> preview-detail: "Select a file to preview";
+    in property <string> item-count: "0 items";
+    in property <string> free-space: "Free space: —";
+    in-out property <string> breadcrumb-text: "/";
+    in-out property <string> query-text: "";
+
+    // Mirrors of AppWindow's four callbacks: the Rust host maps these straight
+    // onto GuiApp::handle_action, so no GUI logic is forked for mobile.
+    callback request-action(string);
+    callback request-open(string);
+    callback request-select(int);
+    callback request-tab(int);
+
+    // Cutout/status-bar avoidance comes from Slint's Android/iOS backends.
+    property <length> inset-top: root.safe-area-insets.top;
+    property <length> inset-bottom: root.safe-area-insets.bottom;
+    // When the IME occupies the bottom of the window, reserve exactly its
+    // height; otherwise keep the normal bottom inset.
+    property <length> keyboard-height:
+        root.virtual-keyboard-position.y < root.height - 8px
+        ? root.virtual-keyboard-size.height : 0px;
+
+    background: SoveraTheme.bg-primary;
+    default-font-family: "Inter";
+    default-font-size: SoveraTheme.body-size;
+
+    VerticalLayout {
+        padding-top: root.inset-top;
+        padding-bottom: max(root.inset-bottom, root.keyboard-height);
+        padding-left: root.safe-area-insets.left;
+        padding-right: root.safe-area-insets.right;
+        spacing: 6px;
+
+        Rectangle {
+            height: 52px;
+            border-radius: SoveraTheme.radius;
+            background: SoveraTheme.bg-pane;
+            accessible-role: groupbox;
+            accessible-label: "Mobile header";
+
+            HorizontalLayout {
+                spacing: 6px;
+                padding: 6px;
+
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: SoveraTheme.radius;
+                    accessible-role: button;
+                    accessible-label: "Back";
+                    Text {
+                        text: "←";
+                        color: SoveraTheme.fg-primary;
+                        font-size: SoveraTheme.body-size;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.request-action("back"); }
+                    }
+                }
+
+                Rectangle {
+                    width: 92px;
+                    height: 36px;
+                    border-radius: SoveraTheme.radius;
+                    border-width: SoveraTheme.focus-width;
+                    border-color: SoveraTheme.border-subtle;
+                    accessible-role: combobox;
+                    accessible-label: "Palette";
+                    Text {
+                        text: "Commands";
+                        color: SoveraTheme.fg-primary;
+                        font-size: SoveraTheme.body-size;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.request-action("palette"); }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    accessible-role: groupbox;
+                    accessible-label: "Breadcrumb";
+                    Text {
+                        text: root.breadcrumb-text;
+                        color: SoveraTheme.fg-primary;
+                        font-size: SoveraTheme.mono-size;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 38px;
+            spacing: 2px;
+            accessible-role: list;
+            accessible-label: "Tabs";
+            for tab[i] in root.tabs : Rectangle {
+                border-radius: SoveraTheme.radius;
+                background: i == root.active-tab ? SoveraTheme.bg-selected : transparent;
+                accessible-role: button;
+                accessible-label: "Tab " + tab;
+                Text {
+                    text: tab;
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.mono-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.request-tab(i); }
+                }
+            }
+        }
+
+        swipe := SwipeGestureHandler {
+            vertical-stretch: 1;
+            width: 100%;
+            handle-swipe-left: true;
+            handle-swipe-right: true;
+            accessible-role: list;
+            accessible-label: "File list";
+            swiped => {
+                if (swipe.current-position.x < swipe.pressed-position.x - 24px) {
+                    root.request-tab(root.active-tab + 1);
+                } else if (swipe.current-position.x > swipe.pressed-position.x + 24px) {
+                    root.request-tab(max(root.active-tab - 1, 0));
+                }
+            }
+
+            // ScrollView provides 1.19 inertial scrolling and keeps a focused
+            // LineEdit visible when the soft keyboard takes part of the screen.
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    spacing: 2px;
+                    for entry[i] in root.rows : MobileFileRow {
+                        item: entry;
+                        selected: i == root.selected;
+                        tapped => { root.request-select(i); }
+                        long-pressed => { root.request-action("toggle-mark:" + i); }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 118px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-subtle;
+            background: SoveraTheme.bg-pane;
+            accessible-role: region;
+            accessible-label: "Preview";
+
+            VerticalLayout {
+                spacing: 4px;
+                padding: 10px;
+                Text {
+                    text: root.preview-name;
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.preview-kind;
+                    color: SoveraTheme.accent;
+                    font-size: SoveraTheme.mono-size;
+                }
+                Text {
+                    text: root.preview-detail;
+                    color: SoveraTheme.fg-muted;
+                    font-size: SoveraTheme.mono-size;
+                    overflow: elide;
+                }
+            }
+
+            // Tap preview to open the inspector (full detail view).
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                accessible-role: button;
+                accessible-label: "Open inspector";
+                clicked => { root.request-open(root.preview-name); }
+            }
+        }
+
+        ScrollView {
+            height: 52px;
+            Rectangle {
+                height: 44px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-subtle;
+                accessible-role: search;
+                accessible-label: "Search";
+                LineEdit {
+                    placeholder-text: "Search";
+                    text <=> root.query-text;
+                    font-size: SoveraTheme.body-size;
+                    accepted(text) => { root.request-open(text); }
+                }
+            }
+        }
+
+        if root.mobile : Rectangle {
+            height: 24px;
+            accessible-role: content-info;
+            accessible-label: "Status bar";
+            Text {
+                text: root.status + "  ·  " + root.item-count + "  ·  " + root.free-space;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
         }
     }
 }

@@ -1,27 +1,85 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SOVERA contributors
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Universal virtual filesystem primitives for SOVERA.
 //!
 //! The crate defines the contract every storage provider implements
 //! ([`VfsBackend`]), the path type faces pass around ([`VfsPath`]) and the
 //! entry model shared by the core and its faces ([`Entry`]).
 //!
-//! Only the local filesystem backend ships in this crate today
-//! ([`LocalBackend`]). Remote, archive and cloud backends are additive: they
-//! implement the same trait and declare their capabilities so callers can
-//! degrade gracefully.
+//! [`LocalBackend`] ships unconditionally. The optional `saf` feature adds the
+//! Android Storage Access Framework backend (`SafBackend`); it is **off by
+//! default** so portable CI stays free of Android/Java headers. Enable it only
+//! for the Android contract and build jobs.
+//!
+//! # Android SAF bridge contract (ADR-0016 §D4)
+//!
+//! Java owns framework objects; Rust owns state. The Java class
+//! `com.exapps.sovera.SafBridge` is reached through a thin JNI adapter in
+//! `sovera-gui-native` that implements the `SafJni` trait. The adapter
+//! must expose these exact JNI calls (all string arguments are opaque
+//! `content://` URIs, never filesystem paths):
+//!
+//! | Rust call | Java method | Bridge operation |
+//! |---|---|---|
+//! | `SafJni::open` | `static int open(String uri, String mode)` | `ContentResolver.openFileDescriptor(uri, "r"\|"w").detachFd()`; return the `jint` fd, throw on failure |
+//! | `SafJni::list` | `static String[] list(String uri)` | `DocumentsContract` child cursor, flattened as `["ok", name, uri, kind, size, modified, writable, deletable, ...]` |
+//! | `SafJni::persist` | `static void persist(String uri)` | `takePersistableUriPermission(uri, READ\|WRITE)` |
+//! | `SafJni::delete` | `static void delete(String uri)` | `DocumentsContract.deleteDocument(resolver, uri)` |
+//! | `SafJni::create` | `static String create(String parent, String name, String kind)` | `DocumentsContract.createDocument(...)` with `kind` = `"file"` or `"dir"` |
+//! | `SafJni::rename` | `static String rename(String uri, String name)` | `DocumentsContract.renameDocument(resolver, uri, name)` |
+//! | `SafJni::copy` | `static String copy(String source, String parent, String name)` | create target document and stream bytes from source to target; return its URI |
+//!
+//! Errors use the envelope `["err", CODE, message]` with `CODE` one of
+//! `NOT_FOUND`, `PERMISSION_DENIED`, `UNSUPPORTED`, `IO`, mapped to the matching
+//! [`VfsError`] variant by the adapter. The picker entry points
+//! (`ACTION_OPEN_DOCUMENT`, `ACTION_OPEN_DOCUMENT_TREE`,
+//! `ACTION_CREATE_DOCUMENT`) live on the Activity side and deliver the chosen
+//! URI to Rust. The JNI glue must convert it with `VfsPath::try_saf(uri)`, then
+//! call `SafBackend::register_root(uri)` before `persist_grant(uri)`: roots are
+//! never inferred from user-supplied paths, and every later operation is
+//! scoped to a registered root subtree.
+//!
+//! # Unsafe policy
+//!
+//! The crate root uses `deny(unsafe_code)` rather than `forbid` because
+//! ADR-0016 §D5 sanctions exactly one site here: `owned_fd_from_jint`, the
+//! sole owner of a detached file descriptor. Do not add another unsafe block.
+//!
+//! # Backend injection
+//!
+//! [`BackendRegistry`] is the in-crate seam for mounting schemes. `Session`
+//! still hard-codes `LocalBackend` in `sovera-core`; wiring the registry (and
+//! `Session::with_backend(root, Arc<dyn VfsBackend>)`) is a separate, later
+//! change owned by core/gui.
 
 mod entry;
 mod error;
 mod local;
 mod path;
 
+#[cfg(all(feature = "saf", not(unix)))]
+compile_error!(
+    "the `saf` feature requires a Unix target (Android/Linux): \
+     it uses std::os::fd::OwnedFd for detached SAF descriptors"
+);
+
+#[cfg(feature = "saf")]
+pub mod saf;
+
 pub use entry::{BackendCaps, Entry, EntryKind, WatchLevel};
 pub use error::VfsError;
 pub use local::LocalBackend;
 pub use path::VfsPath;
+
+#[cfg(feature = "saf")]
+pub use saf::{
+    SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMeta, SafMode, owned_fd_from_jint,
+};
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -137,4 +195,83 @@ pub trait VfsBackend: Send + Sync {
         &self,
         path: &VfsPath,
     ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError>;
+}
+
+/// A scheme-keyed set of backends.
+///
+/// This is the injection seam callers need to stop hard-coding
+/// [`LocalBackend`]: register a backend for each mounted scheme, then resolve
+/// a [`VfsPath`] to the backend that owns it. `sovera-core` must adopt this
+/// (via `Session::with_backend`) before SAF roots reach the session; nothing
+/// outside this crate is changed by the SAF workstream.
+#[derive(Clone, Default)]
+pub struct BackendRegistry {
+    backends: BTreeMap<String, Arc<dyn VfsBackend>>,
+}
+
+impl BackendRegistry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `backend` under its reported [`VfsBackend::scheme`].
+    ///
+    /// Returns [`VfsError::Io`] if the scheme is already registered.
+    pub fn register(&mut self, backend: Arc<dyn VfsBackend>) -> Result<(), VfsError> {
+        let scheme = backend.scheme().to_owned();
+        if self.backends.contains_key(&scheme) {
+            return Err(VfsError::Io(format!(
+                "backend for scheme '{scheme}' is already registered"
+            )));
+        }
+        self.backends.insert(scheme, backend);
+        Ok(())
+    }
+
+    /// Returns the backend registered for `scheme`, if any.
+    pub fn get(&self, scheme: &str) -> Option<Arc<dyn VfsBackend>> {
+        self.backends.get(scheme).cloned()
+    }
+
+    /// Resolves the backend that owns `path`.
+    ///
+    /// Reports [`VfsError::Unsupported`] when no backend is mounted for the
+    /// path's scheme.
+    pub fn for_path(&self, path: &VfsPath) -> Result<Arc<dyn VfsBackend>, VfsError> {
+        self.get(path.scheme()).ok_or_else(|| {
+            VfsError::Unsupported(format!(
+                "no backend is mounted for scheme '{}' ({path})",
+                path.scheme()
+            ))
+        })
+    }
+
+    /// Iterates over registered scheme names.
+    pub fn schemes(&self) -> impl Iterator<Item = &str> {
+        self.backends.keys().map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackendRegistry, LocalBackend, VfsBackend, VfsError, VfsPath};
+    use std::sync::Arc;
+
+    #[test]
+    fn registry_resolves_local_paths() {
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(Arc::new(LocalBackend::new()))
+            .expect("register local");
+        assert_eq!(registry.schemes().collect::<Vec<_>>(), vec!["local"]);
+        assert_eq!(registry.get("local").expect("local").scheme(), "local");
+        let path = VfsPath::parse("/tmp/example").expect("path");
+        assert_eq!(registry.for_path(&path).expect("backend").scheme(), "local");
+        assert!(registry.register(Arc::new(LocalBackend::new())).is_err());
+        assert!(matches!(
+            registry.for_path(&VfsPath::saf("content://fake/doc/1")),
+            Err(VfsError::Unsupported(_))
+        ));
+    }
 }

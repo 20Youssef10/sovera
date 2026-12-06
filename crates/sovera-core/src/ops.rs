@@ -34,10 +34,18 @@
 //!
 //! `undo()` does not record new inverses for the actions it applies, so the log
 //! shrinks monotonically and never ping-pongs between two states.
+//!
+//! # Local-only limit (M4)
+//!
+//! [`OpsEngine`] owns a [`LocalBackend`]; it does not use the backend injected
+//! into a [`Session`](crate::Session). A SAF root or any other non-local path
+//! reaching [`OpsEngine::execute`] is rejected before the first action runs
+//! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]), so it can
+//! never be silently interpreted as a local filename or partially applied.
 
 use sovera_vfs::{ConflictPolicy, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath};
 
-use crate::CoreError;
+use crate::{CoreError, is_non_local_path};
 
 /// Upper bound on numbered destinations probed for `ConflictPolicy::Rename`.
 ///
@@ -115,6 +123,29 @@ impl Op {
             // Trash restoration and permanent deletion need snapshots or
             // recycle-bin APIs that the VFS does not expose yet.
             Self::Remove { .. } => None,
+        }
+    }
+}
+
+/// Returns the first path in `op` that the local-only engine cannot address.
+fn non_local_path(op: &Op) -> Option<&VfsPath> {
+    match op {
+        Op::CreateDir { path, .. } | Op::Remove { path, .. } => {
+            is_non_local_path(path).then_some(path)
+        }
+        Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => {
+            if is_non_local_path(src) {
+                Some(src)
+            } else {
+                is_non_local_path(dst).then_some(dst)
+            }
+        }
+        Op::Rename { from, to } => {
+            if is_non_local_path(from) {
+                Some(from)
+            } else {
+                is_non_local_path(to).then_some(to)
+            }
         }
     }
 }
@@ -270,10 +301,18 @@ impl OpsEngine {
     ///
     /// # Errors
     ///
-    /// This method does not fail for storage errors; those are recorded in
-    /// [`OpJournal::failed`]. It returns an error only if an internal invariant
-    /// is broken, which cannot happen with the current engine.
+    /// Storage errors for local paths do not fail this method; they are
+    /// recorded in [`OpJournal::failed`]. It returns [`CoreError::Vfs`] with
+    /// [`VfsError::Unsupported`] when any action targets a SAF or otherwise
+    /// non-local path, before any action is applied. This engine has no other
+    /// failure mode today.
     pub async fn execute(&mut self, plan: OperationPlan) -> Result<OpJournal, CoreError> {
+        if let Some(path) = plan.actions.iter().find_map(non_local_path) {
+            return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                "{path}: ops engine is local-only in M4; SAF roots are not supported"
+            ))));
+        }
+
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let mut journal = OpJournal {
@@ -525,7 +564,10 @@ fn plan_destination(src: &VfsPath, dst: &VfsPath) -> VfsPath {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, UndoLog, VfsPath};
+    use super::{
+        ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, UndoLog, VfsError, VfsPath,
+    };
+    use crate::CoreError;
 
     #[test]
     fn plan_copy_appends_name_for_directory_destination() {
@@ -833,6 +875,23 @@ mod tests {
         assert_eq!(
             std::fs::read(expected_copy.as_str()).expect("read copy"),
             b"good".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn saf_path_is_rejected_before_any_action_is_applied() {
+        let saf = VfsPath::saf("content://com.example.provider/tree/docs");
+        let plan = OperationPlan {
+            actions: vec![Op::CreateDir {
+                path: saf,
+                recursive: false,
+            }],
+        };
+
+        let result = OpsEngine::new().execute(plan).await;
+        assert!(
+            matches!(&result, Err(CoreError::Vfs(VfsError::Unsupported(_)))),
+            "expected a documented unsupported error, got {result:?}"
         );
     }
 }

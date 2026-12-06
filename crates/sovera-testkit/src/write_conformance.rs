@@ -474,8 +474,11 @@ where
 }
 
 /// Builds a child path without assuming anything about the backend's scheme.
+///
+/// `VfsPath::join` uses `/` for local paths and `!` for SAF paths, whose
+/// opaque `content://` URIs already contain slashes.
 fn child(parent: &VfsPath, name: &str) -> Result<VfsPath, String> {
-    let base = parent.as_str().trim_end_matches('/');
-    VfsPath::parse(&format!("{base}/{name}"))
+    parent
+        .join(name)
         .map_err(|error| format!("could not build {parent}/{name}: {error}"))
 }

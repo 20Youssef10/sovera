@@ -1,0 +1,315 @@
+name: Release (prepare only — NOT published)
+
+# ADR-0016 D7 / owner decision: this workflow PREPARES a release bundle only.
+# It never runs `gh release create`, never creates or pushes a tag, and never
+# uses a gh-release/softprops action. Publication requires explicit owner
+# approval and a separate, manually authorised step (docs/m4-acceptance.md §4).
+#
+# Four GA platforms = Windows, macOS, Linux and Android (ADR-0014). Three
+# desktop host archives plus three per-ABI Android APKs form the bundle.
+# iOS is deliberately absent (nightly-only, never gating).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to prepare (also used in the single artefact name)'
+        type: string
+        required: false
+        default: '0.1.0-alpha.1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_NDK_VERSION: "30.0.16248370"
+
+jobs:
+  # ADR-0016 D7: desktop archives (tar.gz / zip) for the three host targets.
+  # Plain `cargo build --release` output, NOT cargo-dist: dist-workspace.toml
+  # stays intent-only at M4 and no unverified dist flags are invented here.
+  # At M7 `cargo dist init` generates the real workflow and absorbs this one.
+  # Each archive has a .sha256 sidecar and is a transfer artefact only.
+  desktop-archives:
+    name: desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release -p sovera-term --locked --target ${{ matrix.target }}
+
+      - name: Archive binary and write SHA-256 sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            *windows*) exe=".exe" ;;
+            *)         exe="" ;;
+          esac
+          bash packaging/release/make_archive.sh \
+            "target/${{ matrix.target }}/release/sovera${exe}" \
+            "${{ matrix.target }}" "${{ inputs.version }}" release-out
+
+      - name: Upload desktop archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Android is a GA platform; this mirrors ci.yml's `android-build` job (ADR-0016
+  # D6 commands) and reuses its APK collection helper. Signature verification
+  # runs when all four secrets are present. Secrets are never printed and set -x
+  # is never enabled around signing.
+  android-apks:
+    name: android-apks (signed when secrets present)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (platform-tools, API 35, build-tools 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Install NDK and CMake
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Detect signing secret availability
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+        run: |
+          set -uo pipefail
+          # Values are deliberately never printed; set -x is never enabled.
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] \
+             && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ] \
+             && [ -n "$ANDROID_KEYSTORE_SHA256" ]; then
+            echo "HAVE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "All five signing secrets present: APKs will be signed and verified."
+          else
+            echo "HAVE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "Signing secrets absent: skipping signing; unsigned prepare-only APKs."
+          fi
+
+      - name: Decode and verify signing keystore
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/sovera-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
+          chmod 600 "$ks"
+          printf '%s  %s' "$ANDROID_KEYSTORE_SHA256" "$ks" | sha256sum --check --status || {
+            echo "ERROR: decoded Android keystore failed the SHA-256 integrity check." >&2
+            exit 1
+          }
+          # Only the file path is exported; the alias and passwords stay step-scoped.
+          echo "ANDROID_KEYSTORE_FILE=$ks" >> "$GITHUB_ENV"
+
+      - name: Build native libraries for three ABIs
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release --lib -p sovera-gui-android --locked
+
+      - name: Assemble release APKs
+        # Signing material is step-scoped only; it is never written to GITHUB_ENV.
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: cd android && ./gradlew assembleRelease
+
+      - name: Collect, sign when configured, verify and checksum APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash packaging/android/collect_apks.sh . android-apks
+
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: android-apks/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Final bundle: artefacts are promoted unchanged from the jobs above (no
+  # rebuild per environment). Exactly one artefact is uploaded to this run:
+  # sovera-<version>-prepared. NO publication step exists by design.
+  prepare-release:
+    name: prepare-release bundle (NO PUBLICATION)
+    runs-on: ubuntu-latest
+    needs: [desktop-archives, android-apks]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download every artefact from this run
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+
+      - name: Write RELEASE_NOTES.md and MANIFEST.json
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# SOVERA ${VERSION} (PREPARED — NOT PUBLISHED)"
+            echo
+            echo "Artefacts were built in GitHub Actions and promoted unchanged."
+            echo "Publication requires explicit owner approval; this workflow creates no tag."
+            echo "Built from commit ${GITHUB_SHA} in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+            echo
+            echo "## Benchmarks (M4 mobile budgets)"
+            echo
+            echo "| Budget | Target | Evidence | Status |"
+            echo "| --- | --- | --- | --- |"
+            echo "| P-G2 - cold TTI on M1 | < 600 ms | device-farm macrobenchmark, docs/m4-acceptance.md section 3 | OPEN: no physical device-farm measurement yet |"
+            echo "| P-M3 - Android PSS baseline | < 300 MB | device-farm macrobenchmark, docs/m4-acceptance.md section 3 | OPEN: no physical device-farm measurement yet |"
+            echo
+            echo "CI runs an emulator a11y-tree/label smoke and a simulated budget fixture. Neither is hardware evidence."
+            echo
+            echo "## Accessibility status"
+            echo
+            echo "TalkBack acceptance journeys are OPEN: two physical devices still require per-journey sign-off with recordings and logs."
+            echo "CI asserts the a11y tree, labels and roles only; spoken TalkBack output is not verified in CI."
+            echo "Full checklist and evidence template: docs/m4-acceptance.md."
+            echo
+            echo "## Security summary"
+            echo
+            echo "Dependency-audit status, Android signing configuration and the security checklist are recorded in docs/m4-security.md."
+            echo "APKs are unsigned unless all five signing secrets were present in the build job; no key material is stored in this repository."
+            echo
+            echo "## Requirement-traced changelog (M4 exit criteria)"
+            echo
+            echo "All entries were built from commit ${GITHUB_SHA}."
+            echo
+            echo "| M4 exit criterion | Traced files |"
+            echo "| --- | --- |"
+            echo "| Android app on the Slint android-activity backend with insets and gestures | gui/android, gui/app/ui/app.slint |"
+            echo "| AccessKit tree and TalkBack bridge with CI tree assertions | crates/sovera-a11y, gui/native/src/android, ci.yml jobs android-contract and android-ui |"
+            echo "| SAF backend behind the saf feature plus conformance | crates/sovera-vfs/src/saf.rs, crates/sovera-testkit, ci.yml SAF feature steps |"
+            echo "| P-G2 and P-M3 budgets | docs/m4-acceptance.md section 3, packaging/mobile/budget_report.py |"
+            echo "| Prepare-only alpha artefacts | release.yml, MANIFEST.json (published = false) |"
+          } > release-staging/RELEASE_NOTES.md
+
+          python3 - <<'PY'
+          import json, os
+
+          manifest = {
+              "name": "sovera",
+              "version": os.environ["VERSION"],
+              "status": "prepared-not-published",
+              "published": False,
+              "commit": os.environ["GITHUB_SHA"],
+              "run": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+                      f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"),
+              "platforms": ["windows", "macos", "linux", "android"],
+              "published_by_this_workflow": False,
+              "benchmarks": {
+                  "P-G2": {"target_ms": 600, "evidence": "device farm pending", "status": "OPEN"},
+                  "P-M3": {"target_mb": 300, "evidence": "device farm pending", "status": "OPEN"},
+                  "reference": "docs/m4-acceptance.md",
+              },
+              "accessibility": {
+                  "talkback_journeys": "OPEN",
+                  "physical_devices_required": 2,
+                  "reference": "docs/m4-acceptance.md",
+              },
+              "security": {"reference": "docs/m4-security.md"},
+              "changelog": {
+                  "scope": "M4 exit criteria",
+                  "commit": os.environ["GITHUB_SHA"],
+                  "reference": "RELEASE_NOTES.md",
+              },
+          }
+          with open("release-staging/MANIFEST.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-staging
+          find . -type f ! -name 'SHA256SUMS' ! -name '*.sha256' -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload the single prepared bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sovera-${{ inputs.version }}-prepared
+          path: release-staging/
+          if-no-files-found: error
+          retention-days: 90

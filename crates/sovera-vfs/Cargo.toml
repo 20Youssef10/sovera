@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Android Storage Access Framework backend. Off by default so portable CI
+# stays free of Android/Java headers; enable only for Android jobs.
+saf = []
+
 [dependencies]
 async-trait.workspace = true
 thiserror.workspace = true

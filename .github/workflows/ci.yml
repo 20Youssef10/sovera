@@ -303,3 +303,320 @@ jobs:
 
       - name: Lint TUI (clippy, warnings are errors)
         run: cargo clippy -p sovera-tui --all-targets --locked -- -D warnings
+
+  # ---- M4 Android verification (ADR-0016 D6). Additive only: the 12 baseline
+  # jobs above are unchanged. These jobs need `core` and nothing needs them, so
+  # desktop gates are neither slowed nor gated by mobile work.
+  #
+  # CI asserts the a11y TREE, labels and roles only. Spoken TalkBack output,
+  # focus-trap feel and the two physical-device acceptance journeys are MANUAL
+  # (ADR-0013 §4) and tracked in docs/m4-acceptance.md. No job claims speech
+  # verification.
+  #
+  # Confirmed Android scaffold paths/names: package `sovera-gui-android` at
+  # `gui/android`, Gradle root `android/` with module `app`, per-ABI splits
+  # emitting three APKs, application id `com.exapps.sovera`, and launcher
+  # component `com.exapps.sovera/android.app.NativeActivity`.
+  android-contract:
+    name: android-contract (a11y/SAF/JNI facade)
+    runs-on: ubuntu-latest
+    needs: core
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      # Slint's a11y element API needs debug info in generated code, as in
+      # gui-spike. No `gui` feature is enabled and no Android deps reach `core`.
+      SLINT_EMIT_DEBUG_INFO: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # sovera-gui-native needs the Slint native headers on Linux; `core`
+      # excludes it for exactly this reason. Same verified header set as
+      # gui-spike, so the host-testable Java-free seams can compile.
+      - name: Install Slint native build dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test Android contract seams (a11y, SAF, JNI facade, conformance)
+        run: cargo test -p sovera-a11y -p sovera-vfs -p sovera-gui-native -p sovera-testkit --locked
+
+      - name: Lint Android contract seams (clippy, warnings are errors)
+        run: cargo clippy -p sovera-a11y -p sovera-vfs -p sovera-gui-native --all-targets --locked -- -D warnings
+
+      # The `saf` feature is OFF by default in sovera-vfs and sovera-testkit, so
+      # the ADR D6 combined commands above compile but SKIP the SAF backend
+      # tests and the SAF conformance suite. Enable it explicitly for those two
+      # crates so the Java-free SAF contracts actually run on every PR.
+      - name: Test SAF backend and conformance (feature saf)
+        run: cargo test -p sovera-vfs -p sovera-testkit --features saf --locked
+
+      - name: Lint SAF backend and conformance (clippy, warnings are errors)
+        run: cargo clippy -p sovera-vfs -p sovera-testkit --features saf --all-targets --locked -- -D warnings
+
+  android-build:
+    name: android-build (3 per-ABI APKs)
+    runs-on: ubuntu-latest
+    needs: [core, android-contract]
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      ANDROID_NDK_VERSION: "30.0.16248370" # NDK r30 (prebuilt Skia)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Install NDK r30 and CMake
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build native libraries for three ABIs
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release --lib -p sovera-gui-android --locked
+
+      # ADR-0016 D6 canonical command. PRs build unsigned debug APKs by owner
+      # decision; pushes use assembleRelease and remain unsigned unless all
+      # five signing secrets are configured (never printed, no set -x).
+      - name: Assemble APKs (unsigned debug on PRs)
+        # Signing material is step-scoped only; it is never written to GITHUB_ENV.
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cd android && ./gradlew assembleDebug
+          else
+            cd android && ./gradlew assembleRelease
+          fi
+
+      - name: Detect signing secret availability
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+        run: |
+          set -uo pipefail
+          # Values are deliberately never printed; set -x is never enabled.
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] \
+             && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ] \
+             && [ -n "$ANDROID_KEYSTORE_SHA256" ]; then
+            echo "HAVE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "All five signing secrets present: APKs will be signed and verified."
+          else
+            echo "HAVE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "Signing secrets absent (expected on pull requests): skipping signing; unsigned prepare-only APKs."
+          fi
+
+      - name: Decode and verify signing keystore
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/sovera-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
+          chmod 600 "$ks"
+          printf '%s  %s' "$ANDROID_KEYSTORE_SHA256" "$ks" | sha256sum --check --status || {
+            echo "ERROR: decoded Android keystore failed the SHA-256 integrity check." >&2
+            exit 1
+          }
+          # Only the file path is exported; the alias and passwords stay step-scoped.
+          echo "ANDROID_KEYSTORE_FILE=$ks" >> "$GITHUB_ENV"
+
+      - name: Collect, sign when configured, verify and checksum APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash packaging/android/collect_apks.sh . android-apks
+
+      - name: Upload per-ABI APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: android-apks/
+          if-no-files-found: error
+          retention-days: 14
+
+  android-ui:
+    name: android-ui (tree/label smoke only)
+    runs-on: ubuntu-latest
+    needs: [core, android-build]
+    timeout-minutes: 45
+    env:
+      # Confirmed by the Android scaffold: a plain framework NativeActivity.
+      # Fully qualified component, no leading-dot shorthand; the launcher
+      # intent below is only a fallback if this component cannot be resolved.
+      SOVERA_ANDROID_PACKAGE: com.exapps.sovera
+      SOVERA_ANDROID_ACTIVITY: com.exapps.sovera/android.app.NativeActivity
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Download per-ABI APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apks
+          path: android-apks
+
+      - name: Emulator tree/label/role and TTI/PSS smoke (API 35 x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: |
+            set -euo pipefail
+            apk=$(find android-apks -type f -name '*x86_64*.apk' | head -n1)
+            test -n "$apk" || { echo "x86_64 APK not found"; exit 1; }
+            adb install -r "$apk"
+
+            # Launcher component: com.exapps.sovera/android.app.NativeActivity
+            # (plain framework NativeActivity; fully qualified, no leading dot).
+            start_out=$(adb shell am start -W -n "$SOVERA_ANDROID_ACTIVITY" 2>&1) || start_out=""
+            if [ -z "$start_out" ]; then
+              echo "am start with $SOVERA_ANDROID_ACTIVITY failed; using launcher intent"
+              adb shell monkey -p "$SOVERA_ANDROID_PACKAGE" -c android.intent.category.LAUNCHER 1
+              start_out=$(adb shell am start -W -n "$SOVERA_ANDROID_ACTIVITY" 2>&1) || true
+            fi
+            printf '%s\n' "$start_out"
+            sleep 6
+
+            adb shell screencap -p /sdcard/sovera-ui.png
+            adb pull /sdcard/sovera-ui.png sovera-ui.png
+            adb shell uiautomator dump /sdcard/sovera-tree.xml
+            adb pull /sdcard/sovera-tree.xml sovera-tree.xml
+
+            # Tree/label/role assertions only. UIAutomator exposes authored
+            # labels via text/content-desc and roles via class attributes.
+            test -s sovera-tree.xml
+            grep -q '<node' sovera-tree.xml
+            label_hits=0
+            for label in "File list" "Search" "Status bar" "Files"; do
+              if grep -Eq "content-desc=\"$label\"|text=\"$label\"" sovera-tree.xml; then
+                label_hits=$((label_hits + 1))
+              fi
+            done
+            test "$label_hits" -ge 2 || { echo "expected >=2 authored a11y labels, got $label_hits"; exit 1; }
+            grep -q 'class="' sovera-tree.xml || { echo "no role/class attributes in a11y tree"; exit 1; }
+            echo "Tree/label/role smoke passed. Spoken TalkBack output is NOT verified in CI."
+
+            # TTI sample: am start -W TotalTime (emulator proxy, not first-frame
+            # hardware evidence). PSS sample: dumpsys meminfo.
+            tti_ms=$(printf '%s\n' "$start_out" | sed -n 's/.*TotalTime:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)
+            # dumpsys emits "TOTAL PSS: 12345K"; strip the K suffix at source so
+            # the budget harness receives a number, not a string like "12345K".
+            pss_kb=$(adb shell dumpsys meminfo "$SOVERA_ANDROID_PACKAGE" | tr -d ',' | awk '/TOTAL PSS:/ {gsub(/K$/, "", $3); print $3; exit}')
+            python3 - "$tti_ms" "$pss_kb" <<'PY'
+            import json, sys
+
+            def number(raw, divisor=1.0):
+                try:
+                    return round(float(raw) / divisor, 1)
+                except (TypeError, ValueError):
+                    return None
+
+            data = {
+                "note": "Emulator smoke sample — NOT device-farm evidence (docs/m4-acceptance.md §3).",
+                "budgets": [
+                    {"budget": "P-G2", "unit": "ms", "p95": number(sys.argv[1]), "target": 600,
+                     "device": {"model": "emulator-x86_64", "thermal_profile": "not-frozen"}},
+                    {"budget": "P-M3", "unit": "MB", "p95": number(sys.argv[2], 1024), "target": 300,
+                     "device": {"model": "emulator-x86_64", "thermal_profile": "not-frozen"}},
+                ],
+            }
+            with open("mobile-results.json", "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+            PY
+
+      - name: Budget harness unit tests
+        run: python3 -m unittest discover -s packaging/mobile -p 'test_*.py' -v
+
+      - name: Budget harness — simulated fixture (SMOKE, not hardware evidence)
+        run: python3 packaging/mobile/budget_report.py packaging/mobile/sample-device-farm.json
+
+      - name: Budget harness — emulator TTI/PSS sample (INFORMATIONAL)
+        continue-on-error: true
+        run: |
+          cat mobile-results.json
+          echo "Emulator smoke values are not device-farm evidence; a miss here never claims a real regression."
+          python3 packaging/mobile/budget_report.py mobile-results.json || \
+            echo "Sample outside target — informational only."
+
+      - name: Upload emulator smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-ui-smoke
+          path: |
+            sovera-ui.png
+            sovera-tree.xml
+            mobile-results.json
+          if-no-files-found: warn
+          retention-days: 14

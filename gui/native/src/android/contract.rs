@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! Platform-neutral contracts for the Android bridges (ADR-0016 D1/D5/D6).
+//!
+//! This module is pure Rust and is compiled and tested on **every** host. No
+//! JNI, Android framework or AccessKit type appears here: the real JNI calls
+//! live in [`super::jni`] and the real injected adapter in [`super::a11y`],
+//! both gated on `target_os = "android"`.
+//!
+//! # Direction of the seams
+//!
+//! * [`JniFacade`] is **Java → Rust**. Java calls a `native…` entry point; the
+//!   entry point borrows a local `JNIEnv`, converts the arguments to plain
+//!   strings/enums and forwards them to the installed facade. The facade is
+//!   implemented by `gui/android`, which marshals to Slint with
+//!   `slint::invoke_from_event_loop`. No state is touched on a JNI thread
+//!   (docs/m4-security.md SAF-5).
+//! * `sovera_vfs::SafJni` is **Rust → Java** and lives in the VFS crate. Its
+//!   Android implementation is `super::jni::AndroidSafBridge`; this module
+//!   deliberately does not duplicate that trait or its types.
+//! * [`A11yHost`] is the tree/event publication seam used by
+//!   [`super::a11y`]; its payloads are opaque here and become
+//!   `accesskit::TreeUpdate` / `accesskit_android::QueuedEvents` on Android.
+//!
+//! SAF-2: a URI is an opaque token from an Activity Result callback, never a
+//! path. A11-1: [`A11yAction`] is an allow-listed, JNI-free node-id/verb pair;
+//! the authoritative `A11yIntent` mapping is `sovera_a11y::intent_from_action`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
+/// they are the only discriminator carried back through the Activity Result
+/// callback.
+pub const SAF_REQ_OPEN_DOCUMENT: i32 = 0x5A01;
+pub const SAF_REQ_OPEN_TREE: i32 = 0x5A02;
+pub const SAF_REQ_CREATE_DOCUMENT: i32 = 0x5A03;
+
+/// Grant bits delivered verbatim by `SafBridge.deliver`.
+/// These match Android's `Intent.FLAG_GRANT_READ_URI_PERMISSION` (1) and
+/// `FLAG_GRANT_WRITE_URI_PERMISSION` (2).
+pub const SAF_GRANT_READ: i32 = 1;
+pub const SAF_GRANT_WRITE: i32 = 2;
+
+/// Wire tokens used by `SafBridge.list` and `SafBridge.create`.
+/// These mirror `sovera_vfs::saf::SafKind::as_str()`.
+pub const SAF_KIND_FILE: &str = "file";
+pub const SAF_KIND_DIR: &str = "dir";
+pub const SAF_KIND_VIRTUAL: &str = "virtual";
+
+/// Error codes in the `["err", CODE, message]` list envelope.
+pub const SAF_ERR_NOT_FOUND: &str = "NOT_FOUND";
+pub const SAF_ERR_PERMISSION_DENIED: &str = "PERMISSION_DENIED";
+pub const SAF_ERR_UNSUPPORTED: &str = "UNSUPPORTED";
+pub const SAF_ERR_IO: &str = "IO";
+
+/// `DocumentsContract.Document` flag bits, read from `COLUMN_FLAGS`.
+/// SAF-6/SAF-7: capability comes from these bits, never from
+/// `DocumentFile.canWrite()` and never from a cached listing-time decision.
+pub const DOCUMENT_FLAG_SUPPORTS_WRITE: i32 = 1 << 1;
+pub const DOCUMENT_FLAG_SUPPORTS_DELETE: i32 = 1 << 2;
+pub const DOCUMENT_FLAG_DIR_SUPPORTS_CREATE: i32 = 1 << 3;
+pub const DOCUMENT_FLAG_SUPPORTS_RENAME: i32 = 1 << 6;
+pub const DOCUMENT_FLAG_SUPPORTS_COPY: i32 = 1 << 7;
+pub const DOCUMENT_FLAG_VIRTUAL_DOCUMENT: i32 = 1 << 9;
+pub const DOCUMENT_FLAG_DIR: i32 = 1 << 12;
+
+/// A SAF result delivered by `SafBridge` through `JniFacade::on_saf_result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafRequestKind {
+    /// `ACTION_OPEN_DOCUMENT` — one or more files.
+    OpenDocument,
+    /// `ACTION_OPEN_DOCUMENT_TREE` — a subtree root.
+    OpenTree,
+    /// `ACTION_CREATE_DOCUMENT` — a newly created file.
+    CreateDocument,
+}
+
+impl SafRequestKind {
+    /// Maps a JNI request code back to its kind. Unknown codes are rejected
+    /// rather than guessed (SAF-2).
+    pub fn from_request_code(code: i32) -> Option<Self> {
+        match code {
+            SAF_REQ_OPEN_DOCUMENT => Some(Self::OpenDocument),
+            SAF_REQ_OPEN_TREE => Some(Self::OpenTree),
+            SAF_REQ_CREATE_DOCUMENT => Some(Self::CreateDocument),
+            _ => None,
+        }
+    }
+
+    /// The request code sent in the Activity Result callback.
+    pub fn request_code(self) -> i32 {
+        match self {
+            Self::OpenDocument => SAF_REQ_OPEN_DOCUMENT,
+            Self::OpenTree => SAF_REQ_OPEN_TREE,
+            Self::CreateDocument => SAF_REQ_CREATE_DOCUMENT,
+        }
+    }
+}
+
+/// Errors from the JNI plumbing itself. `SafJni` operations use
+/// `sovera_vfs::VfsError` instead; this type is reserved for attach/callback
+/// failures that have no URI-level meaning.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum JniBridgeError {
+    #[error("Android JNI bridge unavailable on this target")]
+    Unavailable,
+    #[error("JNI bridge is not attached to a JavaVM")]
+    NotAttached,
+    #[error("a JniFacade is already installed")]
+    AlreadyInstalled,
+    #[error("JNI bridge operation failed: {0}")]
+    Jni(String),
+    #[error("a11y bridge is not configured")]
+    A11yNotConfigured,
+    #[error("a11y bridge is already injected")]
+    A11yAlreadyInjected,
+}
+
+/// Java → Rust facade. Implemented in `gui/android` and installed once with
+/// [`set_facade`] before the NativeActivity calls `SoveraBridge.init`.
+///
+/// Every method is called on the JNI callback thread. Implementations must do
+/// nothing but enqueue work (typically `slint::invoke_from_event_loop`) and
+/// must never touch GUI state directly (ADR-0016 D2, SAF-5).
+pub trait JniFacade: Send + Sync + 'static {
+    /// Java delivered SAF picker results as `content://` URI strings.
+    fn on_saf_result(&self, request: SafRequestKind, uris: &[String]);
+
+    /// Java reconciled persisted grants on resume; stale roots must be dropped.
+    fn on_saf_permissions_changed(&self, uris: &[String]);
+
+    /// A SAF picker, grant or provider operation failed.
+    fn on_saf_failure(&self, request: SafRequestKind, message: &str);
+
+    /// A SAF root was picked and its grant persisted. The facade calls
+    /// `VfsPath::try_saf`, `SafBackend::register_root` and `persist_grant`
+    /// here; this crate deliberately performs no backend call. The default
+    /// keeps older facade implementations compiling.
+    fn on_saf_root(&self, _root: SafRoot) {}
+
+    /// TalkBack invoked an allow-listed action on a current tree node.
+    fn on_a11y_action(&self, action: A11yAction);
+
+    /// Injection completed (`true`) or was skipped for a pre-existing delegate
+    /// (`false`).
+    fn on_a11y_injected(&self, injected: bool);
+
+    /// `SoveraBridge.init` attached the JavaVM and cached the GlobalRefs.
+    fn on_bridge_attached(&self) {}
+}
+
+static FACADE: OnceLock<Arc<dyn JniFacade>> = OnceLock::new();
+
+/// Installs the facade exactly once, before any native callback can fire.
+pub fn set_facade(facade: Arc<dyn JniFacade>) -> Result<(), JniBridgeError> {
+    FACADE
+        .set(facade)
+        .map_err(|_| JniBridgeError::AlreadyInstalled)
+}
+
+/// Returns the installed facade, if `gui/android` has installed one yet.
+pub fn facade() -> Option<&'static Arc<dyn JniFacade>> {
+    FACADE.get()
+}
+
+/// A newly picked SAF root, with the grant flags actually held by this app.
+///
+/// Delivered by `JniFacade::on_saf_root` from the Activity Result callback
+/// path. The URI string and the raw grant bitmask are passed through unchanged
+/// from `SafBridge.deliver`, so the facade can call `VfsPath::try_saf(uri)`,
+/// `SafBackend::register_root(uri)` and `persist_grant(uri)` without losing
+/// information. The booleans are convenience views of `granted_flags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafRoot {
+    /// Opaque `content://` URI of the picked root, verbatim from Java.
+    pub uri: String,
+    /// Which Activity Result contract produced the root.
+    pub request: SafRequestKind,
+    /// Raw `Intent.FLAG_GRANT_*` bitmask, verbatim from Java's `int[]`.
+    pub granted_flags: i32,
+    /// `FLAG_GRANT_WRITE_URI_PERMISSION` was actually granted.
+    pub writable: bool,
+    /// `FLAG_GRANT_READ_URI_PERMISSION` was actually granted and persisted.
+    pub persistable: bool,
+    /// `ACTION_OPEN_DOCUMENT_TREE` granted recursive listing.
+    pub list_tree: bool,
+}
+
+impl SafRoot {
+    /// True when `mask` is fully contained in the granted bits.
+    pub fn has_grant(self, mask: i32) -> bool {
+        self.granted_flags & mask == mask
+    }
+
+    /// The capability envelope as booleans for the VFS layer to map onto
+    /// `SafCaps` without this portable module depending on `sovera-vfs`.
+    pub fn capabilities(&self) -> (bool, bool, bool) {
+        (self.writable, self.persistable, self.list_tree)
+    }
+}
+
+/// JNI-free mirror of `sovera_a11y::A11yIntent`.
+///
+/// The authoritative enum lives in `sovera-a11y` (ADR-0016 D3). This is the
+/// deliberately small wire format handed to `gui/android`, whose
+/// `map_a11y_intent` turns it into `GuiAction` and into
+/// `GuiApp::handle_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A11yAction {
+    Activate(u64),
+    Focus(u64),
+    Select(u64),
+    Dismiss(u64),
+}
+
+impl A11yAction {
+    /// Stable node id from the current tree, carried from `accesskit::NodeId`.
+    pub fn node_id(self) -> u64 {
+        match self {
+            Self::Activate(id) | Self::Focus(id) | Self::Select(id) | Self::Dismiss(id) => id,
+        }
+    }
+}
+
+/// Tree/event publication seam used by the injected AccessKit adapter.
+///
+/// Payloads are opaque here so this module stays host-testable without
+/// AccessKit. On Android, `Update = accesskit::TreeUpdate` and
+/// `Events = accesskit_android::QueuedEvents`.
+pub trait A11yHost: Send + Sync {
+    /// Lazily-built tree payload.
+    type Update: Send + 'static;
+    /// Queued accessibility events payload.
+    type Events: Send + 'static;
+
+    /// Publish an update. The factory must be invoked only while the adapter
+    /// is active, inside `InjectingAdapter::update_if_active` — that keeps a
+    /// 1000-row patch construction inside the 16 ms frame budget when TalkBack
+    /// is idle.
+    fn update(&self, factory: Box<dyn FnOnce() -> Self::Update + Send>);
+
+    /// Raise queued events on the UI thread with
+    /// `QueuedEvents::raise(env, host)`.
+    fn raise(&self, events: Self::Events);
+}
+
+/// Off-target [`A11yHost`]: factories are still invoked so tree-building code
+/// is exercised in host tests, but no framework call is made.
+#[derive(Debug, Default)]
+pub struct CountingA11yHost {
+    updates: AtomicUsize,
+    raises: AtomicUsize,
+}
+
+impl CountingA11yHost {
+    pub fn update_count(&self) -> usize {
+        self.updates.load(Ordering::SeqCst)
+    }
+    pub fn raise_count(&self) -> usize {
+        self.raises.load(Ordering::SeqCst)
+    }
+}
+
+impl A11yHost for CountingA11yHost {
+    type Update = ();
+    type Events = ();
+
+    fn update(&self, factory: Box<dyn FnOnce() -> Self::Update + Send>) {
+        factory();
+        self.updates.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn raise(&self, _events: Self::Events) {
+        self.raises.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Every callback observed by [`FakeJni`], recorded in call order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JniEvent {
+    SafResult {
+        request: SafRequestKind,
+        uris: Vec<String>,
+    },
+    SafPermissions(Vec<String>),
+    SafFailure {
+        request: SafRequestKind,
+        message: String,
+    },
+    A11yAction(A11yAction),
+    A11yInjected(bool),
+    SafRoot(SafRoot),
+    BridgeAttached,
+}
+
+/// Host-testable [`JniFacade`] that records calls instead of marshalling.
+#[derive(Debug, Default)]
+pub struct FakeJni {
+    events: Mutex<Vec<JniEvent>>,
+}
+
+impl FakeJni {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Snapshot of recorded events in call order.
+    pub fn events(&self) -> Vec<JniEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl JniFacade for FakeJni {
+    fn on_saf_result(&self, request: SafRequestKind, uris: &[String]) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::SafResult {
+                request,
+                uris: uris.to_vec(),
+            });
+    }
+
+    fn on_saf_permissions_changed(&self, uris: &[String]) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::SafPermissions(uris.to_vec()));
+    }
+
+    fn on_saf_failure(&self, request: SafRequestKind, message: &str) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::SafFailure {
+                request,
+                message: message.to_owned(),
+            });
+    }
+
+    fn on_saf_root(&self, root: SafRoot) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::SafRoot(root));
+    }
+
+    fn on_a11y_action(&self, action: A11yAction) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::A11yAction(action));
+    }
+
+    fn on_a11y_injected(&self, injected: bool) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::A11yInjected(injected));
+    }
+
+    fn on_bridge_attached(&self) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::BridgeAttached);
+    }
+}
+
+/// [`A11yHost`] fake that counts publications and raises.
+#[derive(Debug, Default)]
+pub struct FakeA11yHost {
+    updates: AtomicUsize,
+    raises: Mutex<Vec<()>>,
+}
+
+impl FakeA11yHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn update_count(&self) -> usize {
+        self.updates.load(Ordering::SeqCst)
+    }
+    pub fn raise_count(&self) -> usize {
+        self.raises.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl A11yHost for FakeA11yHost {
+    type Update = ();
+    type Events = ();
+
+    fn update(&self, factory: Box<dyn FnOnce() -> Self::Update + Send>) {
+        factory();
+        self.updates.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn raise(&self, events: Self::Events) {
+        self.raises
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_codes_round_trip_and_unknown_is_rejected() {
+        for kind in [
+            SafRequestKind::OpenDocument,
+            SafRequestKind::OpenTree,
+            SafRequestKind::CreateDocument,
+        ] {
+            assert_eq!(
+                SafRequestKind::from_request_code(kind.request_code()),
+                Some(kind)
+            );
+        }
+        assert_eq!(SafRequestKind::from_request_code(0), None);
+        assert_eq!(SafRequestKind::from_request_code(-1), None);
+    }
+
+    #[test]
+    fn a11y_actions_expose_stable_node_ids() {
+        let actions = [
+            A11yAction::Activate(7),
+            A11yAction::Focus(7),
+            A11yAction::Select(9),
+            A11yAction::Dismiss(11),
+        ];
+        assert_eq!(actions[0].node_id(), 7);
+        assert_eq!(actions[2].node_id(), 9);
+        assert_eq!(actions[3].node_id(), 11);
+        assert_ne!(actions[0], actions[1]);
+    }
+
+    #[test]
+    fn facade_records_callbacks_in_order() {
+        let fake = FakeJni::new();
+        fake.on_bridge_attached();
+        let uri = "content://com.example.provider/document/42".to_owned();
+        fake.on_saf_result(SafRequestKind::OpenDocument, &[uri.clone()]);
+        fake.on_saf_permissions_changed(&[uri.clone()]);
+        fake.on_a11y_action(A11yAction::Activate(42));
+        fake.on_a11y_injected(true);
+
+        assert_eq!(
+            fake.events(),
+            vec![
+                JniEvent::BridgeAttached,
+                JniEvent::SafResult {
+                    request: SafRequestKind::OpenDocument,
+                    uris: vec![uri.clone()],
+                },
+                JniEvent::SafPermissions(vec![uri]),
+                JniEvent::A11yAction(A11yAction::Activate(42)),
+                JniEvent::A11yInjected(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a11y_host_fakes_build_lazily_and_count_raises() {
+        let host = FakeA11yHost::new();
+        let mut built = false;
+        host.update(Box::new(|| {
+            built = true;
+        }));
+        assert!(built);
+        assert_eq!(host.update_count(), 1);
+        host.raise(());
+        assert_eq!(host.raise_count(), 1);
+
+        let fallback = CountingA11yHost::default();
+        fallback.update(Box::new(|| {}));
+        assert_eq!(fallback.update_count(), 1);
+    }
+
+    #[test]
+    fn wire_tokens_match_the_landed_saf_contract() {
+        assert_eq!(SAF_KIND_FILE, "file");
+        assert_eq!(SAF_KIND_DIR, "dir");
+        assert_eq!(SAF_KIND_VIRTUAL, "virtual");
+        assert_eq!(SAF_ERR_NOT_FOUND, "NOT_FOUND");
+        assert_eq!(SAF_ERR_PERMISSION_DENIED, "PERMISSION_DENIED");
+        assert_eq!(SAF_ERR_UNSUPPORTED, "UNSUPPORTED");
+        assert_eq!(SAF_ERR_IO, "IO");
+        // FLAG_SUPPORTS_WRITE is the only write-capability source (SAF-6).
+        assert_ne!(DOCUMENT_FLAG_SUPPORTS_WRITE, 0);
+        assert_ne!(DOCUMENT_FLAG_SUPPORTS_DELETE, DOCUMENT_FLAG_SUPPORTS_WRITE);
+    }
+}

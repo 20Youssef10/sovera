@@ -13,11 +13,14 @@ members = [
     "crates/sovera-theme",
     "crates/sovera-tui",
     "crates/sovera-vfs",
+    "gui/android",
     "gui/app",
     "gui/native",
 ]
-# GUI and native bridges are excluded from local/default builds: they need
-# platform SDKs and are built by CI only (Slint/Android/iOS toolchains).
+# GUI, native bridges and the Android cdylib are excluded from local/default
+# builds: they need platform SDKs and are built by CI only (Slint/Android/iOS
+# toolchains). `gui/android` is a member so `cargo fmt --all` and the NDK
+# build can see it, but the NDK feature must never leak into host jobs.
 default-members = [
     "crates/sovera-a11y",
     "crates/sovera-core",

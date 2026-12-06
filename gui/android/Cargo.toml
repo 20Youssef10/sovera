@@ -1,0 +1,35 @@
+[package]
+name = "sovera-gui-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SOVERA Android shell: Slint NativeActivity entry point and typed JNI seams."
+publish = false
+
+# cargo-ndk produces libsovera_android.so; AndroidManifest.xml's
+# android.app.lib_name must match this library name exactly.
+[lib]
+name = "sovera_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# This is the ONLY workspace member that enables the Android Activity backend.
+# The backend is selected at compile time; never set SLINT_BACKEND on Android.
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+# Pinned to the same version sovera-a11y uses; needed only to build a NodeId
+# for a JNI wire id before canonical validation.
+accesskit = "=0.25.2"
+sovera-gui = { path = "../app" }
+sovera-core = { workspace = true }
+# `saf` exposes SafCaps/BackendRegistry/VfsBackend needed by the registered
+# Android SAF mount and Session::with_backend for content:// roots.
+sovera-vfs = { workspace = true, features = ["saf"] }
+sovera-a11y = { path = "../../crates/sovera-a11y" }
+sovera-gui-native = { path = "../native" }
+tokio = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }

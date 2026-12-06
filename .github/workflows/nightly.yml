@@ -1,0 +1,80 @@
+name: Nightly (informational)
+
+# ADR-0014 / ADR-0016 D6: iOS is an optional, best-effort target. It stays in
+# nightly CI as a background track and NEVER gates a milestone, budget, release
+# or a11y sign-off. `ios-nightly` is continue-on-error: a missing target/SDK or
+# a failed compile is informational and never fails the workflow.
+
+on:
+  schedule:
+    # 03:17 UTC daily.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios-nightly:
+    name: ios-nightly (INFORMATIONAL — never gates)
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Add Apple targets (iOS probe is best-effort)
+        id: targets
+        shell: bash
+        run: |
+          set -uo pipefail
+          rustup target add aarch64-apple-darwin
+          echo "darwin=ok" >> "$GITHUB_OUTPUT"
+          if rustup target add aarch64-apple-ios; then
+            echo "ios=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "ios=unavailable" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The Apple-Silicon cross-check is the verified, always-available leg.
+      # It is duplicated here from ci.yml's core job deliberately: nightly is
+      # the informational background track required by ADR-0014 / the roadmap.
+      - name: cargo check — iOS-capable portable code (Apple Silicon)
+        if: steps.targets.outputs.darwin == 'ok'
+        continue-on-error: true
+        run: cargo check -p sovera-term --target aarch64-apple-darwin --locked
+
+      # Best-effort actual iOS target probe. Pure-Rust code checks; anything
+      # needing a target C toolchain or Apple SDK fails loudly — that is an
+      # expected informational result, not a gate.
+      # ADR-0016 D6 exact command. Pure-Rust code checks; anything needing a
+      # target C toolchain or Apple SDK fails loudly — that is expected and
+      # informational, never a merge or release gate.
+      - name: cargo check — iOS target probe (best-effort, informational)
+        if: steps.targets.outputs.ios == 'ok'
+        continue-on-error: true
+        run: cargo check --target aarch64-apple-ios --locked
+
+      - name: Informational summary
+        if: always()
+        shell: bash
+        run: |
+          echo "iOS compile check is INFORMATIONAL per ADR-0014; it never gates a milestone."
+          echo "aarch64-apple-darwin target: ${{ steps.targets.outputs.darwin }}"
+          echo "aarch64-apple-ios target: ${{ steps.targets.outputs.ios }}"

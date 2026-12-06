@@ -9,5 +9,8 @@ description = "Canonical accessibility tree for SOVERA, published to platform sc
 publish = false
 
 [dependencies]
+# Pinned to the version already present in Cargo.lock and used by Slint 1.19
+# (ADR-0013 decision 5). Do not float this: adapter behaviour is version-bound.
+accesskit = "=0.25.2"
 serde.workspace = true
 sovera-vfs.workspace = true

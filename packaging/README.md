@@ -1,11 +1,26 @@
 # Packaging
 
-**Status: placeholder — no packaging is implemented at M0.**
+**Status: M4 helpers implemented; publication is deliberately not implemented.**
 
 SOVERA ships through store-free channels only (see ADR-0010, *Store-free
-distribution*). Nothing in this directory builds, signs or publishes an
-artefact yet; every channel below is planned work, tracked against the
-milestones in [docs/roadmap.md](../docs/roadmap.md).
+distribution*). The helpers below prepare and verify artefacts in GitHub
+Actions; no channel publishes anything yet. Every store/mirror channel is
+planned work tracked in [docs/roadmap.md](../docs/roadmap.md).
+
+## M4 helpers
+
+- `mobile/budget_report.py` — recomputes P-G2 (< 600 ms) and P-M3 (< 300 MB)
+  from device-farm JSON (`p95` or nearest-rank from `values`); a stale `pass`
+  flag is ignored. Unit tests: `python3 -m unittest discover -s packaging/mobile -p 'test_*.py' -v`.
+  `mobile/sample-device-farm.json` is a **simulated** CI smoke fixture, not
+  hardware evidence (docs/m4-acceptance.md §3).
+- `android/collect_apks.sh` — collects the three per-ABI Gradle APKs, signs and
+  verifies them with `apksigner` only when all four signing variables are set,
+  and writes SHA-256SUMS. Passwords reach apksigner via `env:` so they never
+  appear in arguments or logs.
+- `release/make_archive.sh` — tar.gz (zip on Windows) archive plus `.sha256`
+  sidecar for a plain `cargo build --release` binary. ADR-0016 D7 keeps
+  `dist-workspace.toml` intent-only at M4; `cargo dist init` absorbs this at M7.
 
 ## Planned channels
 

@@ -15,6 +15,7 @@ gui = []
 
 [dependencies]
 slint = "1.19"
+sovera-a11y = { path = "../../crates/sovera-a11y" }
 sovera-core = { workspace = true }
 sovera-gui-native = { path = "../native" }
 sovera-preview = { workspace = true }
