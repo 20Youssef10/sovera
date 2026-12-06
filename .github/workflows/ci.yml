@@ -58,20 +58,24 @@ jobs:
       # gui/app and gui/native are excluded: the app's Slint dev-dependency
       # and the native rfd/global-hotkey bridges need platform headers that
       # only the gui-spike job installs. Both are built and tested there.
+      # gui/android is excluded too: sovera-gui-android enables Slint's
+      # backend-android-activity-06 and drags fontconfig-sys into portable
+      # jobs (it broke macOS clippy in CI run 47644023085). Android crates
+      # are built only by the android-* jobs below.
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --exclude sovera-gui --exclude sovera-gui-native --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --all-targets --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --all-targets --locked
 
       - name: Doc tests
-        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --doc --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --doc --locked
 
       - name: Apple Silicon cross-check (Intel macOS host)
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin
-          cargo check --workspace --exclude sovera-gui --exclude sovera-gui-native --target aarch64-apple-darwin --locked
+          cargo check --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --target aarch64-apple-darwin --locked
 
   # End-to-end proof that the walking slice actually walks: builds the binary,
   # asserts the JSON contract, and pins the documented exit code.

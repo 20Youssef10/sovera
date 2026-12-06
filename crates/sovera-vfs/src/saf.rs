@@ -984,12 +984,12 @@ mod tests {
                     "persistable URI permission lost".to_owned(),
                 ));
             }
-            if let Some(uri) = uri {
-                if faults.denied.contains(uri) {
-                    return Err(VfsError::PermissionDenied(format!(
-                        "{uri}: SecurityException"
-                    )));
-                }
+            if let Some(uri) = uri
+                && faults.denied.contains(uri)
+            {
+                return Err(VfsError::PermissionDenied(format!(
+                    "{uri}: SecurityException"
+                )));
             }
             if faults.unsupported.contains(operation) {
                 return Err(VfsError::Unsupported(format!(
@@ -1334,7 +1334,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"renamed.txt".to_owned()));
         assert!(!names.contains(&"alpha.txt".to_owned()));
-        assert!(matches!(backend.metadata(&saf("renamed.txt")).await, Ok(_)));
+        assert!(backend.metadata(&saf("renamed.txt")).await.is_ok());
     }
 
     #[tokio::test]

@@ -87,6 +87,16 @@ pub const DIALOG_ID: u64 = STATUS_ID + 2;
 /// Code/Markdown preview node id.
 pub const PREVIEW_ID: u64 = STATUS_ID + 3;
 
+// Compile-time guards for the disjoint id bands. These are invariants of the
+// scheme itself, so they are checked once here rather than in a runtime test.
+const _: () = assert!(ROW_ID_LIMIT > 3, "rows need a non-empty id band");
+const _: () = assert!(TAB_ID_BASE == ROW_ID_LIMIT);
+const _: () = assert!(
+    STATUS_ID > TAB_ID_BASE + MAX_TABS as u64,
+    "the tab band must end before the status band"
+);
+const _: () = assert!(PREVIEW_ID > DIALOG_ID && DIALOG_ID > STATUS_ID);
+
 /// Stable row id in the legacy 0-based scheme: row `index` is `2 + index`.
 const fn legacy_row_id(index: u64) -> u64 {
     2 + index
@@ -914,10 +924,6 @@ mod tests {
 
         let ids: HashSet<u64> = tree.nodes.iter().map(|node| node.id).collect();
         assert_eq!(ids.len(), tree.len(), "full tree has duplicate NodeIds");
-        assert!(3 + 999 < TAB_ID_BASE, "rows must stay below the fixed band");
-        assert!(TAB_ID_BASE >= ROW_ID_LIMIT);
-        assert!(STATUS_ID > TAB_ID_BASE + 64, "tabs must not reach status");
-        assert!(PREVIEW_ID >= STATUS_ID);
 
         let update = tree.to_tree_update();
         let update_ids: HashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
