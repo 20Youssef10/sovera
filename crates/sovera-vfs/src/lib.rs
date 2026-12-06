@@ -11,7 +11,9 @@
 //! [`LocalBackend`] ships unconditionally. The optional `saf` feature adds the
 //! Android Storage Access Framework backend (`SafBackend`); it is **off by
 //! default** so portable CI stays free of Android/Java headers. Enable it only
-//! for the Android contract and build jobs.
+//! for the Android contract and build jobs. SAF is Unix/Android-only: the
+//! module and its re-exports are absent on Windows even if the feature is
+//! unified there through a dependency.
 //!
 //! # Android SAF bridge contract (ADR-0016 §D4)
 //!
@@ -59,13 +61,10 @@ mod error;
 mod local;
 mod path;
 
-#[cfg(all(feature = "saf", not(unix)))]
-compile_error!(
-    "the `saf` feature requires a Unix target (Android/Linux): \
-     it uses std::os::fd::OwnedFd for detached SAF descriptors"
-);
-
-#[cfg(feature = "saf")]
+// SAF is Unix/Android-only: `std::os::fd` and `fcntl` do not exist on Windows.
+// The module and its re-exports are simply absent there; no compile_error, so
+// a feature unified onto a Windows core leg still compiles cleanly.
+#[cfg(all(feature = "saf", unix))]
 pub mod saf;
 
 pub use entry::{BackendCaps, Entry, EntryKind, WatchLevel};
@@ -73,7 +72,7 @@ pub use error::VfsError;
 pub use local::LocalBackend;
 pub use path::VfsPath;
 
-#[cfg(feature = "saf")]
+#[cfg(all(feature = "saf", unix))]
 pub use saf::{
     SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMeta, SafMode, owned_fd_from_jint,
 };

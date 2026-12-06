@@ -3,8 +3,9 @@
 
 //! Android Storage Access Framework backend (ADR-0016 §D4, ADR-0006).
 //!
-//! This module is enabled by the `saf` feature, which is **off by default**.
-//! It contains no JNI types: [`SafJni`] is a synchronous, host-testable seam
+//! This module is enabled by the `saf` feature on **Unix/Android targets
+//! only** (`std::os::fd` and `fcntl` do not exist on Windows) and is **off by
+//! default**. It contains no JNI types: [`SafJni`] is a synchronous, host-testable seam
 //! implemented in `sovera-gui-native`'s Android JNI adapter. Every slow or
 //! framework call is made through [`SafBackend::call`] on `spawn_blocking`, so
 //! the async runtime is never blocked.
@@ -366,7 +367,7 @@ impl SafBackend {
 
     /// Parses a path and checks its root URI against the allow-list.
     fn location_for(&self, path: &VfsPath) -> Result<SafLocation, VfsError> {
-        let location = self.location_for(path)?;
+        let location = location_of(path)?;
         self.authorised(&location.uri)?;
         Ok(location)
     }

@@ -38,7 +38,7 @@ pub use write_conformance::assert_write_contract;
 ///
 /// [`SafFixtureWriter`] is the alias used by `assert_read_dir_contract` and
 /// `assert_write_contract` when a `SafBackend` is the backend under test.
-#[cfg(feature = "saf")]
+#[cfg(all(feature = "saf", unix))]
 pub mod saf_fixture {
     use sovera_vfs::VfsBackend;
     use sovera_vfs::saf::SafBackend;
@@ -87,7 +87,7 @@ pub mod saf_fixture {
     }
 }
 
-#[cfg(feature = "saf")]
+#[cfg(all(feature = "saf", unix))]
 pub use saf_fixture::SafFixtureWriter;
 
 use std::fs;
