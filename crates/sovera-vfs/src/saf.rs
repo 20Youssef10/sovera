@@ -92,10 +92,14 @@ const MAX_RENAME_CANDIDATES: u32 = 10_000;
 
 // Linux/Android and macOS agree on these values; no libc dependency is added.
 const F_SETFD: i32 = 2;
-const F_GETFD: i32 = 1;
 const FD_CLOEXEC: i32 = 1;
 
+// Used only by the test-only `fd_flags` diagnostic below.
+#[cfg(all(test, unix))]
+const F_GETFD: i32 = 1;
+
 #[cfg(unix)]
+#[allow(unsafe_code)] // Sole FFI declaration for fcntl; the call site carries its SAFETY comment.
 unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
@@ -485,12 +489,12 @@ impl SafBackend {
     /// `FLAG_VIRTUAL_DOCUMENT` rows are search results: a raw
     /// `ParcelFileDescriptor` for them has no stable offset/length semantics.
     async fn ensure_openable(&self, path: &VfsPath) -> Result<(), VfsError> {
-        if let Some(child) = self.child_at(path).await? {
-            if child.kind == SafKind::Virtual {
-                return Err(VfsError::Unsupported(format!(
-                    "{path}: virtual SAF documents cannot be opened as streams"
-                )));
-            }
+        if let Some(child) = self.child_at(path).await?
+            && child.kind == SafKind::Virtual
+        {
+            return Err(VfsError::Unsupported(format!(
+                "{path}: virtual SAF documents cannot be opened as streams"
+            )));
         }
         Ok(())
     }
@@ -628,7 +632,9 @@ impl VfsBackend for SafBackend {
             )));
         }
         let source_uri = self.resolve(&source, source.names.len()).await?;
-        let parent = self.resolve(&target, target.names.len() - 1).await?;
+        // Resolve the target parent for existence and root-scope validation;
+        // `SafJni::rename` itself takes the new name, not the parent URI.
+        let _parent = self.resolve(&target, target.names.len() - 1).await?;
         let name = target.names.last().cloned().unwrap_or_default();
         let _ = self
             .call("rename", move |jni| jni.rename(&source_uri, &name))
@@ -1524,7 +1530,7 @@ mod tests {
             );
         }
         let quarantined = VfsPath::saf("file:///etc/passwd");
-        assert!(VfsPath::parse(&quarantined.to_string()).is_err());
+        assert!(VfsPath::parse(quarantined.as_ref()).is_err());
         assert_eq!(VfsPath::try_saf(ROOT).expect("valid").saf_uri(), Some(ROOT));
         assert_eq!(VfsPath::parse("/tmp/x").expect("local").as_str(), "/tmp/x");
     }

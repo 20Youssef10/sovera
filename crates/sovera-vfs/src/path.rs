@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(path.scheme(), "saf");
         assert_eq!(path.saf_uri(), Some(SAF_ROOT));
         assert_eq!(path.as_str(), format!("{SAF_URI_PREFIX}{SAF_ROOT}"));
-        assert_eq!(VfsPath::parse(&path.to_string()).expect("round trip"), path);
+        assert_eq!(VfsPath::parse(path.as_ref()).expect("round trip"), path);
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
             path.as_str(),
             format!("{SAF_URI_PREFIX}{SAF_ROOT}!notes!report.pdf")
         );
-        assert_eq!(VfsPath::parse(&path.to_string()).expect("round trip"), path);
+        assert_eq!(VfsPath::parse(path.as_ref()).expect("round trip"), path);
     }
 
     #[test]
@@ -498,7 +498,7 @@ mod tests {
             // The infallible constructor quarantines rather than representing
             // an unusable token as a valid path.
             let quarantined = VfsPath::saf(bad);
-            assert!(VfsPath::parse(&quarantined.to_string()).is_err());
+            assert!(VfsPath::parse(quarantined.as_ref()).is_err());
         }
         // A `!` trail is valid in a parsed VFS path but not inside a raw URI.
         assert!(matches!(

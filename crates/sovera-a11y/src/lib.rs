@@ -584,7 +584,7 @@ mod tests {
     };
     use accesskit::{Action, Live, NodeId};
     use sovera_vfs::{Entry, EntryKind};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
     fn file(name: &str) -> Entry {

@@ -254,7 +254,7 @@ impl BackendRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendRegistry, LocalBackend, VfsBackend, VfsError, VfsPath};
+    use super::{BackendRegistry, LocalBackend, VfsError, VfsPath};
     use std::sync::Arc;
 
     #[test]
