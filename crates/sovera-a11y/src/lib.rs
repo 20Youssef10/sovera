@@ -588,9 +588,8 @@ pub fn intent_from_action(action: Action, node: NodeId) -> Option<A11yIntent> {
 mod tests {
     use super::{
         A11yIntent, A11yRole, A11ySnapshot, A11yTree, ALERT_ID, DIALOG_ID, LIST_ID, PREVIEW_ID,
-        ROOT_ID, ROW_ID_LIMIT, STATUS_ID, TAB_ID_BASE, intent_from_action,
-        legacy_row_index_from_node_id, node_id_for_row, row_index_from_node_id, tree_for_entries,
-        tree_for_snapshot,
+        ROOT_ID, STATUS_ID, TAB_ID_BASE, intent_from_action, legacy_row_index_from_node_id,
+        node_id_for_row, row_index_from_node_id, tree_for_entries, tree_for_snapshot,
     };
     use accesskit::{Action, Live, NodeId};
     use sovera_vfs::{Entry, EntryKind};
