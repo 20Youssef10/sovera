@@ -988,6 +988,11 @@ mod tests {
                     content: content.to_vec(),
                 },
             );
+            // A freshly created document must itself be listable: recursive
+            // create_dir lists the directory it just made before adding its
+            // child. Register an empty cursor for the returned URI, using the
+            // same allocated id, then attach it to the parent's cursor.
+            state.children.entry(uri.clone()).or_default();
             state
                 .children
                 .entry(parent.to_owned())
