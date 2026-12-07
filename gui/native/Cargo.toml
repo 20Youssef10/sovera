@@ -7,9 +7,18 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+
+# `rfd` and `global-hotkey` are desktop-only (lib.rs compiles `desktop.rs` only
+# on linux/macos/windows; every other target uses `fallback.rs`, which needs
+# neither crate). They must be excluded on Android: rfd 0.15.4 has no Android
+# implementation of `AsyncFilePickerDialogImpl`, so an unconditional dependency
+# breaks `android-build`. `cfg(not(target_os = "android"))` is acceptable for
+# portable non-desktop targets too — the extra compile cost is harmless and
+# keeps this manifest simple.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 global-hotkey.workspace = true
 rfd.workspace = true
-thiserror.workspace = true
 
 # ADR-0016 D5: the real JNI/AccessKit bridge is Android-only. Target-scoped
 # dependencies keep every portable CI job free of NDK/DEX tooling; there is no
