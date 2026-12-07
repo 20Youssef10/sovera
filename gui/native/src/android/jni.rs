@@ -23,7 +23,7 @@ use super::contract::{
 };
 use jni::JNIEnv;
 use jni::JavaVM;
-use jni::objects::{GlobalRef, JObject, JObjectArray, JString};
+use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
@@ -111,6 +111,8 @@ pub fn activity() -> Option<Arc<GlobalRef>> {
 fn with_jni<T>(
     operation: impl FnOnce(&mut JNIEnv<'_>, &GlobalRef) -> Result<T, VfsError>,
 ) -> Result<T, VfsError> {
+    // The cached class ref is passed as a `&GlobalRef`; each operation borrows
+    // its `&JObject` view only for the duration of its JNI call.
     let vm_guard = VM.lock().unwrap_or_else(|e| e.into_inner());
     let vm = vm_guard
         .as_ref()
@@ -121,12 +123,12 @@ fn with_jni<T>(
         .clone()
         .ok_or_else(|| VfsError::Unsupported("SafBridge class is not registered".into()))?;
     match vm.get_env() {
-        Ok(mut env) => operation(&mut env, class.as_obj()),
+        Ok(mut env) => operation(&mut env, class.as_ref()),
         Err(_) => {
             let mut guard = vm
                 .attach_current_thread()
                 .map_err(|error| VfsError::Io(format!("attachCurrentThread failed: {error}")))?;
-            operation(&mut guard, class.as_obj())
+            operation(&mut *guard, class.as_ref())
         }
     }
 }
@@ -136,7 +138,9 @@ fn pending_exception(env: &mut JNIEnv<'_>, operation: &str) -> VfsError {
     if !env.exception_check().unwrap_or(false) {
         return VfsError::Io(format!("{operation}: JNI call failed"));
     }
-    let throwable = env.exception_occurred().unwrap_or_else(|_| JObject::null());
+    let throwable: JThrowable<'_> = env
+        .exception_occurred()
+        .unwrap_or_else(|_| JObject::null().into());
     let _ = env.exception_clear();
     if throwable.is_null() {
         return VfsError::Io(format!("{operation}: Java exception"));
@@ -159,7 +163,7 @@ fn pending_exception(env: &mut JNIEnv<'_>, operation: &str) -> VfsError {
     } else {
         VfsError::Io(format!("{operation}: Java exception"))
     };
-    let _ = env.delete_local_ref(&throwable);
+    let _ = env.delete_local_ref(JObject::from(throwable));
     kind
 }
 
@@ -172,13 +176,18 @@ fn java_strings(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Result<Vec<St
         let element = env
             .get_object_array_element(array, index)
             .map_err(|_| pending_exception(env, "read URI element"))?;
+        // `AutoLocal` owns exactly this local ref and deletes it on drop, so
+        // there is no manual `delete_local_ref` and no double free. The
+        // `JString` is only a borrowed view of the element, never a second
+        // owner of the reference.
+        let element = env.auto_local(element);
         if !element.is_null() {
+            let jstring = JString::from(&*element);
             let text = env
-                .get_string(&JString::from(&element))
+                .get_string(jstring)
                 .map_err(|_| pending_exception(env, "read URI string"))?;
             values.push(String::from(text));
         }
-        let _ = env.delete_local_ref(&element);
     }
     Ok(values)
 }
@@ -230,6 +239,7 @@ pub fn saf_bridge() -> &'static AndroidSafBridge {
 impl SafJni for AndroidSafBridge {
     fn open(&self, uri: &str, mode: SafMode) -> Result<i32, VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_uri = new_string(env, uri, "allocate URI")?;
             let jni_mode = new_string(env, mode.as_str(), "allocate mode")?;
             let result = env.call_static_method(
@@ -254,6 +264,7 @@ impl SafJni for AndroidSafBridge {
 
     fn list(&self, uri: &str) -> Result<Vec<SafChild>, VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_uri = new_string(env, uri, "allocate folder URI")?;
             let result = env.call_static_method(
                 class,
@@ -317,6 +328,7 @@ impl SafJni for AndroidSafBridge {
 
     fn persist(&self, uri: &str) -> Result<(), VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_uri = new_string(env, uri, "allocate URI")?;
             match env.call_static_method(
                 class,
@@ -332,6 +344,7 @@ impl SafJni for AndroidSafBridge {
 
     fn delete(&self, uri: &str) -> Result<(), VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_uri = new_string(env, uri, "allocate URI")?;
             match env.call_static_method(
                 class,
@@ -347,6 +360,7 @@ impl SafJni for AndroidSafBridge {
 
     fn create(&self, parent: &str, name: &str, kind: SafKind) -> Result<String, VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_parent = new_string(env, parent, "allocate parent")?;
             let jni_name = new_string(env, name, "allocate name")?;
             let jni_kind = new_string(env, kind.as_str(), "allocate kind")?;
@@ -374,6 +388,7 @@ impl SafJni for AndroidSafBridge {
 
     fn rename(&self, uri: &str, name: &str) -> Result<String, VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_uri = new_string(env, uri, "allocate URI")?;
             let jni_name = new_string(env, name, "allocate name")?;
             let result = env.call_static_method(
@@ -400,6 +415,7 @@ impl SafJni for AndroidSafBridge {
 
     fn copy(&self, source: &str, target_parent: &str, name: &str) -> Result<String, VfsError> {
         with_jni(|env, class| {
+            let class = class.as_obj();
             let jni_source = new_string(env, source, "allocate source")?;
             let jni_parent = new_string(env, target_parent, "allocate parent")?;
             let jni_name = new_string(env, name, "allocate name")?;
@@ -451,7 +467,7 @@ impl AndroidSafMount {
     }
 
     pub fn jni(&self) -> Arc<dyn SafJni> {
-        Arc::clone(&self.jni)
+        Arc::clone(&self.jni) as Arc<dyn SafJni>
     }
 
     pub fn register(&self, registry: &mut BackendRegistry) -> Result<(), VfsError> {
@@ -631,7 +647,10 @@ fn with_jni_env<T>(
             let mut guard = vm
                 .attach_current_thread()
                 .map_err(|error| JniBridgeError::Jni(format!("attachCurrentThread: {error}")))?;
-            operation(&mut guard)
+            // DerefMut to the underlying JNIEnv; the guard stays alive until
+            // after the operation returns, so the attachment is not dropped
+            // while JNI calls are in flight.
+            operation(&mut *guard)
         }
     }
 }

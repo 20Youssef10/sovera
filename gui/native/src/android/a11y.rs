@@ -120,10 +120,22 @@ pub struct AndroidA11yHost {
 }
 
 impl AndroidA11yHost {
-    fn borrow_env(&self) -> Result<jni::JNIEnv<'_>, jni::errors::Error> {
+    /// Runs `operation` with a `JNIEnv` borrowed from the current thread.
+    ///
+    /// `AttachGuard` and `JNIEnv` have different types, so the environment is
+    /// used *inside* each match arm while the owning guard (if any) is still
+    /// alive. Returning a `JNIEnv` from the `Err` arm would leave it dangling
+    /// after the guard detached the thread.
+    fn with_env<T>(
+        &self,
+        operation: impl FnOnce(&mut jni::JNIEnv<'_>) -> T,
+    ) -> Result<T, jni::errors::Error> {
         match self.vm.get_env() {
-            Ok(env) => Ok(env),
-            Err(_) => self.vm.attach_current_thread(),
+            Ok(mut env) => Ok(operation(&mut env)),
+            Err(_) => {
+                let mut guard = self.vm.attach_current_thread()?;
+                Ok(operation(&mut *guard))
+            }
         }
     }
 }
@@ -147,17 +159,16 @@ impl A11yHost for AndroidA11yHost {
     }
 
     fn raise(&self, events: Self::Events) {
-        let mut env = match self.borrow_env() {
-            Ok(env) => env,
-            Err(error) => {
-                eprintln!("sovera a11y: cannot borrow JNIEnv for raise: {error}");
-                return;
-            }
-        };
-        // SAFETY: the view ref is a live global ref to the root View captured
-        // on the UI thread, and queued events are raised on that same UI
-        // thread while no lock required by the view's callbacks is held.
-        events.raise(&mut env, self.view.as_obj());
+        let result = self.with_env(|env| {
+            // SAFETY: the view ref is a live global ref to the root View
+            // captured on the UI thread, and queued events are raised on that
+            // same UI thread while no lock required by the view's callbacks is
+            // held.
+            events.raise(env, self.view.as_obj());
+        });
+        if let Err(error) = result {
+            eprintln!("sovera a11y: cannot borrow JNIEnv for raise: {error}");
+        }
     }
 }
 
