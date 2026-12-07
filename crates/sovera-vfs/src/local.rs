@@ -30,6 +30,20 @@ impl LocalBackend {
         Self
     }
 
+    /// Permanently removes `target`, shared by `Permanent` and by the
+    /// Android degradation of `Trash`.
+    async fn remove_permanent(path: &VfsPath, target: &Path) -> Result<(), VfsError> {
+        let metadata = tokio::fs::symlink_metadata(target)
+            .await
+            .map_err(|error| map_io(error, path.as_str()))?;
+        let result = if metadata.is_dir() {
+            tokio::fs::remove_dir_all(target).await
+        } else {
+            tokio::fs::remove_file(target).await
+        };
+        result.map_err(|error| map_io(error, path.as_str()))
+    }
+
     /// Finds the first free numbered sibling for `to`.
     async fn free_copy_target(&self, to: &VfsPath) -> Result<VfsPath, VfsError> {
         for number in 2..=MAX_RENAME_CANDIDATES {
@@ -127,30 +141,32 @@ impl VfsBackend for LocalBackend {
         let target = local_path(path)?;
         match mode {
             RemoveMode::Trash => {
-                // The trash crate is synchronous and may block on IPC, so keep
-                // it off the async runtime's worker threads.
-                let owned = target.to_path_buf();
-                let context = path.as_str().to_owned();
-                let task = tokio::task::spawn_blocking(move || trash::delete(owned));
-                match task.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(VfsError::Io(format!("{context}: {error}"))),
-                    Err(error) => Err(VfsError::Io(format!(
-                        "{context}: trash task failed: {error}"
-                    ))),
+                #[cfg(not(target_os = "android"))]
+                {
+                    // The trash crate is synchronous and may block on IPC, so
+                    // keep it off the async runtime's worker threads.
+                    let owned = target.to_path_buf();
+                    let context = path.as_str().to_owned();
+                    let task = tokio::task::spawn_blocking(move || trash::delete(owned));
+                    match task.await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(error)) => Err(VfsError::Io(format!("{context}: {error}"))),
+                        Err(error) => Err(VfsError::Io(format!(
+                            "{context}: trash task failed: {error}"
+                        ))),
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    // ADR-0010 distributes Android store-free and ADR-0016
+                    // routes its file access through SAF; `trash` has no
+                    // Android backend, so there is no recycle bin to honour.
+                    // Degrade `Trash` to the same permanent removal as
+                    // `Permanent` rather than depending on desktop-only code.
+                    Self::remove_permanent(path, target).await
                 }
             }
-            RemoveMode::Permanent => {
-                let metadata = tokio::fs::symlink_metadata(target)
-                    .await
-                    .map_err(|error| map_io(error, path.as_str()))?;
-                let result = if metadata.is_dir() {
-                    tokio::fs::remove_dir_all(target).await
-                } else {
-                    tokio::fs::remove_file(target).await
-                };
-                result.map_err(|error| map_io(error, path.as_str()))
-            }
+            RemoveMode::Permanent => Self::remove_permanent(path, target).await,
         }
     }
 

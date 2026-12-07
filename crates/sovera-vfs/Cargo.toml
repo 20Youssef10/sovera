@@ -17,6 +17,11 @@ saf = []
 async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+# `trash` 5.4 has no Android platform backend (no `platform` module and no
+# `delete_all_canonicalized`), so it must never be compiled for Android.
+# Desktop behaviour is unchanged.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 trash.workspace = true
 
 [dev-dependencies]
