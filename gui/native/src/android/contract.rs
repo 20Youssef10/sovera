@@ -452,8 +452,8 @@ mod tests {
         let fake = FakeJni::new();
         fake.on_bridge_attached();
         let uri = "content://com.example.provider/document/42".to_owned();
-        fake.on_saf_result(SafRequestKind::OpenDocument, &[uri.clone()]);
-        fake.on_saf_permissions_changed(&[uri.clone()]);
+        fake.on_saf_result(SafRequestKind::OpenDocument, std::slice::from_ref(&uri));
+        fake.on_saf_permissions_changed(std::slice::from_ref(&uri));
         fake.on_a11y_action(A11yAction::Activate(42));
         fake.on_a11y_injected(true);
 
