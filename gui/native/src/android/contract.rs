@@ -415,6 +415,7 @@ impl A11yHost for FakeA11yHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn request_codes_round_trip_and_unknown_is_rejected() {
@@ -474,11 +475,14 @@ mod tests {
     #[test]
     fn a11y_host_fakes_build_lazily_and_count_raises() {
         let host = FakeA11yHost::new();
-        let mut built = false;
-        host.update(Box::new(|| {
-            built = true;
+        // `A11yHost::update` takes a `'static` boxed closure, so share the
+        // observed flag through an owned atomic rather than borrowing a local.
+        let built = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&built);
+        host.update(Box::new(move || {
+            seen.store(true, Ordering::SeqCst);
         }));
-        assert!(built);
+        assert!(built.load(Ordering::SeqCst));
         assert_eq!(host.update_count(), 1);
         host.raise(());
         assert_eq!(host.raise_count(), 1);

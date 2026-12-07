@@ -6,7 +6,8 @@
 // face. High contrast is a theme shared by both faces. RTL is mirrored
 // explicitly: Slint has no automatic full-layout mirroring.
 
-import { ListView, LineEdit, ScrollView, SwipeGestureHandler } from "std-widgets.slint";
+// SwipeGestureHandler is a built-in gesture element in Slint 1.19, not a std-widget.
+import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct FileRow {
     name: string,
@@ -884,8 +885,11 @@ component MobileFileRow inherits Rectangle {
 
     hold-timer := Timer {
         interval: 500ms;
-        single-shot: true;
+        // Slint 1.19 has no `single-shot` property: stop from the callback so the
+        // timer fires once per press, then `start()` re-arms it on the next press.
+        running: false;
         triggered => {
+            self.running = false;
             if (root.press-held) {
                 root.press-held = false;
                 root.long-pressed();

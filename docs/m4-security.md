@@ -1,7 +1,7 @@
 # M4 security — design review and acceptance checklist
 
 Status: **design review (pre-implementation)** | 2026-12-05 | Scope: M4's **new** boundaries only
-STRIDE method. Baseline: [doc 10](../../sovera-docs/docs/10-security.md), [ADR-0016](adr/ADR-0016-android-m4-architecture.md). Owner decisions: alpha **prepared, not published**; self-signed gitignored key; iOS non-gating; TalkBack sign-off manual; CI asserts the tree, not speech. No secret value appears here or belongs in a log. L/I = likelihood/impact; "Where" = file or step where the control must appear at code review.
+STRIDE method. Baseline: the security baseline in the local research suite (doc 10, not committed), [ADR-0016](adr/ADR-0016-android-m4-architecture.md). Owner decisions: alpha **prepared, not published**; self-signed gitignored key; iOS non-gating; TalkBack sign-off manual; CI asserts the tree, not speech. No secret value appears here or belongs in a log. L/I = likelihood/impact; "Where" = file or step where the control must appear at code review.
 
 ## 1. Android SAF JNI bridge (foreign `content://` URI → `JniFacade` → `SafBackend`)
 
