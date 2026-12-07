@@ -385,6 +385,11 @@ jobs:
         with:
           toolchain: "1.100.0"
 
+      # cargo-ndk cross-compiles to these Rust triples; without std installed
+      # it fails with E0463 "can't find crate for std" (CI run 47814712581).
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
       - name: Cache cargo artefacts
         uses: Swatinem/rust-cache@v2
 
