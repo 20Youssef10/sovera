@@ -397,10 +397,7 @@ jobs:
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          packages: 'platform-tools,platforms;android-35,build-tools;35.0.0'
 
       - name: Install NDK r30 and CMake
         run: |
@@ -512,10 +509,7 @@ jobs:
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          packages: 'platform-tools,platforms;android-35,build-tools;35.0.0'
 
       - name: Enable KVM group permissions
         run: |

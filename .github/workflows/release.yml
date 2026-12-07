@@ -116,10 +116,7 @@ jobs:
       - name: Set up Android SDK (platform-tools, API 35, build-tools 35)
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          packages: 'platform-tools,platforms;android-35,build-tools;35.0.0'
 
       - name: Install NDK and CMake
         run: |
