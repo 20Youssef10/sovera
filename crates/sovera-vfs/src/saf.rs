@@ -935,7 +935,26 @@ mod tests {
                 temp: tempfile::tempdir().expect("temp directory"),
                 open_calls: AtomicUsize::new(0),
             };
-            jni.insert(ROOT, "root", SafKind::Dir, b"", true, false);
+            // The tree root is a document in its own right, not a child row
+            // of itself. Register it at ROOT with an empty child list: listing
+            // ROOT must return only its three real children, and
+            // create(parent = ROOT) must find the parent node.
+            {
+                let mut state = jni.state.lock().expect("state lock");
+                state.nodes.insert(
+                    ROOT.to_owned(),
+                    Node {
+                        name: "root".to_owned(),
+                        kind: SafKind::Dir,
+                        size: 0,
+                        modified: Some(1_700_000_000),
+                        writable: true,
+                        deletable: false,
+                        content: Vec::new(),
+                    },
+                );
+                state.children.insert(ROOT.to_owned(), Vec::new());
+            }
             jni.insert(ROOT, "alpha.txt", SafKind::File, b"alpha", true, true);
             let beta = jni.insert(ROOT, "beta", SafKind::Dir, b"", true, true);
             jni.insert(&beta, "gamma.md", SafKind::File, b"# gamma", true, true);
