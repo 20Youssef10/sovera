@@ -23,7 +23,7 @@ use super::contract::{
 };
 use jni::JNIEnv;
 use jni::JavaVM;
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
+use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
@@ -182,12 +182,14 @@ fn java_strings(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Result<Vec<St
         // owner of the reference.
         let element = env.auto_local(element);
         if !element.is_null() {
-            // JString::from takes an owned JObject; clone the *reference*
-            // (not the Java object). AutoLocal still owns the original local
-            // ref and deletes it exactly once on drop.
-            let jstring = JString::from(element.as_obj().clone());
+            // JObject is not Copy/Clone. `From<&JObject> for &JString` is a
+            // repr(transparent) borrowed view (jni-rs jstring.rs:43): it
+            // creates no local ref, and AutoLocal keeps sole ownership of the
+            // element and deletes it once on drop.
+            let object: &JObject<'_> = element.as_ref();
+            let jstring: &JString<'_> = JString::from(object);
             let text = env
-                .get_string(&jstring)
+                .get_string(jstring)
                 .map_err(|_| pending_exception(env, "read URI string"))?;
             values.push(String::from(text));
         }
@@ -242,9 +244,6 @@ pub fn saf_bridge() -> &'static AndroidSafBridge {
 impl SafJni for AndroidSafBridge {
     fn open(&self, uri: &str, mode: SafMode) -> Result<i32, VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_uri = new_string(env, uri, "allocate URI")?;
             let jni_mode = new_string(env, mode.as_str(), "allocate mode")?;
             let result = env.call_static_method(
@@ -269,9 +268,6 @@ impl SafJni for AndroidSafBridge {
 
     fn list(&self, uri: &str) -> Result<Vec<SafChild>, VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_uri = new_string(env, uri, "allocate folder URI")?;
             let result = env.call_static_method(
                 class,
@@ -335,9 +331,6 @@ impl SafJni for AndroidSafBridge {
 
     fn persist(&self, uri: &str) -> Result<(), VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_uri = new_string(env, uri, "allocate URI")?;
             match env.call_static_method(
                 class,
@@ -353,9 +346,6 @@ impl SafJni for AndroidSafBridge {
 
     fn delete(&self, uri: &str) -> Result<(), VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_uri = new_string(env, uri, "allocate URI")?;
             match env.call_static_method(
                 class,
@@ -371,9 +361,6 @@ impl SafJni for AndroidSafBridge {
 
     fn create(&self, parent: &str, name: &str, kind: SafKind) -> Result<String, VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_parent = new_string(env, parent, "allocate parent")?;
             let jni_name = new_string(env, name, "allocate name")?;
             let jni_kind = new_string(env, kind.as_str(), "allocate kind")?;
@@ -401,9 +388,6 @@ impl SafJni for AndroidSafBridge {
 
     fn rename(&self, uri: &str, name: &str) -> Result<String, VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_uri = new_string(env, uri, "allocate URI")?;
             let jni_name = new_string(env, name, "allocate name")?;
             let result = env.call_static_method(
@@ -430,9 +414,6 @@ impl SafJni for AndroidSafBridge {
 
     fn copy(&self, source: &str, target_parent: &str, name: &str) -> Result<String, VfsError> {
         with_jni(|env, class| {
-            // call_static_method needs a JClass descriptor; the cached class
-            // GlobalRef stays owned by the static, this is a borrowed view.
-            let class = JClass::from(class.as_obj().clone());
             let jni_source = new_string(env, source, "allocate source")?;
             let jni_parent = new_string(env, target_parent, "allocate parent")?;
             let jni_name = new_string(env, name, "allocate name")?;
