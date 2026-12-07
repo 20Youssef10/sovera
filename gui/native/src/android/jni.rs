@@ -187,7 +187,7 @@ fn java_strings(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Result<Vec<St
             // creates no local ref, and AutoLocal keeps sole ownership of the
             // element and deletes it once on drop.
             let object: &JObject<'_> = element.as_ref();
-            let jstring: &JString<'_> = JString::from(object);
+            let jstring: &JString<'_> = <&JString>::from(object);
             let text = env
                 .get_string(jstring)
                 .map_err(|_| pending_exception(env, "read URI string"))?;
