@@ -26,7 +26,8 @@
 //! | Band | Element | Id |
 //! |---|---|---|
 //! | 1 | Window (document root) | [`ROOT_ID`] = 1 |
-//! | 2 | File list | [`LIST_ID`] = 2 |
+//! | 2 | Canonical file list | [`LIST_ID`] = 2 |
+//! | 1 (legacy only) | `tree_for_entries` list | [`LEGACY_LIST_ID`] = 1 |
 //! | 3 .. [`ROW_ID_LIMIT`] | Canonical row `index` | 3 + index |
 //! | [`TAB_ID_BASE`] .. 2·[`ROW_ID_LIMIT`] | Tab `index` | 1_000_000_000 + index |
 //! | 2·[`ROW_ID_LIMIT`] + | Status / alert / dialog / preview | [`STATUS_ID`], [`ALERT_ID`], [`DIALOG_ID`], [`PREVIEW_ID`] |
@@ -36,8 +37,9 @@
 //! collide. [`tree_for_snapshot`] clamps rows to [`MAX_SNAPSHOT_ROWS`] and tabs
 //! to [`MAX_TABS`] to preserve this invariant by construction.
 //!
-//! The legacy [`tree_for_entries`] tree uses root/list id 1 and rows
-//! 2 + index, which is exactly the `A11yNode.id` scheme. A snapshot tree adds
+//! The legacy [`tree_for_entries`] tree uses [`LEGACY_LIST_ID`] = 1 for its
+//! root/list and rows 2 + index, which is exactly the original `A11yNode.id`
+//! scheme. A snapshot tree adds
 //! a separate Window root at id 1 and reserves id 2 for the list, so its row
 //! `index` uses `node_id_for_row(index + 1)` (3 + index); the public
 //! [`node_id_for_row`] helper retains its original 0-based legacy meaning.
@@ -64,8 +66,12 @@ use sovera_vfs::Entry;
 
 /// Document root (Window) node id.
 pub const ROOT_ID: u64 = 1;
-/// File-list container node id.
+/// File-list container node id in the canonical snapshot tree.
 pub const LIST_ID: u64 = 2;
+/// Legacy `tree_for_entries` list container id. The original API documented
+/// root/list id 1 with rows `2 + index`; it must stay disjoint from those rows
+/// and must not adopt the canonical [`LIST_ID`] = 2.
+pub const LEGACY_LIST_ID: u64 = 1;
 
 /// Exclusive upper bound of the contiguous row-id band. Every fixed id lives
 /// at or above this value, so rows can never collide with a tab, status,
@@ -462,14 +468,14 @@ pub enum A11yIntent {
 
 /// Builds the accessibility tree for a directory listing.
 ///
-/// Node `1` is the list container labelled `Files`. Each entry follows as a
-/// `ListItem`, with ids `2, 3, ...` in listing order and the entry name as its
-/// label. Rows start unselected; selection is applied by the face that owns the
-/// UI state. This is the legacy API and is kept unchanged.
+/// Node [`LEGACY_LIST_ID`] = 1 is the list container labelled `Files`. Each
+/// entry follows as a `ListItem`, with ids `2, 3, ...` in listing order and the
+/// entry name as its label. Rows start unselected; selection is applied by the
+/// face that owns the UI state. This is the legacy API and is kept unchanged.
 pub fn tree_for_entries(entries: &[Entry]) -> A11yTree {
     let mut nodes = Vec::with_capacity(entries.len().saturating_add(1));
     nodes.push(A11yNode {
-        id: LIST_ID,
+        id: LEGACY_LIST_ID,
         role: A11yRole::List,
         label: String::from("Files"),
         selected: false,
