@@ -253,8 +253,8 @@ public final class SafBridge {
         }
 
         @Override
-        public <I> void onLaunch(int requestCode, ActivityResultContract<I, ?> contract,
-                                 I input, ActivityOptionsCompat options) {
+        public <I, O> void onLaunch(int requestCode, ActivityResultContract<I, O> contract,
+                                    I input, ActivityOptionsCompat options) {
             Intent intent = contract.createIntent(host, input);
             Bundle extras = options == null ? null : options.toBundle();
             fragment.startActivityForResult(intent, requestCode, extras);
