@@ -188,10 +188,16 @@ fn with_jni<T>(
 ) -> Result<T, VfsError> {
     // The cached class ref is passed as a `&GlobalRef`; each operation borrows
     // its `&JObject` view only for the duration of its JNI call.
-    let vm_guard = VM.lock().unwrap_or_else(|e| e.into_inner());
-    let vm = vm_guard
-        .as_ref()
-        .ok_or_else(|| VfsError::Unsupported("JNI VM is not attached".into()))?;
+    // Clone the JavaVM and drop the slot lock before running the operation:
+    // Java callbacks re-enter Rust (e.g. nativeAttach -> install_java_vm)
+    // and would deadlock on the non-reentrant VM mutex.
+    let vm = {
+        let vm_guard = VM.lock().unwrap_or_else(|e| e.into_inner());
+        vm_guard
+            .as_ref()
+            .ok_or_else(|| VfsError::Unsupported("JNI VM is not attached".into()))?
+            .clone()
+    };
     let class = SAF_BRIDGE_CLASS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -726,8 +732,16 @@ fn promote_raw_activity() -> Result<(), JniBridgeError> {
 fn with_jni_env<T>(
     operation: impl FnOnce(&mut JNIEnv<'_>) -> Result<T, JniBridgeError>,
 ) -> Result<T, JniBridgeError> {
-    let vm_guard = VM.lock().unwrap_or_else(|e| e.into_inner());
-    let vm = vm_guard.as_ref().ok_or(JniBridgeError::NotAttached)?;
+    // Clone the JavaVM and drop the slot lock before running the operation:
+    // SoveraBridge.init re-enters Rust through nativeAttach ->
+    // install_java_vm, which locks the VM slot again on this same thread.
+    let vm = {
+        let vm_guard = VM.lock().unwrap_or_else(|e| e.into_inner());
+        vm_guard
+            .as_ref()
+            .ok_or(JniBridgeError::NotAttached)?
+            .clone()
+    };
     match vm.get_env() {
         Ok(mut env) => operation(&mut env),
         Err(_) => {
