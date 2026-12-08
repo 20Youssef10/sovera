@@ -40,7 +40,7 @@ android {
     packagingOptions {
         // Required by the embedded-dex AccessKit bridge (ADR-0013/0016).
         dex {
-            isUseLegacyPackaging = false
+            useLegacyPackaging = false
         }
     }
 

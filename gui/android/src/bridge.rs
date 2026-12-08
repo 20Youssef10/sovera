@@ -38,7 +38,6 @@ pub(crate) enum UiCommand {
     /// A SAF root delivered by the Activity Result callback.
     SafRoot {
         uri: String,
-        target: String,
         caps: SafCaps,
         persistable: bool,
     },
@@ -61,14 +60,15 @@ pub(crate) struct FacadeState {
     /// Mirror of the delivered roots, used to rebuild after a grant is revoked.
     saf_roots: Mutex<BTreeSet<String>>,
     saf_caps: Mutex<SafCaps>,
-    tx: mpsc::Sender<UiCommand>,
+    /// Bounded: a JNI burst must never grow the queue without limit.
+    tx: mpsc::SyncSender<UiCommand>,
 }
 
 impl FacadeState {
     fn new(
         controller: Arc<Mutex<GuiApp>>,
         saf_jni: Arc<dyn SafJni>,
-        tx: mpsc::Sender<UiCommand>,
+        tx: mpsc::SyncSender<UiCommand>,
     ) -> Self {
         Self {
             controller,
@@ -83,8 +83,14 @@ impl FacadeState {
     }
 
     fn enqueue(&self, command: UiCommand) {
-        if let Err(error) = self.tx.send(command) {
-            eprintln!("sovera-gui-android: UI command queue closed: {error}");
+        match self.tx.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                eprintln!("sovera-gui-android: UI command queue full; dropping command");
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                eprintln!("sovera-gui-android: UI command queue closed");
+            }
         }
     }
 
@@ -169,7 +175,7 @@ pub(crate) fn install_activity_supplier() {
 pub(crate) fn install(
     controller: Arc<Mutex<GuiApp>>,
 ) -> Result<(Arc<FacadeState>, mpsc::Receiver<UiCommand>), String> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(256);
     let mut registry = BackendRegistry::new();
     let mount = register_android_saf(&mut registry, SafCaps::none())
         .map_err(|error| format!("register_android_saf: {error}"))?;
@@ -282,7 +288,6 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
         }
         UiCommand::SafRoot {
             uri,
-            target,
             caps: added,
             persistable,
         } => {
@@ -305,17 +310,21 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
 
             if persistable {
                 if let Some(backend) = state.backend() {
-                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        if let Err(error) = runtime.block_on(backend.persist_grant(&uri)) {
-                            eprintln!("sovera-gui-android: persist_grant failed: {error}");
+                    // Persisting a grant touches ContentResolver; keep it off
+                    // the 16 ms UI pump so a slow provider cannot stall a frame.
+                    std::thread::spawn(move || {
+                        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            if let Err(error) = runtime.block_on(backend.persist_grant(&uri)) {
+                                eprintln!("sovera-gui-android: persist_grant failed: {error}");
+                            }
                         }
-                    }
+                    });
                 }
             }
-            app.handle_action(GuiAction::Open(target));
+            // Navigation is already queued by `on_saf_result`; do not open twice.
         }
         UiCommand::SafPermissions(retained) => {
             if state.roots() == retained {
@@ -350,17 +359,18 @@ impl JniFacade for SoveraJniFacade {
     }
 
     fn on_saf_root(&self, root: SafRoot) {
-        let Ok(path) = VfsPath::try_saf(&root.uri) else {
+        // Validation only: navigation comes from `on_saf_result`, which the
+        // JNI agent delivers before this root-registration callback.
+        if VfsPath::try_saf(&root.uri).is_err() {
             eprintln!(
                 "sovera-gui-android: rejecting invalid SAF root '{}'",
                 root.uri
             );
             return;
-        };
+        }
         let (write, persist, list_tree) = root.capabilities();
         self.0.enqueue(UiCommand::SafRoot {
             uri: root.uri.trim_end_matches('/').to_owned(),
-            target: path.to_string(),
             caps: seams::saf_caps_from_flags(write, persist, list_tree),
             persistable: root.persistable,
         });
