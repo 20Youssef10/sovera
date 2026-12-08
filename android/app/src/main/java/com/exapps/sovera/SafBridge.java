@@ -113,18 +113,28 @@ public final class SafBridge {
         resultFragment = new ResultFragment();
         registry = new Registry(host);
         resultFragment.bind(registry);
-        host.getFragmentManager().beginTransaction()
-                .add(resultFragment, FRAGMENT_TAG).commitNow();
-
-        openLauncher = registry.register(KEY_OPEN,
-                new ActivityResultContracts.OpenDocument(),
-                lifecycle, uri -> deliver(REQ_OPEN_DOCUMENT, uri));
-        treeLauncher = registry.register(KEY_TREE,
-                new ActivityResultContracts.OpenDocumentTree(),
-                lifecycle, uri -> deliver(REQ_OPEN_TREE, uri));
-        createLauncher = registry.register(KEY_CREATE,
-                new ActivityResultContracts.CreateDocument("*/*"),
-                lifecycle, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
+        // init() runs on the android-activity native thread while the main
+        // thread is blocked in NativeActivity.onResumeNative waiting for
+        // the resume handshake. Fragment transactions, LifecycleRegistry
+        // state changes and commitNow() must therefore be posted to the UI
+        // thread instead of executed synchronously here (deadlock).
+        final BridgeLifecycleOwner owner = lifecycle;
+        final ResultFragment fragment = resultFragment;
+        final Registry reg = registry;
+        host.runOnUiThread(() -> {
+            owner.markResumed();
+            host.getFragmentManager().beginTransaction()
+                    .add(fragment, FRAGMENT_TAG).commit();
+            openLauncher = reg.register(KEY_OPEN,
+                    new ActivityResultContracts.OpenDocument(),
+                    owner, uri -> deliver(REQ_OPEN_DOCUMENT, uri));
+            treeLauncher = reg.register(KEY_TREE,
+                    new ActivityResultContracts.OpenDocumentTree(),
+                    owner, uri -> deliver(REQ_OPEN_TREE, uri));
+            createLauncher = reg.register(KEY_CREATE,
+                    new ActivityResultContracts.CreateDocument("*/*"),
+                    owner, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
+        });
         initialised = true;
         reconcilePermissions();
     }
@@ -231,11 +241,23 @@ public final class SafBridge {
         private final LifecycleRegistry registry = new LifecycleRegistry(this);
 
         BridgeLifecycleOwner() {
+            // State is advanced from markResumed() on the UI thread:
+            // LifecycleRegistry enforces main-thread access, and init()
+            // runs on the native thread during activity resume.
+        }
+
+        void markResumed() {
             registry.setCurrentState(Lifecycle.State.RESUMED);
         }
 
         void destroy() {
-            registry.setCurrentState(Lifecycle.State.DESTROYED);
+            Activity host = activity;
+            if (host != null) {
+                host.runOnUiThread(() ->
+                        registry.setCurrentState(Lifecycle.State.DESTROYED));
+            } else {
+                registry.setCurrentState(Lifecycle.State.DESTROYED);
+            }
         }
 
         @Override
