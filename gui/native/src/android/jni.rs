@@ -30,7 +30,7 @@ use sovera_vfs::{BackendRegistry, VfsError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-static VM: Mutex<Option<JavaVM>> = Mutex::new(None);
+static VM: Mutex<Option<Arc<JavaVM>>> = Mutex::new(None);
 static SAF_BRIDGE_CLASS: Mutex<Option<Arc<GlobalRef>>> = Mutex::new(None);
 static ACTIVITY: Mutex<Option<Arc<GlobalRef>>> = Mutex::new(None);
 
@@ -150,7 +150,10 @@ pub fn install_java_vm(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(
         .new_global_ref(activity)
         .map_err(|error| JniBridgeError::Jni(format!("Activity ref failed: {error}")))?;
 
-    let old_vm = VM.lock().unwrap_or_else(|e| e.into_inner()).replace(vm);
+    let old_vm = VM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(Arc::new(vm));
     let old_class = SAF_BRIDGE_CLASS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -721,7 +724,10 @@ fn promote_raw_activity() -> Result<(), JniBridgeError> {
             }
         };
         result?;
-        let previous = VM.lock().unwrap_or_else(|e| e.into_inner()).replace(vm);
+        let previous = VM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::new(vm));
         drop(previous);
         Ok(())
     } else {
