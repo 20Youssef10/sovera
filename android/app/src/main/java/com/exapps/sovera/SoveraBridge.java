@@ -15,6 +15,14 @@ import android.app.Activity;
  */
 public final class SoveraBridge {
 
+    static {
+        // Register libsovera_android with this class loader so ART's JNI
+        // symbol lookup finds the native methods below. NativeActivity
+        // loads the same library under the boot class loader, which does
+        // not associate it with the APK class loader.
+        System.loadLibrary("sovera_android");
+    }
+
     private static Activity activity;
     private static boolean attached;
 

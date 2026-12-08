@@ -49,6 +49,10 @@ import java.util.List;
  */
 public final class SafBridge {
 
+    static {
+        System.loadLibrary("sovera_android");
+    }
+
     static final int REQ_OPEN_DOCUMENT = 0x5A01;
     static final int REQ_OPEN_TREE = 0x5A02;
     static final int REQ_CREATE_DOCUMENT = 0x5A03;

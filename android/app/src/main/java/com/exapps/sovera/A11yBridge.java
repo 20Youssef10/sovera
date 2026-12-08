@@ -17,6 +17,10 @@ import android.view.accessibility.AccessibilityNodeInfo;
  */
 public final class A11yBridge {
 
+    static {
+        System.loadLibrary("sovera_android");
+    }
+
     private static boolean injected;
 
     private A11yBridge() {
