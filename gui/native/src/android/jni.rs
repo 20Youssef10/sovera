@@ -19,12 +19,12 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    facade, JniBridgeError, JniFacade, SafRequestKind, SafRoot, SAF_GRANT_READ, SAF_GRANT_WRITE,
+    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
 };
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
-use jni::sys::{jclass, jint};
 use jni::JNIEnv;
 use jni::JavaVM;
+use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
+use jni::sys::{jclass, jint};
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
 use std::sync::atomic::{AtomicUsize, Ordering};
