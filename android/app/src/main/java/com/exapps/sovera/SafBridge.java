@@ -6,21 +6,19 @@ package com.exapps.sovera;
 import android.app.Activity;
 import android.app.Fragment;
 import android.content.ContentResolver;
-import android.content.Context;
 import android.content.Intent;
 import android.content.UriPermission;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.DocumentsContract;
 
 import androidx.activity.ActivityResultRegistry;
-import androidx.activity.result.ActivityOptionsCompat;
+import androidx.core.app.ActivityOptionsCompat;
 import androidx.activity.result.ActivityResultCallback;
 import androidx.activity.result.ActivityResultContract;
 import androidx.activity.result.ActivityResultLauncher;
@@ -114,12 +112,15 @@ public final class SafBridge {
         host.getFragmentManager().beginTransaction()
                 .add(resultFragment, FRAGMENT_TAG).commitNow();
 
-        openLauncher = registry.register(KEY_OPEN, lifecycle, new OpenDocumentContract(),
-                uri -> deliver(REQ_OPEN_DOCUMENT, uri));
-        treeLauncher = registry.register(KEY_TREE, lifecycle, new OpenTreeContract(),
-                uri -> deliver(REQ_OPEN_TREE, uri));
-        createLauncher = registry.register(KEY_CREATE, lifecycle, new CreateDocumentContract(),
-                uri -> deliver(REQ_CREATE_DOCUMENT, uri));
+        openLauncher = registry.register(KEY_OPEN,
+                new ActivityResultContracts.OpenDocument(),
+                lifecycle, uri -> deliver(REQ_OPEN_DOCUMENT, uri));
+        treeLauncher = registry.register(KEY_TREE,
+                new ActivityResultContracts.OpenDocumentTree(),
+                lifecycle, uri -> deliver(REQ_OPEN_TREE, uri));
+        createLauncher = registry.register(KEY_CREATE,
+                new ActivityResultContracts.CreateDocument("*/*"),
+                lifecycle, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
         initialised = true;
         reconcilePermissions();
     }
@@ -176,27 +177,24 @@ public final class SafBridge {
         nativeOnSafPermissions(uris);
     }
 
+    /**
+     * Picker result entry point.
+     *
+     * <p>The stock AndroidX contracts already persist the Intent grant; here
+     * we additionally re-check the *live* permission and persist only those
+     * flags, then hand the URI and the exact bits to Rust. Their
+     * {@code parseResult} methods are final in androidx.activity 1.9.3, so the
+     * work belongs in this callback rather than in a contract subclass.
+     */
     private static void deliver(int requestCode, Uri uri) {
         if (uri == null || activity == null) {
             nativeOnSafResult(requestCode, Activity.RESULT_CANCELED, new String[0], new int[0]);
             return;
         }
-        // Grant bits travel with the URI so Rust can register root
-        // capabilities without guessing them.
-        nativeOnSafResult(requestCode, Activity.RESULT_OK,
-                new String[]{uri.toString()}, new int[]{grantedFlags(uri)});
-    }
-
-    private static void persistFromResult(int requestCode, Uri uri, Intent intent) {
-        if (uri == null || intent == null || activity == null) {
-            return;
-        }
-        // SAF-1: take only the flags actually held, never a grant inferred
-        // from the Intent alone.
-        int flags = grantedFlags(uri) & intent.getFlags()
-                & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        int flags = grantedFlags(uri);
         if (flags == 0) {
             nativeOnSafFailure(requestCode, "no live URI permission to persist");
+            nativeOnSafResult(requestCode, Activity.RESULT_CANCELED, new String[0], new int[0]);
             return;
         }
         try {
@@ -204,37 +202,8 @@ public final class SafBridge {
         } catch (SecurityException denied) {
             nativeOnSafFailure(requestCode, "persistable grant refused");
         }
-    }
-
-    static final class OpenDocumentContract extends ActivityResultContracts.OpenDocument {
-        @Override
-        public Uri parseResult(int resultCode, Intent intent) {
-            Uri uri = super.parseResult(resultCode, intent);
-            persistFromResult(REQ_OPEN_DOCUMENT, uri, intent);
-            return uri;
-        }
-    }
-
-    static final class OpenTreeContract extends ActivityResultContracts.OpenDocumentTree {
-        @Override
-        public Uri parseResult(int resultCode, Intent intent) {
-            Uri uri = super.parseResult(resultCode, intent);
-            persistFromResult(REQ_OPEN_TREE, uri, intent);
-            return uri;
-        }
-    }
-
-    static final class CreateDocumentContract extends ActivityResultContracts.CreateDocument {
-        CreateDocumentContract() {
-            super("*/*");
-        }
-
-        @Override
-        public Uri parseResult(int resultCode, Intent intent) {
-            Uri uri = super.parseResult(resultCode, intent);
-            persistFromResult(REQ_CREATE_DOCUMENT, uri, intent);
-            return uri;
-        }
+        nativeOnSafResult(requestCode, Activity.RESULT_OK,
+                new String[]{uri.toString()}, new int[]{flags});
     }
 
     /** Headless result sink: NativeActivity has no overridable onActivityResult. */
@@ -289,6 +258,18 @@ public final class SafBridge {
             Intent intent = contract.createIntent(host, input);
             Bundle extras = options == null ? null : options.toBundle();
             fragment.startActivityForResult(intent, requestCode, extras);
+        }
+
+        /**
+         * Typed convenience overload with the requested call-site order.
+         * AndroidX declares the lifecycle overload as
+         * {@code register(key, LifecycleOwner, contract, callback)}; this
+         * wrapper keeps the bridge call sites stable and delegates to it.
+         */
+        <I, O> ActivityResultLauncher<I> register(
+                String key, ActivityResultContract<I, O> contract,
+                LifecycleOwner owner, ActivityResultCallback<O> callback) {
+            return super.register(key, owner, contract, callback);
         }
     }
 
@@ -414,13 +395,8 @@ public final class SafBridge {
         if (granted == 0) {
             throw failure(ERR_PERMISSION_DENIED, "no live URI permission");
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            int status = activity.getContentResolver()
-                    .queryUriPermissionStatus(uri, Process.myUid());
-            if ((status & ContentResolver.PERMISSION_STATUS_GRANTED) == 0) {
-                throw failure(ERR_PERMISSION_DENIED, "URI permission is no longer granted");
-            }
-        }
+        // `checkUriPermission` in grantedFlags is the authoritative live
+        // check; no hidden queryUriPermissionStatus API is needed.
         try {
             activity.getContentResolver().takePersistableUriPermission(uri, granted);
         } catch (SecurityException denied) {

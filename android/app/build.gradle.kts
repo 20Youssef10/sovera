@@ -100,10 +100,10 @@ android {
 
 dependencies {
     // SafBridge.java uses ActivityResultRegistry / ActivityResultContracts /
-    // ActivityOptionsCompat (androidx.activity) and LifecycleOwner /
-    // LifecycleRegistry (androidx.lifecycle). Versions are pinned to the last
-    // stable releases verified compatible with compileSdk 35 and AGP 8.7:
-    // androidx.activity 1.9.3, androidx.lifecycle 2.8.7.
+    // ActivityOptionsCompat and LifecycleOwner / LifecycleRegistry. Versions
+    // are pinned to stable releases verified compatible with compileSdk 35
+    // and AGP 8.7.
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime:2.8.7")
+    implementation("androidx.core:core:1.13.1")
 }
