@@ -7,13 +7,17 @@
 //! native callback can fire, the a11y tree/intent seams must exist before the
 //! Java helper injects, and `SoveraBridge.init(Activity)` (typed seam
 //! [`seams::attach_java_bridge`]) runs only after all three are installed.
-//! Every callback is marshalled with `slint::invoke_from_event_loop`.
+//!
+//! `JniFacade: Send + Sync`, while Slint's generated window handle is not.
+//! Therefore the facade holds **only** plain, lock-protected data and an mpsc
+//! sender. The receiver lives on the UI thread in a Slint `Timer`, which drains
+//! [`UiCommand`] values and touches the window there. No JNI callback ever
+//! captures a Slint handle, and no `unsafe` is needed in this crate.
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
-use slint::ComponentHandle as _;
 use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
@@ -22,12 +26,31 @@ use sovera_gui_native::android::{
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
-use crate::{MobileWindow, mobile, seams};
+use crate::{mobile, seams};
 
-/// State shared by the installed JNI facade and the Slint UI thread.
-pub struct BridgeState {
+/// Pure-data work item sent from a JNI thread to the Slint UI thread.
+#[derive(Debug)]
+pub(crate) enum UiCommand {
+    /// Canonical AccessKit intent from the UI-thread tree source.
+    Intent(A11yIntent),
+    /// Wire-form action delivered by the JNI agent.
+    A11yAction(seams::A11yActionWire),
+    /// A SAF root delivered by the Activity Result callback.
+    SafRoot {
+        uri: String,
+        target: String,
+        caps: SafCaps,
+        persistable: bool,
+    },
+    /// Currently held SAF URIs after a permissions reconciliation.
+    SafPermissions(BTreeSet<String>),
+    /// Navigate to an already-validated path.
+    Open(String),
+}
+
+/// Send + Sync state behind [`SoveraJniFacade`]. No Slint types live here.
+pub(crate) struct FacadeState {
     pub(crate) controller: Arc<Mutex<GuiApp>>,
-    ui: Mutex<Weak<MobileWindow>>,
     tree: Mutex<A11yTree>,
     rows: Mutex<usize>,
     /// The JNI facade is reused across backend rebuilds; never cached per root.
@@ -38,30 +61,30 @@ pub struct BridgeState {
     /// Mirror of the delivered roots, used to rebuild after a grant is revoked.
     saf_roots: Mutex<BTreeSet<String>>,
     saf_caps: Mutex<SafCaps>,
+    tx: mpsc::Sender<UiCommand>,
 }
 
-impl BridgeState {
-    fn new(controller: Arc<Mutex<GuiApp>>, saf_jni: Arc<dyn SafJni>) -> Self {
+impl FacadeState {
+    fn new(
+        controller: Arc<Mutex<GuiApp>>,
+        saf_jni: Arc<dyn SafJni>,
+        tx: mpsc::Sender<UiCommand>,
+    ) -> Self {
         Self {
             controller,
-            ui: Mutex::new(Weak::new()),
             tree: Mutex::new(A11yTree::default()),
             rows: Mutex::new(0),
             saf_jni,
             saf: RwLock::new(None),
             saf_roots: Mutex::new(BTreeSet::new()),
             saf_caps: Mutex::new(SafCaps::none()),
+            tx,
         }
     }
 
-    /// Called once the mobile window exists, so callbacks can refresh it.
-    pub(crate) fn attach_ui(&self, ui: &MobileWindow) {
-        *self.ui.lock().unwrap_or_else(|error| error.into_inner()) = ui.as_weak();
-    }
-
-    fn refresh_ui(&self, app: &GuiApp) {
-        if let Some(ui) = self.ui.lock().ok().and_then(|weak| weak.upgrade()) {
-            let _ = mobile::refresh(&ui, app);
+    fn enqueue(&self, command: UiCommand) {
+        if let Err(error) = self.tx.send(command) {
+            eprintln!("sovera-gui-android: UI command queue closed: {error}");
         }
     }
 
@@ -142,14 +165,15 @@ pub(crate) fn install_activity_supplier() {
     let _ = seams::install_java_activity_supplier(std::sync::Arc::new(Supplier));
 }
 
-/// Installs all three bridges in the mandated order and attaches Java last.
-pub(crate) fn install(controller: Arc<Mutex<GuiApp>>) -> Result<Arc<BridgeState>, String> {
+/// Installs all bridges and returns the UI-thread command receiver.
+pub(crate) fn install(
+    controller: Arc<Mutex<GuiApp>>,
+) -> Result<(Arc<FacadeState>, mpsc::Receiver<UiCommand>), String> {
+    let (tx, rx) = mpsc::channel();
     let mut registry = BackendRegistry::new();
-    // The JNI agent's mount registers the `saf` scheme and hands us the same
-    // AndroidSafBridge facade used by all its other entry points.
     let mount = register_android_saf(&mut registry, SafCaps::none())
         .map_err(|error| format!("register_android_saf: {error}"))?;
-    let state = Arc::new(BridgeState::new(controller, mount.jni()));
+    let state = Arc::new(FacadeState::new(controller, mount.jni(), tx));
 
     // 1. Java -> Rust facade first, before any native callback can fire.
     set_facade(Arc::new(SoveraJniFacade(Arc::clone(&state))))
@@ -160,13 +184,11 @@ pub(crate) fn install(controller: Arc<Mutex<GuiApp>>) -> Result<Arc<BridgeState>
     let intent_state = Arc::clone(&state);
     configure_a11y(
         Arc::new(move || build_tree(&tree_state).map(|tree| tree.to_tree_update())),
-        Arc::new(move |intent| enqueue_intent(&intent_state, intent)),
+        Arc::new(move |intent| intent_state.enqueue(UiCommand::Intent(intent))),
     )
     .map_err(|error| format!("configure_a11y: {error}"))?;
 
-    // 3. The live backend is bridge-owned: `register_root`/`persist_grant` are
-    // inherent methods on SafBackend and its clones share the root allow-list.
-    // Capabilities start empty and are built from the first delivered SafRoot.
+    // 3. Live backend; capabilities start empty and come from the first root.
     let placeholder = SafBackend::new(Arc::clone(&state.saf_jni), SafCaps::none());
     if let Ok(mut slot) = state.saf.write() {
         *slot = Some(placeholder.clone());
@@ -178,107 +200,95 @@ pub(crate) fn install(controller: Arc<Mutex<GuiApp>>) -> Result<Arc<BridgeState>
     let _installed =
         seams::install_java_bridge_attacher(Arc::new(Attacher(Arc::new(JniBridgeAttacher))));
     let _attached = seams::attach_java_bridge();
-    Ok(state)
+    Ok((state, rx))
 }
 
 /// Lazily builds a canonical tree. Called by AccessKit on the UI thread only.
-fn build_tree(state: &BridgeState) -> Option<A11yTree> {
+fn build_tree(state: &FacadeState) -> Option<A11yTree> {
     let app = state.controller.lock().ok()?;
     let snapshot = app.a11y_snapshot();
     let entries = mobile::entries_for(&snapshot.root);
     let tree = tree_for_snapshot(&snapshot, &entries);
-    // Same lock order as `enqueue_intent` (tree then rows); guards are dropped
-    // at the end of each statement, so no nested locks are held.
+    // Same lock order as the command handlers (tree then rows); guards are
+    // dropped at the end of each statement, so no nested locks are held.
     *state.tree.lock().ok()? = tree.clone();
     *state.rows.lock().ok()? = entries.len();
     Some(tree)
 }
 
-/// Marshals a TalkBack intent to the UI thread and validates its node id.
-fn enqueue_intent(state: &Arc<BridgeState>, intent: A11yIntent) {
+/// Validates a canonical intent against the cached tree and current row count.
+fn action_for_intent(state: &FacadeState, intent: A11yIntent, root: &str) -> Option<GuiAction> {
     let node_id = seams::intent_node_id(intent);
-    let (label, row_count) = {
-        let Ok(tree) = state.tree.lock() else {
-            return;
-        };
-        let label = tree
-            .nodes
-            .iter()
-            .find(|node| node.id == node_id)
-            .map(|node| node.label.clone())
-            .unwrap_or_default();
-        (label, *state.rows.lock().unwrap_or_else(|e| e.into_inner()))
-    };
-
-    // Activate must open a resolvable path, not just the spoken row label.
+    let label = state
+        .tree
+        .lock()
+        .ok()?
+        .nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .map(|node| node.label.clone())
+        .unwrap_or_default();
+    let row_count = *state.rows.lock().ok()?;
     let label = if matches!(intent, A11yIntent::Activate(_)) {
-        let root = state
-            .controller
-            .lock()
-            .map(|app| app.snapshot_state().root)
-            .unwrap_or_default();
-        Path::new(&root).join(label).to_string_lossy().into_owned()
+        Path::new(root).join(label).to_string_lossy().into_owned()
     } else {
         label
     };
-
-    let Some(action) = seams::validated_a11y_action(intent, row_count, &label) else {
-        return;
-    };
-    let state = Arc::clone(state);
-    let _ = slint::invoke_from_event_loop(move || {
-        let Ok(mut app) = state.controller.lock() else {
-            return;
-        };
-        app.handle_action(action);
-        state.refresh_ui(&app);
-    });
+    seams::validated_a11y_action(intent, row_count, &label)
 }
 
-/// Java→Rust facade. Every method runs on a JNI thread and only enqueues work.
-struct SoveraJniFacade(Arc<BridgeState>);
+/// Validates a JNI wire action against the same canonical mapping.
+fn action_for_wire(
+    state: &FacadeState,
+    wire: seams::A11yActionWire,
+    root: &str,
+) -> Option<GuiAction> {
+    let label = state
+        .tree
+        .lock()
+        .ok()?
+        .nodes
+        .iter()
+        .find(|node| node.id == wire.node_id())
+        .map(|node| node.label.clone())
+        .unwrap_or_default();
+    let row_count = *state.rows.lock().ok()?;
+    let label = if matches!(
+        wire,
+        seams::A11yActionWire::Activate(_) | seams::A11yActionWire::Focus(_)
+    ) {
+        Path::new(root).join(label).to_string_lossy().into_owned()
+    } else {
+        label
+    };
+    seams::map_a11y_intent(wire, row_count, &label)
+}
 
-impl JniFacade for SoveraJniFacade {
-    fn on_saf_result(&self, _request: SafRequestKind, uris: &[String]) {
-        let Some(uri) = uris.first() else {
-            return;
-        };
-        // `try_saf` quarantines malformed URIs; `VfsPath::saf` would not.
-        let Ok(root) = VfsPath::try_saf(uri) else {
-            eprintln!("sovera-gui-android: rejecting invalid SAF root '{uri}'");
-            return;
-        };
-        let target = root.to_string();
-        let state = Arc::clone(&self.0);
-        let _ = slint::invoke_from_event_loop(move || {
-            let Ok(mut app) = state.controller.lock() else {
-                return;
-            };
-            app.handle_action(GuiAction::Open(target));
-            state.refresh_ui(&app);
-        });
-    }
-
-    fn on_saf_root(&self, root: SafRoot) {
-        let Ok(path) = VfsPath::try_saf(&root.uri) else {
-            eprintln!(
-                "sovera-gui-android: rejecting invalid SAF root '{}'",
-                root.uri
-            );
-            return;
-        };
-        let target = path.to_string();
-        let uri = root.uri.trim_end_matches('/').to_owned();
-        let (write, persist, list_tree) = root.capabilities();
-        let persistable = root.persistable;
-        let state = Arc::clone(&self.0);
-
-        let _ = slint::invoke_from_event_loop(move || {
-            let added = seams::saf_caps_from_flags(write, persist, list_tree);
+/// Applies one queued command. Called only on the Slint UI thread.
+pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCommand) {
+    match command {
+        UiCommand::Open(target) => app.handle_action(GuiAction::Open(target)),
+        UiCommand::Intent(intent) => {
+            let root = app.snapshot_state().root;
+            if let Some(action) = action_for_intent(state, intent, &root) {
+                app.handle_action(action);
+            }
+        }
+        UiCommand::A11yAction(wire) => {
+            let root = app.snapshot_state().root;
+            if let Some(action) = action_for_wire(state, wire, &root) {
+                app.handle_action(action);
+            }
+        }
+        UiCommand::SafRoot {
+            uri,
+            target,
+            caps: added,
+            persistable,
+        } => {
             let merged = seams::merge_saf_caps(state.caps(), added);
             let mut roots = state.roots();
             roots.insert(uri.clone());
-
             if merged != state.caps() || state.backend().is_none() {
                 state.rebuild_saf_backend(merged, &roots);
             } else if let Some(backend) = state.backend() {
@@ -305,42 +315,63 @@ impl JniFacade for SoveraJniFacade {
                     }
                 }
             }
-
-            let Ok(mut app) = state.controller.lock() else {
-                return;
-            };
             app.handle_action(GuiAction::Open(target));
-            state.refresh_ui(&app);
-        });
-    }
-
-    fn on_saf_permissions_changed(&self, uris: &[String]) {
-        let retained: BTreeSet<String> = uris
-            .iter()
-            .map(|uri| uri.trim_end_matches('/').to_owned())
-            .collect();
-        let state = Arc::clone(&self.0);
-        let _ = slint::invoke_from_event_loop(move || {
-            let current = state.roots();
-            if current == retained {
+        }
+        UiCommand::SafPermissions(retained) => {
+            if state.roots() == retained {
                 return;
             }
-            // Drop revoked roots by rebuilding: the backend has no unregister,
-            // and its clone shared with previews would otherwise keep the grant.
             let caps = state.caps();
             state.rebuild_saf_backend(caps, &retained);
-
-            let Ok(mut app) = state.controller.lock() else {
-                return;
-            };
             let root = app.snapshot_state().root;
             if root.starts_with(&VfsPath::saf("").to_string())
                 && !retained.iter().any(|uri| root.ends_with(uri))
             {
                 app.handle_action(GuiAction::Open(String::from("/")));
             }
-            state.refresh_ui(&app);
+        }
+    }
+}
+
+/// Java→Rust facade. Holds no Slint handle: every method only enqueues data.
+struct SoveraJniFacade(Arc<FacadeState>);
+
+impl JniFacade for SoveraJniFacade {
+    fn on_saf_result(&self, _request: SafRequestKind, uris: &[String]) {
+        let Some(uri) = uris.first() else {
+            return;
+        };
+        // `try_saf` quarantines malformed URIs; `VfsPath::saf` would not.
+        let Ok(root) = VfsPath::try_saf(uri) else {
+            eprintln!("sovera-gui-android: rejecting invalid SAF root '{uri}'");
+            return;
+        };
+        self.0.enqueue(UiCommand::Open(root.to_string()));
+    }
+
+    fn on_saf_root(&self, root: SafRoot) {
+        let Ok(path) = VfsPath::try_saf(&root.uri) else {
+            eprintln!(
+                "sovera-gui-android: rejecting invalid SAF root '{}'",
+                root.uri
+            );
+            return;
+        };
+        let (write, persist, list_tree) = root.capabilities();
+        self.0.enqueue(UiCommand::SafRoot {
+            uri: root.uri.trim_end_matches('/').to_owned(),
+            target: path.to_string(),
+            caps: seams::saf_caps_from_flags(write, persist, list_tree),
+            persistable: root.persistable,
         });
+    }
+
+    fn on_saf_permissions_changed(&self, uris: &[String]) {
+        let retained = uris
+            .iter()
+            .map(|uri| uri.trim_end_matches('/').to_owned())
+            .collect();
+        self.0.enqueue(UiCommand::SafPermissions(retained));
     }
 
     fn on_saf_failure(&self, request: SafRequestKind, message: &str) {
@@ -355,29 +386,7 @@ impl JniFacade for SoveraJniFacade {
             A11yAction::Select(id) => seams::A11yActionWire::Select(id),
             A11yAction::Dismiss(id) => seams::A11yActionWire::Dismiss(id),
         };
-        let state = Arc::clone(&self.0);
-        let _ = slint::invoke_from_event_loop(move || {
-            let row_count = *state.rows.lock().unwrap_or_else(|e| e.into_inner());
-            let label = state
-                .tree
-                .lock()
-                .ok()
-                .and_then(|tree| {
-                    tree.nodes
-                        .iter()
-                        .find(|node| node.id == wire.node_id())
-                        .map(|node| node.label.clone())
-                })
-                .unwrap_or_default();
-            let Some(action) = seams::map_a11y_intent(wire, row_count, &label) else {
-                return;
-            };
-            let Ok(mut app) = state.controller.lock() else {
-                return;
-            };
-            app.handle_action(action);
-            state.refresh_ui(&app);
-        });
+        self.0.enqueue(UiCommand::A11yAction(wire));
     }
 
     fn on_a11y_injected(&self, injected: bool) {

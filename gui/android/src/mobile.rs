@@ -67,11 +67,12 @@ pub fn run_mobile() -> Result<(), GuiError> {
 
     // M4-JNI: AccessKit root view hook + SAF host bridge are wired here, before
     // the Java helper is attached, by the canonical bridge installation.
+    // The receiver stays on this UI thread; JNI callbacks only enqueue commands.
     #[cfg(target_os = "android")]
-    let bridge = crate::bridge::install(Arc::clone(&controller))
+    let (bridge, commands) = crate::bridge::install(Arc::clone(&controller))
         .map_err(|message| GuiError::Io(std::io::Error::other(message)))?;
     #[cfg(target_os = "android")]
-    bridge.attach_ui(&ui);
+    let _command_pump = start_command_pump(&ui, Arc::clone(&controller), bridge, commands);
 
     {
         let guard = controller
@@ -83,6 +84,44 @@ pub fn run_mobile() -> Result<(), GuiError> {
 
     ui.run()?;
     Ok(())
+}
+
+/// Drains UI commands on the Slint event-loop thread.
+///
+/// The timer callback is created and consumed on this thread, so it may hold
+/// the non-Send window weak handle. The `Receiver` is not shared with JNI code.
+#[cfg(target_os = "android")]
+fn start_command_pump(
+    ui: &MobileWindow,
+    controller: Arc<Mutex<GuiApp>>,
+    bridge: Arc<crate::bridge::FacadeState>,
+    commands: std::sync::mpsc::Receiver<crate::bridge::UiCommand>,
+) -> slint::Timer {
+    use slint::{Timer, TimerMode};
+    use std::time::Duration;
+
+    let weak = ui.as_weak();
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let mut changed = false;
+        while let Ok(command) = commands.try_recv() {
+            let Ok(mut app) = controller.lock() else {
+                break;
+            };
+            crate::bridge::apply_command(&bridge, &mut app, command);
+            changed = true;
+        }
+        if changed {
+            if let Ok(app) = controller.lock() {
+                let _ = refresh(&ui, &app);
+            }
+        }
+    });
+    // The caller keeps this Timer alive until the event loop returns.
+    timer
 }
 
 pub(crate) fn refresh(ui: &MobileWindow, app: &GuiApp) -> Result<(), GuiError> {
@@ -159,7 +198,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             ui.set_active_tab(index);
             let tab = ui
                 .get_tabs()
-                .row_data(index.max(0))
+                .row_data(index.max(0) as usize)
                 .map(|value| value.to_string());
             let Ok(mut app) = controller.lock() else {
                 return;
