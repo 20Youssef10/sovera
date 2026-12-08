@@ -89,6 +89,13 @@ android {
         resValues = false
         viewBinding = false
     }
+
+    // SafBridge.java uses Java 16+ pattern-matching instanceof; AGP 8.7 still
+    // defaults to Java 8 source compatibility. JDK 17 is installed in CI.
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
 }
 
 dependencies {
