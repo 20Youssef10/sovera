@@ -8,6 +8,7 @@ set -euo pipefail
 apk=$(find android-apks -type f -name '*x86_64*.apk' | head -n1)
 test -n "$apk" || { echo "x86_64 APK not found"; exit 1; }
 adb install -r "$apk"
+adb logcat -c || true
 
 # Launcher component: com.exapps.sovera/android.app.NativeActivity
 # (plain framework NativeActivity; fully qualified, no leading dot).
@@ -19,6 +20,7 @@ if [ -z "$start_out" ]; then
 fi
 printf '%s\n' "$start_out"
 sleep 6
+adb logcat -d -v brief > sovera-logcat.txt || true
 
 adb shell screencap -p /sdcard/sovera-ui.png
 adb pull /sdcard/sovera-ui.png sovera-ui.png

@@ -572,6 +572,7 @@ jobs:
           path: |
             sovera-ui.png
             sovera-tree.xml
+            sovera-logcat.txt
             mobile-results.json
           if-no-files-found: warn
           retention-days: 14
