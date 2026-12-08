@@ -46,6 +46,24 @@ pub use jni::{
     set_java_activity, set_java_activity_from_ptr, set_java_vm_from_ptr,
 };
 
+/// Linker root for every Java-called JNI entry point.
+///
+/// A plain function returning the pointers can be optimized away under LTO
+/// when its result is only black-boxed, so this `#[used]` static references
+/// the symbols directly and prevents garbage collection from discarding
+/// them from the cdylib.
+#[cfg(target_os = "android")]
+#[used]
+pub static JNI_ENTRY_POINTS: [*const (); 7] = [
+    jni::Java_com_exapps_sovera_SoveraBridge_nativeAttach as *const (),
+    jni::Java_com_exapps_sovera_SoveraBridge_nativeDetach as *const (),
+    jni::Java_com_exapps_sovera_SafBridge_nativeOnSafResult as *const (),
+    jni::Java_com_exapps_sovera_SafBridge_nativeOnSafPermissions as *const (),
+    jni::Java_com_exapps_sovera_SafBridge_nativeOnSafFailure as *const (),
+    a11y::Java_com_exapps_sovera_A11yBridge_nativeInjectA11y as *const (),
+    a11y::Java_com_exapps_sovera_A11yBridge_nativeReleaseA11y as *const (),
+];
+
 /// Pointers to every Java-called JNI entry point.
 ///
 /// The Android shell references this function at start-up so the linker
