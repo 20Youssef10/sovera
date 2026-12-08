@@ -122,9 +122,8 @@ public final class SafBridge {
         final ResultFragment fragment = resultFragment;
         final Registry reg = registry;
         host.runOnUiThread(() -> {
-            ((BridgeLifecycleOwner) owner).markResumed();
-            host.getFragmentManager().beginTransaction()
-                    .add(fragment, FRAGMENT_TAG).commit();
+            // Register launchers before STARTED (AndroidX requirement),
+            // then advance the lifecycle and attach the result fragment.
             openLauncher = reg.register(KEY_OPEN,
                     new ActivityResultContracts.OpenDocument(),
                     owner, uri -> deliver(REQ_OPEN_DOCUMENT, uri));
@@ -134,6 +133,9 @@ public final class SafBridge {
             createLauncher = reg.register(KEY_CREATE,
                     new ActivityResultContracts.CreateDocument("*/*"),
                     owner, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
+            ((BridgeLifecycleOwner) owner).markResumed();
+            host.getFragmentManager().beginTransaction()
+                    .add(fragment, FRAGMENT_TAG).commit();
         });
         initialised = true;
         reconcilePermissions();
