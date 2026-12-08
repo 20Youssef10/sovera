@@ -27,11 +27,6 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = workspaceVersion()
-
-        // cargo-ndk emits exactly these three ABIs into src/main/jniLibs.
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
     }
 
     splits {
