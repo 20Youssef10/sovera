@@ -4,6 +4,11 @@ plugins {
     id("com.android.application")
 }
 
+repositories {
+    google()
+    mavenCentral()
+}
+
 /// Reads the single source of truth from the workspace manifest (ADR-0016 D7).
 fun workspaceVersion(): String {
     val manifest = file("${rootProject.projectDir.parentFile}/Cargo.toml")
