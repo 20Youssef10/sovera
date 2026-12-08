@@ -118,11 +118,11 @@ public final class SafBridge {
         // the resume handshake. Fragment transactions, LifecycleRegistry
         // state changes and commitNow() must therefore be posted to the UI
         // thread instead of executed synchronously here (deadlock).
-        final BridgeLifecycleOwner owner = lifecycle;
+        final LifecycleOwner owner = lifecycle;
         final ResultFragment fragment = resultFragment;
         final Registry reg = registry;
         host.runOnUiThread(() -> {
-            owner.markResumed();
+            ((BridgeLifecycleOwner) owner).markResumed();
             host.getFragmentManager().beginTransaction()
                     .add(fragment, FRAGMENT_TAG).commit();
             openLauncher = reg.register(KEY_OPEN,
