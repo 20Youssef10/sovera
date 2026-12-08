@@ -17,10 +17,10 @@ import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.DocumentsContract;
 
-import androidx.activity.ActivityResultRegistry;
+import androidx.activity.result.ActivityResultRegistry;
 import androidx.core.app.ActivityOptionsCompat;
 import androidx.activity.result.ActivityResultCallback;
-import androidx.activity.result.ActivityResultContract;
+import androidx.activity.result.contract.ActivityResultContract;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.lifecycle.Lifecycle;
