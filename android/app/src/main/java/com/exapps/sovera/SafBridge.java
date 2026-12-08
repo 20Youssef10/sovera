@@ -412,6 +412,8 @@ public final class SafBridge {
             if (!DocumentsContract.deleteDocument(activity.getContentResolver(), uri)) {
                 throw failure(ERR_IO, "provider refused delete");
             }
+        } catch (java.io.FileNotFoundException missing) {
+            throw failure(ERR_NOT_FOUND, "document not found during delete");
         } catch (SecurityException denied) {
             throw failure(ERR_PERMISSION_DENIED, "grant expired during delete");
         }
@@ -436,6 +438,8 @@ public final class SafBridge {
                 throw failure(ERR_IO, "provider refused create");
             }
             return created.toString();
+        } catch (java.io.FileNotFoundException missing) {
+            throw failure(ERR_NOT_FOUND, "parent document not found during create");
         } catch (SecurityException denied) {
             throw failure(ERR_PERMISSION_DENIED, "grant expired during create");
         }
@@ -451,6 +455,8 @@ public final class SafBridge {
                 throw failure(ERR_IO, "provider refused rename");
             }
             return renamed.toString();
+        } catch (java.io.FileNotFoundException missing) {
+            throw failure(ERR_NOT_FOUND, "document not found during rename");
         } catch (SecurityException denied) {
             throw failure(ERR_PERMISSION_DENIED, "grant expired during rename");
         }
