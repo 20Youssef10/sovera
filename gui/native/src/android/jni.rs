@@ -23,7 +23,7 @@ use super::contract::{
 };
 use jni::JNIEnv;
 use jni::JavaVM;
-use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JThrowable};
+use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
@@ -59,15 +59,90 @@ pub(crate) fn env_from_raw<'local>(
         .map_err(|error| JniBridgeError::Jni(format!("invalid JNI environment: {error}")))
 }
 
+/// Loads an application class through the Activity's class loader.
+///
+/// `JNIEnv::find_class` on a thread attached from native code resolves
+/// against the system class loader, so application classes are not found
+/// there. Loading through `Activity.getClassLoader().loadClass(...)` uses
+/// the APK class loader regardless of the calling thread. Any pending Java
+/// exception is cleared before returning an error so returning to Java or
+/// detaching the thread cannot abort the process in ART.
+fn load_app_class<'local>(
+    env: &mut JNIEnv<'local>,
+    activity: &JObject<'_>,
+    class_name: &str,
+) -> Result<JClass<'local>, JniBridgeError> {
+    let loader = match env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+    {
+        Ok(value) => match value.l() {
+            Ok(object) => object,
+            Err(error) => {
+                let _ = env.exception_clear();
+                return Err(JniBridgeError::Jni(format!(
+                    "Activity.getClassLoader result for {class_name}: {error}"
+                )));
+            }
+        },
+        Err(error) => {
+            let _ = env.exception_clear();
+            return Err(JniBridgeError::Jni(format!(
+                "Activity.getClassLoader for {class_name}: {error}"
+            )));
+        }
+    };
+    if loader.is_null() {
+        return Err(JniBridgeError::Jni(format!(
+            "Activity class loader is null for {class_name}"
+        )));
+    }
+
+    let jni_name = match env.new_string(class_name) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.exception_clear();
+            return Err(JniBridgeError::Jni(format!(
+                "allocate class name {class_name}: {error}"
+            )));
+        }
+    };
+    let class_value = match env.call_method(
+        &loader,
+        "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        &[(&jni_name).into()],
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.exception_clear();
+            return Err(JniBridgeError::Jni(format!(
+                "loadClass {class_name}: {error}"
+            )));
+        }
+    };
+    let class_object = match class_value.l() {
+        Ok(object) => object,
+        Err(error) => {
+            let _ = env.exception_clear();
+            return Err(JniBridgeError::Jni(format!(
+                "loadClass result {class_name}: {error}"
+            )));
+        }
+    };
+    if class_object.is_null() {
+        return Err(JniBridgeError::Jni(format!(
+            "loadClass {class_name} returned null"
+        )));
+    }
+    Ok(JClass::from(class_object))
+}
+
 /// Caches the `JavaVM`, a class ref for `SafBridge` and an Activity ref.
 /// Replacement is allowed so `SoveraBridge.init` can run again after detach.
 pub fn install_java_vm(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(), JniBridgeError> {
     let vm = env
         .get_java_vm()
         .map_err(|error| JniBridgeError::Jni(format!("getJavaVM failed: {error}")))?;
-    let class = env
-        .find_class("com/exapps/sovera/SafBridge")
-        .map_err(|error| JniBridgeError::Jni(format!("SafBridge class not found: {error}")))?;
+    let class = load_app_class(env, activity, "com.exapps.sovera.SafBridge")?;
     let class_ref = env
         .new_global_ref(class)
         .map_err(|error| JniBridgeError::Jni(format!("SafBridge class ref failed: {error}")))?;
@@ -669,9 +744,7 @@ pub fn attach_java_bridge() -> Result<(), JniBridgeError> {
         .clone()
         .ok_or(JniBridgeError::NotAttached)?;
     with_jni_env(|env| {
-        let class = env
-            .find_class("com/exapps/sovera/SoveraBridge")
-            .map_err(|error| JniBridgeError::Jni(format!("SoveraBridge class: {error}")))?;
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
         match env.call_static_method(
             class,
             "init",
@@ -689,10 +762,13 @@ pub fn attach_java_bridge() -> Result<(), JniBridgeError> {
 
 /// Calls `SoveraBridge.dispose()` → `nativeDetach()` through JNI.
 pub fn dispose_java_bridge() -> Result<(), JniBridgeError> {
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
     with_jni_env(|env| {
-        let class = env
-            .find_class("com/exapps/sovera/SoveraBridge")
-            .map_err(|error| JniBridgeError::Jni(format!("SoveraBridge class: {error}")))?;
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
         match env.call_static_method(class, "dispose", "()V", &[]) {
             Ok(_) => Ok(()),
             Err(_) => {
@@ -705,10 +781,13 @@ pub fn dispose_java_bridge() -> Result<(), JniBridgeError> {
 
 /// Calls `SafBridge.reconcilePermissions()` for the on-resume path.
 pub fn reconcile_saf_permissions() -> Result<(), JniBridgeError> {
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
     with_jni_env(|env| {
-        let class = env
-            .find_class("com/exapps/sovera/SafBridge")
-            .map_err(|error| JniBridgeError::Jni(format!("SafBridge class: {error}")))?;
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SafBridge")?;
         match env.call_static_method(class, "reconcilePermissions", "()V", &[]) {
             Ok(_) => Ok(()),
             Err(_) => {
