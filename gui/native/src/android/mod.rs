@@ -46,6 +46,24 @@ pub use jni::{
     set_java_activity, set_java_activity_from_ptr, set_java_vm_from_ptr,
 };
 
+/// Pointers to every Java-called JNI entry point.
+///
+/// The Android shell references this function at start-up so the linker
+/// retains the `#[unsafe(no_mangle)]` exports in the cdylib instead of
+/// garbage-collecting them as unreferenced dependency code.
+#[cfg(target_os = "android")]
+pub fn jni_entry_points() -> [*const (); 7] {
+    [
+        jni::Java_com_exapps_sovera_SoveraBridge_nativeAttach as *const (),
+        jni::Java_com_exapps_sovera_SoveraBridge_nativeDetach as *const (),
+        jni::Java_com_exapps_sovera_SafBridge_nativeOnSafResult as *const (),
+        jni::Java_com_exapps_sovera_SafBridge_nativeOnSafPermissions as *const (),
+        jni::Java_com_exapps_sovera_SafBridge_nativeOnSafFailure as *const (),
+        a11y::Java_com_exapps_sovera_A11yBridge_nativeInjectA11y as *const (),
+        a11y::Java_com_exapps_sovera_A11yBridge_nativeReleaseA11y as *const (),
+    ]
+}
+
 /// Which bridge implementation a build contains.
 ///
 /// Exposed so `gui/android` can assert at start-up that it is running against

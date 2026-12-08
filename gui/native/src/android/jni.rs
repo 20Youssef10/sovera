@@ -220,23 +220,33 @@ fn pending_exception(env: &mut JNIEnv<'_>, operation: &str) -> VfsError {
     if throwable.is_null() {
         return VfsError::Io(format!("{operation}: Java exception"));
     }
-    let kind = if env
-        .is_instance_of(&throwable, "java/lang/SecurityException")
-        .unwrap_or(false)
-    {
-        VfsError::PermissionDenied(format!("{operation}: SecurityException"))
-    } else if env
-        .is_instance_of(&throwable, "com/exapps/sovera/SafBridge$NotFoundException")
-        .unwrap_or(false)
-    {
-        VfsError::NotFound(format!("{operation}: document not found"))
-    } else if env
-        .is_instance_of(&throwable, "java/lang/UnsupportedOperationException")
-        .unwrap_or(false)
-    {
-        VfsError::Unsupported(format!("{operation}: provider lacks support"))
-    } else {
-        VfsError::Io(format!("{operation}: Java exception"))
+    // Match by class name instead of `is_instance_of` descriptor lookups:
+    // resolving application classes by name from a native thread uses the
+    // system class loader, fails, and would leave a second pending
+    // exception behind (which aborts the process in ART).
+    let class_name = env.get_object_class(&throwable).ok().and_then(|class| {
+        let value = env
+            .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+            .ok()?;
+        let object = value.l().ok()?;
+        let string = JString::from(object);
+        let text = env.get_string(&string).ok()?;
+        Some(String::from(text))
+    });
+    // The probes above may have touched the JVM; never return to Java or
+    // detach with an exception still pending.
+    let _ = env.exception_clear();
+    let kind = match class_name.as_deref() {
+        Some("java.lang.SecurityException") => {
+            VfsError::PermissionDenied(format!("{operation}: SecurityException"))
+        }
+        Some("com.exapps.sovera.SafBridge$NotFoundException") => {
+            VfsError::NotFound(format!("{operation}: document not found"))
+        }
+        Some("java.lang.UnsupportedOperationException") => {
+            VfsError::Unsupported(format!("{operation}: provider lacks support"))
+        }
+        _ => VfsError::Io(format!("{operation}: Java exception")),
     };
     let _ = env.delete_local_ref(JObject::from(throwable));
     kind

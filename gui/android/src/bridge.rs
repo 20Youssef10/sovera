@@ -22,7 +22,7 @@ use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot, configure_a11y,
-    register_android_saf, set_facade,
+    jni_entry_points, register_android_saf, set_facade,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -175,6 +175,9 @@ pub(crate) fn install_activity_supplier() {
 pub(crate) fn install(
     controller: Arc<Mutex<GuiApp>>,
 ) -> Result<(Arc<FacadeState>, mpsc::Receiver<UiCommand>), String> {
+    // Retain every Java-called JNI export in the cdylib (see
+    // `sovera_gui_native::android::jni_entry_points`).
+    std::hint::black_box(jni_entry_points());
     let (tx, rx) = mpsc::sync_channel(256);
     let mut registry = BackendRegistry::new();
     let mount = register_android_saf(&mut registry, SafCaps::none())
