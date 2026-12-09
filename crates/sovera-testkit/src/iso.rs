@@ -97,7 +97,8 @@ pub fn build_minimal_iso(entries: &[(&str, &[u8])]) -> Vec<u8> {
     }
     // File extents follow, in the same breadth-first directory order.
     for &dir in &directories {
-        for &child in &nodes[dir].children {
+        let children = nodes[dir].children.clone();
+        for child in children {
             if !nodes[child].is_dir {
                 nodes[child].extent_sector = cursor;
                 cursor += sector_count(nodes[child].data.len());
@@ -172,7 +173,7 @@ fn emit_dir(nodes: &[Node], dir: usize) -> Vec<u8> {
     let parent = &nodes[parent_index];
 
     let mut out: Vec<u8> = Vec::new();
-    let mut push = |out: &mut Vec<u8>, record: &[u8]| {
+    let push = |out: &mut Vec<u8>, record: &[u8]| {
         let offset_in_sector = out.len() % SECTOR;
         if offset_in_sector + record.len() > SECTOR {
             out.resize(out.len() + (SECTOR - offset_in_sector), 0);

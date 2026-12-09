@@ -76,6 +76,7 @@ impl ArchiveBackend {
         removals: &HashSet<String>,
     ) -> Result<(), VfsError> {
         let mount = Arc::clone(&self.mount);
+        let removals = removals.clone();
         let index = tokio::task::spawn_blocking(move || repack(&mount, upserts, &removals))
             .await
             .map_err(|error| VfsError::Io(format!("repack task failed: {error}")))?
@@ -88,6 +89,7 @@ impl ArchiveBackend {
     async fn read_entry_bytes(&self, entry: &ArchiveEntry) -> Result<Vec<u8>, VfsError> {
         let entry = entry.clone();
         let expected = entry.size;
+        let inner_name = entry.inner.clone();
         let source = self.mount.source_path().to_path_buf();
         let format = self.mount.format();
         let bytes =
@@ -97,8 +99,7 @@ impl ArchiveBackend {
                 .map_err(VfsError::from)?;
         if bytes.len() as u64 != expected {
             return Err(VfsError::Io(format!(
-                "{}: entry size mismatch (indexed {expected}, read {})",
-                entry.inner,
+                "{inner_name}: entry size mismatch (indexed {expected}, read {})",
                 bytes.len()
             )));
         }
@@ -375,7 +376,9 @@ impl VfsBackend for ArchiveBackend {
             }
         }
         let bytes = self.read_entry_bytes(entry).await?;
-        Ok(Box::new(tokio::io::Cursor::new(bytes)))
+        // std::io::Cursor<Vec<u8>> implements tokio's AsyncRead under the
+        // workspace tokio `io-util` feature.
+        Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
     async fn open_write(

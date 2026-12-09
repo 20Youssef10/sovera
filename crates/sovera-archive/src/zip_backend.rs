@@ -62,7 +62,7 @@ impl FormatDriver for ZipDriver {
         for i in 0..archive.len() {
             limits.check_entry_count(i + 1)?;
             let entry = {
-                let mut file = archive.by_index(i)?;
+                let file = archive.by_index(i)?;
                 if file.encrypted() {
                     return Err(ArchiveError::Encrypted);
                 }

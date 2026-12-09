@@ -177,7 +177,8 @@ impl<R: Read> Read for CountingReader<R> {
         }
         let remaining = self.expected - self.seen;
         let cap = usize::try_from(remaining).unwrap_or(usize::MAX);
-        let n = self.inner.read(&mut buf[..buf.len().min(cap)])?;
+        let cap = buf.len().min(cap);
+        let n = self.inner.read(&mut buf[..cap])?;
         self.seen += n as u64;
         Ok(n)
     }

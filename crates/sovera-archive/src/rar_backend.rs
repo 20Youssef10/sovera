@@ -10,10 +10,7 @@
 //! `open_for_listing` and reading re-opens with `open_for_processing`,
 //! skipping entries until the requested one is reached.
 
-use std::path::Path;
-
 use crate::guard::Limits;
-use crate::index::ArchiveIndex;
 use crate::{ArchiveError, ArchiveFormat, FormatDriver};
 
 #[cfg(feature = "rar")]

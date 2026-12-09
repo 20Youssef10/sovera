@@ -105,9 +105,26 @@ impl ArchiveMount {
 }
 
 /// Registry of live archive mounts, keyed by mount id.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ArchiveRegistry {
     mounts: Arc<Mutex<HashMap<String, Arc<ArchiveMount>>>>,
+}
+
+impl std::fmt::Debug for ArchiveRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut oids: Vec<&str> = self
+            .mounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .map(String::as_str)
+            .collect();
+        oids.sort_unstable();
+        formatter
+            .debug_struct("ArchiveRegistry")
+            .field("oids", &oids)
+            .finish()
+    }
 }
 
 impl ArchiveRegistry {
@@ -236,7 +253,7 @@ impl ArchiveRegistry {
 
     fn register(&self, mount: Arc<ArchiveMount>) -> Arc<ArchiveMount> {
         let mut mounts = self.lock();
-        mounts.entry(mount.oid.clone()).or_insert(mount)
+        Arc::clone(mounts.entry(mount.oid.clone()).or_insert(mount))
     }
 }
 

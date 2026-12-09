@@ -138,7 +138,11 @@ impl FormatDriver for SevenZDriver {
                     .map_err(map_error)?;
             }
         }
-        writer.finish().map_err(map_error)?;
+        // SevenZWriter::finish returns the underlying writer and reports
+        // failures as io::Error, not sevenz_rust::Error.
+        writer
+            .finish()
+            .map_err(|error| ArchiveError::Io(error.to_string()))?;
         Ok(())
     }
 }
