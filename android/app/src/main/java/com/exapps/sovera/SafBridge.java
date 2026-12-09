@@ -135,7 +135,7 @@ public final class SafBridge {
                     owner, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
             ((BridgeLifecycleOwner) owner).markResumed();
             host.getFragmentManager().beginTransaction()
-                    .add(fragment, FRAGMENT_TAG).commit();
+                    .add(fragment, FRAGMENT_TAG).commitAllowingStateLoss();
         });
         initialised = true;
         reconcilePermissions();
