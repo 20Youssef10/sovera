@@ -380,10 +380,10 @@ impl AsyncWrite for PendingWrite {
         if this.committed {
             return Poll::Ready(Ok(()));
         }
-        if let Some(file) = this.file.as_mut() {
-            if let Err(error) = file.flush() {
-                return Poll::Ready(Err(error));
-            }
+        if let Some(file) = this.file.as_mut()
+            && let Err(error) = file.flush()
+        {
+            return Poll::Ready(Err(error));
         }
         this.committed = true;
         // commit() syncs and synchronously closes the journal writer before
