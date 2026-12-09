@@ -2,7 +2,7 @@
 
 Status: **review record for M6 sign-off** | 2026-12 | Normative basis:
 [`ADR-0018` D1A/D2/D4](adr/ADR-0018-m6-hardening.md); baseline:
-[doc 10 §2/§8](../sovera-docs/docs/10-security.md) and the M4 review in
+doc 10 §2/§8 (local research suite) and the M4 review in
 [`m4-security.md`](m4-security.md). This document covers only what
 changed or is newly exposed in M5→M6. "Where enforced" names the file or
 test that must carry the control at review; **B-pending** rows are

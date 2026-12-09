@@ -1,7 +1,7 @@
 # M6 accessibility — evidence matrix
 
 Status: **evidence record for M6 sign-off** | 2026-12 | Baseline:
-[doc 11 (accessibility spec)](../sovera-docs/docs/11-accessibility.md),
+doc 11 (accessibility spec, local research suite),
 [`ADR-0013`](adr/ADR-0013-mobile-screen-reader-bridge.md) (screen-reader
 bridge), [`ADR-0016`](adr/ADR-0016-android-m4-architecture.md) (Android
 contract), and the M4 acceptance checklist in

@@ -2,7 +2,7 @@
 
 Status: **M6 evidence record** | 2026-12 | Normative basis:
 [ADR-0018 D1A/D4](adr/ADR-0018-m6-hardening.md); targets from
-[doc 12 §2](../sovera-docs/docs/12-performance.md). This page maps every
+doc 12 §2 (local research suite). This page maps every
 Tier-1 budget to its spec target, the CI evidence M6 actually collects,
 and what remains owed on reference hardware.
 

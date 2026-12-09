@@ -12,7 +12,10 @@
 
 Unicode true
 RequestExecutionLevel user
-SetShellVarContext current
+
+Function .onInit
+  SetShellVarContext current
+FunctionEnd
 
 !ifndef VERSION
   !define VERSION "0.1.0"

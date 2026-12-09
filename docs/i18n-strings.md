@@ -16,6 +16,12 @@ label values are unchanged.
 - **2026-12-09 — Rust-face baseline counts recorded** (appendix), taken after the
   M6-C Rust edits (`src/i18n.rs` included in the `gui/app/src` count) using
   `check_string_freeze.py --print-counts`.
+- **2026-12-09 — break-glass: `crates/sovera-term/src` 813 → 868.** The
+  post-M5 registry transport work (workstream B) and its CLI wiring added
+  the `ext registry install` command surface (index/package fetch errors,
+  prompts, JSON fields) after the initial freeze was recorded. Counted
+  with `check_string_freeze.py --print-counts`; appendix updated to match.
+  No GUI Slint strings were added by this change.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -122,6 +128,6 @@ fails if a count *increases* without a break-glass entry above.
 
 | directory | frozen literal count |
 |---|---|
-| crates/sovera-term/src | 813 |
+| crates/sovera-term/src | 868 |
 | crates/sovera-tui/src | 222 |
 | gui/app/src | 279 |
