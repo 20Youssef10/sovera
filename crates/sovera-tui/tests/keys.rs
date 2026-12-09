@@ -13,7 +13,10 @@ mod support;
 
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
-use sovera_tui::{AppState, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome, render_state};
+use sovera_tui::{
+    AppState, DialogKind, ExtAction, ExtStatus, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome,
+    render_state,
+};
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 use support::{FixtureDir, flatten, press};
@@ -180,6 +183,100 @@ fn picker_escape_cancels() {
         app.handle_key(press(KeyCode::Esc)).unwrap(),
         TuiOutcome::Cancelled
     ));
+}
+
+fn fake_extensions() -> Vec<ExtStatus> {
+    vec![
+        ExtStatus {
+            id: "dev.example.alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            version: "0.1.0".to_owned(),
+            tier: sovera_ext::ExtensionTier::Script,
+            enabled: true,
+            needs_regrant: false,
+            capabilities: vec![sovera_ext::Capability::FsRead(
+                "sovera://local/**".to_owned(),
+            )],
+        },
+        ExtStatus {
+            id: "dev.example.beta".to_owned(),
+            name: "Beta".to_owned(),
+            version: "1.2.0".to_owned(),
+            tier: sovera_ext::ExtensionTier::Wasm,
+            enabled: false,
+            needs_regrant: true,
+            capabilities: Vec::new(),
+        },
+    ]
+}
+
+/// Types `:extensions` into the command bar and runs it.
+fn open_extensions_via_command(app: &mut TuiApp) {
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for character in "extensions".chars() {
+        app.handle_key(press(KeyCode::Char(character))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+}
+
+#[test]
+fn colon_extensions_opens_panel_and_space_toggles_selected_row() {
+    let (_directory, root) = fixture_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.set_extensions(fake_extensions());
+
+    open_extensions_via_command(&mut app);
+    assert_eq!(app.state().dialog(), Some(&DialogKind::Extensions));
+    assert_eq!(
+        app.state().selected_extension().map(|ext| ext.id.as_str()),
+        Some("dev.example.alpha")
+    );
+
+    // `j` moves to the disabled Beta row; space enables it in the snapshot
+    // and queues the matching action for the embedding face.
+    app.handle_key(press(KeyCode::Char('j'))).unwrap();
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+
+    let beta = &app.extensions()[1];
+    assert!(
+        beta.enabled,
+        "space must flip the highlighted row: {beta:?}"
+    );
+    assert!(
+        beta.needs_regrant,
+        "toggling must not clear the regrant flag"
+    );
+    assert_eq!(
+        app.drain_ext_actions(),
+        vec![ExtAction::Enable("dev.example.beta".to_owned())]
+    );
+    assert!(app.state().status().contains("dev.example.beta"));
+
+    // Toggling again disables it; the queue drains in key order.
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    assert!(!app.extensions()[1].enabled);
+    assert_eq!(
+        app.drain_ext_actions(),
+        vec![ExtAction::Disable("dev.example.beta".to_owned())]
+    );
+}
+
+#[test]
+fn extensions_panel_x_removes_row_and_queues_remove_action() {
+    let (_directory, root) = fixture_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.set_extensions(fake_extensions());
+    open_extensions_via_command(&mut app);
+
+    app.handle_key(press(KeyCode::Char('x'))).unwrap();
+
+    assert_eq!(app.extensions().len(), 1);
+    assert_eq!(app.extensions()[0].id, "dev.example.beta");
+    assert_eq!(app.state().extensions_selected, 0);
+    assert_eq!(
+        app.drain_ext_actions(),
+        vec![ExtAction::Remove("dev.example.alpha".to_owned())]
+    );
 }
 
 #[test]

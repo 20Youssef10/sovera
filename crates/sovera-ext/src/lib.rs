@@ -1,21 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SOVERA contributors
 
-//! Extension manifest model for SOVERA.
+//! Extension manifest model and host for SOVERA (ADR-0017).
 //!
-//! At M0 this crate only parses `sovera.toml` manifests and validates the
-//! extension identifier. The grant gateway, the Lua/JS hosts and the stdio
-//! client for the W-tier companion process land in later milestones
-//! (docs/04-architecture.md, docs/09-extensions.md).
+//! This crate parses `sovera.toml` manifests and validates the extension
+//! identifier, and (since M5) hosts extensions: the [`CapabilityGateway`]
+//! is the sole authority path for host calls, the Lua host (`LuaHost`,
+//! with the default `lua` feature) runs sandboxed Lua scripts through
+//! it, [`WasmClient`] talks to the out-of-process `sovera-extwasm`
+//! companion over the length-framed [`protocol`], and
+//! [`ExtensionManager`] owns the installed-extension lifecycle. JS and
+//! native tiers parse and register but refuse to load in this build
+//! (see [`ExtensionManager::check_loadable`]).
+//!
+//! # Features
+//!
+//! - `lua` (**default-on**): the sandboxed Lua host (`LuaHost` module).
+//!   Faces (CLI/TUI/GUI) should use the default features.
+//! - `--no-default-features`: everything except the Lua host, and no
+//!   `mlua` dependency at all. The `sovera-extwasm` companion uses
+//!   `default-features = false` so Lua never links into the companion
+//!   binary (ADR-0012); the GUI also builds it that way today.
 
 #![forbid(unsafe_code)]
+
+pub mod gateway;
+#[cfg(feature = "lua")]
+pub mod lua;
+pub mod manager;
+pub mod protocol;
+pub mod registry;
+pub mod wasm_client;
+
+pub use gateway::CapabilityGateway;
+#[cfg(feature = "lua")]
+pub use lua::LuaHost;
+pub use manager::{ExtError, ExtStatus, ExtensionHooks, ExtensionManager};
+pub use protocol::{MAX_FRAME_BYTES, Request, Response};
+pub use registry::{
+    PRODUCTION_REGISTRY_PUBKEY, RegistryEntry, RegistryIndex, install_from_index, verify_index,
+};
+pub use wasm_client::WasmClient;
 
 use serde::{Deserialize, Serialize};
 
 /// Execution tier an extension is loaded into.
 ///
 /// Serialised as a lowercase string, matching the `tier` field of
-/// `sovera.toml` (`wasm`, `script`, `native`).
+/// `sovera.toml` (`wasm`, `script`, `native`, `js`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtensionTier {
@@ -25,6 +57,10 @@ pub enum ExtensionTier {
     Script,
     /// Platform dylib loaded in-process behind the native trust gate.
     Native,
+    /// JavaScript. Parsed and registered at M5, but loading is refused
+    /// (`ExtError::TierNotImplemented`); JS reaches the host only as
+    /// prebuilt WASM (for example via Javy) post-M5.
+    Js,
 }
 
 /// A capability an extension requests.
@@ -139,6 +175,25 @@ kind = "ui-palette"
                 Capability::FsRead("sovera://s3/*/".to_owned()),
                 Capability::UiPalette,
             ]
+        );
+    }
+
+    #[test]
+    fn parses_js_tier() {
+        let input = r#"
+id = "dev.example.js-plugin"
+name = "JS Plugin"
+version = "0.1.0"
+api = "0"
+tier = "js"
+entry = "main.js"
+"#;
+
+        let manifest = parse_manifest(input).expect("js tier should parse");
+        assert_eq!(manifest.tier, ExtensionTier::Js);
+        assert_eq!(
+            serde_json::to_string(&manifest.tier).expect("serialize tier"),
+            "\"js\""
         );
     }
 

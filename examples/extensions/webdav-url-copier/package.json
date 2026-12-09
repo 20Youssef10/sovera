@@ -1,0 +1,14 @@
+{
+  "name": "webdav-url-copier",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Example TypeScript extension (Javy to WASM): copies a local file to a WebDAV URL via net.fetch.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "license": "GPL-3.0-or-later"
+}

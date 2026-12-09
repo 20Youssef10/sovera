@@ -1,0 +1,14 @@
+id = "dev.sovera.examples.bulk-tagger"
+name = "Bulk Tagger (example)"
+version = "0.1.0"
+api = "0"
+tier = "script"
+entry = "main.lua"
+
+[[capabilities]]
+kind = "fs-read"
+value = "sovera://local/**"
+
+[[capabilities]]
+kind = "fs-write"
+value = "sovera://local/**"

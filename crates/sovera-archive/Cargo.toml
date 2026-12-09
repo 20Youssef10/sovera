@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+
+[package]
+name = "sovera-archive"
+description = "Archive formats (zip/tar/7z/rar/iso) mounted as a SOVERA VFS backend (ADR-0017)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# RAR reading via the `unrar` crate (FFI to the vendored UnRAR C++ library).
+# Off by default so portable/Android jobs never build the native code; only
+# the dedicated `archives-rar` CI job enables it.
+rar = ["dep:unrar"]
+
+[dependencies]
+async-trait.workspace = true
+bzip2.workspace = true
+flate2.workspace = true
+sevenz-rust.workspace = true
+sha2.workspace = true
+sovera-vfs.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+unrar = { workspace = true, optional = true }
+xz2.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+# sovera-testkit does not depend on this crate, so there is no cycle; it
+# supplies the minimal ISO9660 builder used by the ISO reader tests.
+sovera-testkit = { path = "../sovera-testkit" }
+tempfile.workspace = true

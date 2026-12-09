@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sovera_core::TransferProgress;
+use sovera_ext::ExtStatus;
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 /// Interaction mode of the application.
@@ -53,6 +54,8 @@ pub enum DialogKind {
     Help,
     /// Yes/no confirmation for a permanent delete.
     Confirm,
+    /// Installed-extension manager panel (ADR-0017 D5).
+    Extensions,
 }
 
 impl DialogKind {
@@ -64,6 +67,7 @@ impl DialogKind {
             Self::Palette => "palette",
             Self::Help => "help",
             Self::Confirm => "confirm",
+            Self::Extensions => "extensions",
         }
     }
 }
@@ -353,6 +357,12 @@ pub struct ConfirmState {
     pub destructive: bool,
 }
 
+// Extensions panel snapshot rows use B's `sovera_ext::ExtStatus` directly
+// (ADR-0017 D5): the panel only renders id/name/version/tier/enabled/
+// needs_regrant and flips `enabled` locally, queuing an `ExtAction` for the
+// embedding face to persist through its manager. The snapshot itself lives
+// on `AppState::extensions`, refreshed by faces via `TuiApp::set_extensions`.
+
 /// The complete observable state of the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppState {
@@ -400,6 +410,14 @@ pub struct AppState {
     pub frecency: BTreeMap<String, u64>,
     /// Anchor of the current visual selection.
     pub visual_anchor: usize,
+    /// Installed-extension snapshot shown by the extensions panel.
+    ///
+    /// Owned by the calling face (built from its `ExtensionManager`); the
+    /// panel only flips `enabled` / drops rows locally and reports the
+    /// intended change through `TuiApp::drain_ext_actions`.
+    pub extensions: Vec<ExtStatus>,
+    /// Zero-based index of the highlighted row in [`AppState::extensions`].
+    pub extensions_selected: usize,
 }
 
 impl AppState {
@@ -434,6 +452,8 @@ impl AppState {
             cut: false,
             frecency: BTreeMap::new(),
             visual_anchor: 0,
+            extensions: Vec::new(),
+            extensions_selected: 0,
         }
     }
 
@@ -510,5 +530,18 @@ impl AppState {
     /// Replaces the status message.
     pub fn set_status(&mut self, message: impl Into<String>) {
         self.status = message.into();
+    }
+
+    /// Replaces the extensions panel snapshot, clamping the highlight.
+    pub fn set_extensions(&mut self, extensions: Vec<ExtStatus>) {
+        self.extensions = extensions;
+        if self.extensions_selected >= self.extensions.len() {
+            self.extensions_selected = self.extensions.len().saturating_sub(1);
+        }
+    }
+
+    /// The highlighted extension row, when the snapshot is not empty.
+    pub fn selected_extension(&self) -> Option<&ExtStatus> {
+        self.extensions.get(self.extensions_selected)
     }
 }

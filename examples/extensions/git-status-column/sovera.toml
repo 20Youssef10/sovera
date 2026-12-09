@@ -1,0 +1,13 @@
+id = "dev.sovera.examples.git-status-column"
+name = "Git Status Column (example)"
+version = "0.1.0"
+api = "0"
+tier = "wasm"
+entry = "git-status-column.wasm"
+
+[[capabilities]]
+kind = "ui-palette"
+
+[[capabilities]]
+kind = "fs-read"
+value = "sovera://local/**"

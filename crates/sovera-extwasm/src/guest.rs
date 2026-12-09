@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! WASI-preview1 guest execution (ADR-0017, D2/D4).
+//!
+//! Guest ABI: stdin is the invoke payload as JSON bytes, stdout must be the
+//! result as JSON bytes, `_start` is the entry point. Guest stderr is
+//! captured, forwarded to the companion's stderr after the call, and its
+//! tail is included in failure messages.
+//!
+//! Module caching: compiled modules are cached in-process in a
+//! `HashMap` keyed by the SHA-256 of the wasm bytes (so a replaced guest
+//! file is never served stale under the same path), and the wasmtime
+//! [`Cache`] configured at startup persists compiled artifacts across
+//! companion processes. There is deliberately no hand-rolled `.cwasm`
+//! disk cache: `Module::deserialize`/`deserialize_file` are `unsafe` in
+//! wasmtime 51 and would trust bytes sitting in a cache/temp directory,
+//! whereas wasmtime's own cache performs the same persistence safely.
+//!
+//! Time limits: an epoch ticker thread increments the engine epoch every
+//! 100 ms and each invocation sets a 50-tick deadline (~5 s), mapped to
+//! the exact error `"timeout"`. Epochs do not interrupt a guest blocked
+//! in a host call (e.g. overflowing the capture pipes below); the host's
+//! own timeout + kill remains the hard backstop (ADR-0017, D2).
+
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::time::Duration;
+use wasmtime::{Cache, CacheConfig, Config, Engine, Linker, Module, Store};
+use wasmtime_wasi::WasiCtxBuilder;
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+
+/// Epoch ticker cadence; 50 ticks therefore span ~5 seconds.
+const EPOCH_TICK: Duration = Duration::from_millis(100);
+/// Per-invoke epoch deadline in ticks (`Store::set_epoch_deadline`).
+const EPOCH_DEADLINE_TICKS: u64 = 50;
+/// Capture capacity for guest stdout (the result JSON), matching the
+/// 16 MiB read cap used for extension payloads elsewhere in M5.
+const STDOUT_CAPACITY: usize = 16 * 1024 * 1024;
+/// Capture capacity for guest stderr.
+const STDERR_CAPACITY: usize = 1024 * 1024;
+/// How much of the guest's stderr tail is embedded in error messages.
+const STDERR_TAIL_BYTES: usize = 1024;
+
+/// Parameters of one `"invoke"` request (see frozen wire contract).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct InvokeParams {
+    /// Extension identifier, used for companion log lines only.
+    pub ext_id: String,
+    /// Path of the guest `.wasm` file to load and run.
+    pub wasm_path: String,
+    /// Payload handed to the guest on stdin as JSON bytes.
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Failure of a single invocation (or of companion start-up). The host
+/// only receives `Display` text; [`GuestError::Timeout`] renders as
+/// exactly `"timeout"` per the frozen contract.
+#[derive(Debug, thiserror::Error)]
+pub enum GuestError {
+    /// The guest file could not be read.
+    #[error("cannot read wasm module {path}: {source}")]
+    ReadModule {
+        /// Path exactly as supplied by the host.
+        path: String,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The guest file could not be compiled.
+    #[error("cannot compile wasm module {path}: {source}")]
+    CompileModule {
+        /// Path exactly as supplied by the host.
+        path: String,
+        /// wasmtime error rendered at the boundary.
+        source: String,
+    },
+    /// The guest exceeded its epoch deadline.
+    #[error("timeout")]
+    Timeout,
+    /// Any other failure (trap, bad exit, bad guest output, start-up).
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Owns the wasmtime engine, the WASI linker and the module cache.
+pub struct GuestRuntime {
+    engine: Engine,
+    linker: Linker<WasiP1Ctx>,
+    /// Compiled modules by SHA-256 hex digest of their source bytes.
+    modules: HashMap<String, Module>,
+}
+
+impl GuestRuntime {
+    /// Create the engine (epoch interruption on, fuel off, wasmtime
+    /// on-disk cache in [`cache_directory`]), register the synchronous
+    /// WASI preview1 imports, and start the epoch ticker thread.
+    ///
+    /// Cache problems degrade to running without a persisted cache; only
+    /// engine/linker failures are fatal (the caller exits 7).
+    pub fn new() -> Result<Self, GuestError> {
+        // Best effort: the wasmtime cache also creates the directory,
+        // and a failure here only loses cross-process caching.
+        let _ = std::fs::create_dir_all(cache_directory());
+
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        config.consume_fuel(false);
+        let mut cache_config = CacheConfig::new();
+        cache_config.with_directory(cache_directory());
+        match Cache::new(cache_config) {
+            Ok(cache) => {
+                config.cache(Some(cache));
+            }
+            Err(error) => {
+                eprintln!(
+                    "sovera-extwasm: module cache unavailable ({error}); continuing without it"
+                );
+            }
+        }
+        let engine = Engine::new(&config).map_err(|error| {
+            GuestError::Failed(format!("cannot initialise wasmtime engine: {error}"))
+        })?;
+
+        let ticker_engine = engine.clone();
+        let ticker = std::thread::Builder::new()
+            .name("sovera-extwasm-epoch".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(EPOCH_TICK);
+                    ticker_engine.increment_epoch();
+                }
+            });
+        if let Err(error) = ticker {
+            eprintln!(
+                "sovera-extwasm: cannot start epoch ticker ({error}); \
+                 epoch deadlines rely on the host kill backstop"
+            );
+        }
+
+        let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |ctx: &mut WasiP1Ctx| ctx).map_err(|error| {
+            GuestError::Failed(format!("cannot register WASI preview1 imports: {error}"))
+        })?;
+
+        Ok(Self {
+            engine,
+            linker,
+            modules: HashMap::new(),
+        })
+    }
+
+    /// Run one invocation: payload JSON in on stdin, result JSON from
+    /// stdout, `_start` as the entry point.
+    pub fn invoke(&mut self, params: &InvokeParams) -> Result<Value, GuestError> {
+        let module = self.load_module(&params.wasm_path)?;
+        let payload = serde_json::to_vec(&params.payload).map_err(|error| {
+            GuestError::Failed(format!("invoke payload is not JSON-serialisable: {error}"))
+        })?;
+
+        let stdout = MemoryOutputPipe::new(STDOUT_CAPACITY);
+        let stderr = MemoryOutputPipe::new(STDERR_CAPACITY);
+        let wasi = WasiCtxBuilder::new()
+            .stdin(MemoryInputPipe::new(payload))
+            .stdout(stdout.clone())
+            .stderr(stderr.clone())
+            .build_p1();
+        let mut store = Store::new(&self.engine, wasi);
+        store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+
+        let outcome = self.run_guest(&module, &mut store, &stdout, &stderr);
+
+        // Guest stderr is diagnostic only; forward it after the call so
+        // completion order stays deterministic. Stdout is the protocol
+        // channel and is never touched here.
+        let captured = stderr.contents();
+        if !captured.is_empty() {
+            let mut sink = io::stderr().lock();
+            let _ = sink.write_all(&captured);
+            let _ = sink.flush();
+        }
+        outcome
+    }
+
+    /// Instantiate and call `_start`, classifying every failure mode.
+    fn run_guest(
+        &self,
+        module: &Module,
+        store: &mut Store<WasiP1Ctx>,
+        stdout: &MemoryOutputPipe,
+        stderr: &MemoryOutputPipe,
+    ) -> Result<Value, GuestError> {
+        let instance = self
+            .linker
+            .instantiate(&mut *store, module)
+            .map_err(|error| classify_error(&error, &stderr_tail(stderr)))?;
+        let start = instance
+            .get_typed_func::<(), ()>(&mut *store, "_start")
+            .map_err(|error| {
+                GuestError::Failed(with_tail(
+                    format!("guest module does not export _start: {error}"),
+                    &stderr_tail(stderr),
+                ))
+            })?;
+        match start.call(&mut *store, ()) {
+            Ok(()) => parse_stdout(stdout, stderr),
+            Err(error) => {
+                // wasi libc surfaces a normal guest exit as proc_exit(0),
+                // which wasmtime-wasi reports as I32Exit(0).
+                if exit_status(&format!("{error:#}")) == Some(0) {
+                    parse_stdout(stdout, stderr)
+                } else {
+                    Err(classify_error(&error, &stderr_tail(stderr)))
+                }
+            }
+        }
+    }
+
+    /// Read, hash and (on first sight) compile the guest module.
+    ///
+    /// The file is re-read on every invocation so that a replaced guest
+    /// is picked up; the content hash selects the cached compilation.
+    fn load_module(&mut self, wasm_path: &str) -> Result<Module, GuestError> {
+        let bytes = std::fs::read(wasm_path).map_err(|source| GuestError::ReadModule {
+            path: wasm_path.to_string(),
+            source,
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let key: String = hasher
+            .finalize()
+            .iter()
+            .map(|&byte| format!("{byte:02x}"))
+            .collect();
+        if let Some(module) = self.modules.get(&key) {
+            return Ok(module.clone());
+        }
+        let module =
+            Module::new(&self.engine, &bytes).map_err(|error| GuestError::CompileModule {
+                path: wasm_path.to_string(),
+                source: error.to_string(),
+            })?;
+        self.modules.insert(key, module.clone());
+        Ok(module)
+    }
+}
+
+/// Directory for wasmtime's persisted compilation cache:
+/// `$XDG_CACHE_HOME/sovera-extwasm` when set (and absolute, as wasmtime
+/// requires), otherwise `std::env::temp_dir()/sovera-extwasm-cache`.
+fn cache_directory() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return path.join("sovera-extwasm");
+        }
+    }
+    std::env::temp_dir().join("sovera-extwasm-cache")
+}
+
+/// Parse the captured guest stdout as the result JSON value.
+fn parse_stdout(stdout: &MemoryOutputPipe, stderr: &MemoryOutputPipe) -> Result<Value, GuestError> {
+    let bytes = stdout.contents();
+    serde_json::from_slice(&bytes).map_err(|error| {
+        GuestError::Failed(with_tail(
+            format!("guest stdout is not valid JSON: {error}"),
+            &stderr_tail(stderr),
+        ))
+    })
+}
+
+/// Map a wasmtime failure to the wire error: `proc_exit(status)` becomes
+/// an exit-status message with the stderr tail, an epoch-deadline trap
+/// becomes exactly `"timeout"`, anything else is a trap with the tail.
+fn classify_error(error: &wasmtime::Error, stderr_tail: &str) -> GuestError {
+    let chain = format!("{error:#}");
+    if let Some(status) = exit_status(&chain) {
+        return GuestError::Failed(with_tail(
+            format!("guest exited with status {status}"),
+            stderr_tail,
+        ));
+    }
+    if chain.to_ascii_lowercase().contains("epoch") {
+        return GuestError::Timeout;
+    }
+    GuestError::Failed(with_tail(format!("guest trap: {chain}"), stderr_tail))
+}
+
+/// Extract a `proc_exit` status from a formatted error chain
+/// (`"Exited with i32 exit status N"`, the `I32Exit` display text).
+/// String matching on the anyhow chain avoids depending on how wasmtime
+/// wraps the `I32Exit` error at each layer.
+fn exit_status(chain: &str) -> Option<i32> {
+    let marker = "Exited with i32 exit status ";
+    let after = chain.rsplit(marker).next()?;
+    if after == chain {
+        return None;
+    }
+    let digits: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+/// Last [`STDERR_TAIL_BYTES`] of captured guest stderr, lossily decoded.
+fn stderr_tail(stderr: &MemoryOutputPipe) -> String {
+    let bytes = stderr.contents();
+    let slice: &[u8] = &bytes;
+    let start = slice.len().saturating_sub(STDERR_TAIL_BYTES);
+    String::from_utf8_lossy(&slice[start..]).trim().to_string()
+}
+
+/// Append a non-empty stderr tail to an error message.
+fn with_tail(message: String, tail: &str) -> String {
+    if tail.is_empty() {
+        message
+    } else {
+        format!("{message}: {tail}")
+    }
+}

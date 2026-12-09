@@ -5,3 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Shared wire types/helpers from the host crate. default-features = false
+# keeps sovera-ext's optional `lua` (mlua) host build out of the companion.
+sovera-ext = { path = "../sovera-ext", default-features = false }
+thiserror.workspace = true
+# Feature names verified against docs.rs wasmtime 51.0.0 feature list.
+# "anyhow" is added to the brief's list so that wasmtime::Error is
+# anyhow::Error, making {:#} error-chain formatting (used for epoch-trap
+# and I32Exit classification in guest.rs) reliable.
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "component-model", "runtime", "std", "cache", "wat", "anyhow"] }
+# "p1" transitively enables "p2", which enables wasmtime/async and
+# wasmtime/component-model in the unified wasmtime feature set.
+wasmtime-wasi = { version = "51", default-features = false, features = ["p1"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

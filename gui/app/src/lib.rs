@@ -22,7 +22,7 @@ use sovera_theme::ThemeTokens;
 use thiserror::Error;
 
 pub use preview::theme_tokens;
-pub use state::GuiApp;
+pub use state::{ExtCommand, ExtView, GuiApp};
 
 slint::include_modules!();
 
@@ -49,14 +49,24 @@ pub struct GuiSnapshot {
     pub tab_count: usize,
     pub selected: usize,
     pub status: String,
+    /// Mirror of the installed extensions (ADR-0017 D5); empty when no face
+    /// wiring has seeded it, e.g. in headless tests and on Android.
+    pub extensions: Vec<ExtView>,
 }
 
 impl fmt::Display for GuiSnapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "theme={} pro={} rtl={} root={} tabs={} selected={} status={}",
-            self.theme, self.pro, self.rtl, self.root, self.tab_count, self.selected, self.status
+            "theme={} pro={} rtl={} root={} tabs={} selected={} status={} extensions={}",
+            self.theme,
+            self.pro,
+            self.rtl,
+            self.root,
+            self.tab_count,
+            self.selected,
+            self.status,
+            self.extensions.len()
         )
     }
 }
@@ -71,6 +81,7 @@ impl From<&GuiSnapshot> for A11ySnapshot {
     /// marks no tab selected. Likewise the transient overlay and preview state
     /// is absent from `GuiSnapshot`, so `dialog_open`, `dialog_label`,
     /// `preview_label` and `status_assertive` take their neutral defaults.
+    /// `extensions` likewise has no canonical a11y node yet and is ignored.
     /// Callers that own a [`GuiApp`] should prefer [`GuiApp::a11y_snapshot`],
     /// which fills in the real active tab and overlay flags.
     fn from(snapshot: &GuiSnapshot) -> Self {
@@ -94,7 +105,7 @@ impl GuiApp {
     /// This is the desktop counterpart of the Android adapter: it adds the
     /// `active_tab` and visible overlay state that [`GuiSnapshot`] intentionally
     /// omits. [`GuiApp::snapshot_state`] is unchanged and keeps its existing
-    /// seven-field shape.
+    /// shape.
     ///
     /// # Limitation
     ///
@@ -118,6 +129,9 @@ impl GuiApp {
         } else if self.help_open {
             snapshot.dialog_open = true;
             snapshot.dialog_label = String::from("Help");
+        } else if self.extensions_open {
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Extensions");
         }
         snapshot
     }
@@ -138,6 +152,10 @@ pub enum GuiAction {
     TogglePro,
     NextView,
     Help,
+    OpenExtensions,
+    DisableExtension(String),
+    EnableExtension(String),
+    RemoveExtension(String),
     Quit,
 }
 
@@ -211,7 +229,7 @@ pub fn gui_action_for_a11y_intent(intent: A11yIntent, label: &str) -> Option<Gui
     a11y_intent_for_gui_action(intent, label)
 }
 
-const PALETTE_COMMANDS: [&str; 13] = [
+const PALETTE_COMMANDS: [&str; 14] = [
     "Open",
     "Parent",
     "Back",
@@ -225,6 +243,7 @@ const PALETTE_COMMANDS: [&str; 13] = [
     "Open file…",
     "Pick folder…",
     "Save preview…",
+    "Extensions",
 ];
 
 /// Instantiates the compiled component without touching the state machine.
@@ -243,6 +262,7 @@ pub fn apply_snapshot(ui: &AppWindow, snap: &GuiSnapshot) -> Result<(), GuiError
     ui.set_selected(as_i32(snap.selected));
     ui.set_status(SharedString::from(snap.status.as_str()));
     ui.set_breadcrumb_text(SharedString::from(snap.root.as_str()));
+    ui.set_extensions(extensions_model(&snap.extensions));
 
     let fallback = ThemeTokens {
         bg_primary: String::from("#f8f9ff"),
@@ -263,23 +283,154 @@ pub fn apply_snapshot(ui: &AppWindow, snap: &GuiSnapshot) -> Result<(), GuiError
 pub fn run_gui() -> Result<(), GuiError> {
     let ui = create_ui()?;
     let controller = Arc::new(Mutex::new(GuiApp::new()?));
-    let guard = controller
-        .lock()
-        .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
-    refresh_ui(&ui, &guard);
-    drop(guard);
-    wire_callbacks(&ui, Arc::clone(&controller));
-    register_hotkeys(ui.as_weak(), Arc::clone(&controller));
+    // Desktop-only (ADR-0017 D5): seed the extensions mirror from the
+    // manager before the first frame. `None` (store unavailable) simply
+    // leaves the mirror empty; the shell still starts.
+    let manager = extension_manager();
+    {
+        let mut guard = controller
+            .lock()
+            .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
+        if let Some(manager) = &manager {
+            refresh_extensions(&mut guard, manager);
+        }
+        refresh_ui(&ui, &guard);
+    }
+    wire_callbacks(&ui, Arc::clone(&controller), manager.clone());
+    register_hotkeys(ui.as_weak(), Arc::clone(&controller), manager);
     ui.run()?;
     Ok(())
 }
 
-fn wire_callbacks(ui: &AppWindow, controller: Arc<Mutex<GuiApp>>) {
+// ---------------------------------------------------------------------------
+// M5 extensions wiring (ADR-0017 D5, desktop face).
+//
+// Landed B contract this face was adapted to (workstream B, ADR-0017 D5):
+//   ExtensionManager::new(root: PathBuf, gateway: Arc<CapabilityGateway>,
+//                         store: Arc<Store>) -> Self
+//   list(&self) -> Vec<ExtStatus>                     (infallible)
+//   set_enabled(&self, id: &str, enabled: bool) -> Result<(), ExtError>
+//   remove(&self, id: &str) -> Result<(), ExtError>
+//   ExtStatus { id, name, version: String, tier: ExtensionTier,
+//               enabled, needs_regrant: bool, capabilities: Vec<Capability> }
+// The manager is `&self` over `Arc` internals ("cheap to share behind an
+// Arc for faces"), so the handle needs no lock. It is still optional at
+// runtime: when store construction fails, ext commands drained by the
+// callbacks are logged and dropped, and headless tests never need a
+// manager at all (`GuiApp::new()` keeps an empty mirror until a face
+// seeds it).
+type ExtensionManagerHandle = Arc<sovera_ext::ExtensionManager>;
+
+/// Builds the desktop `ExtensionManager` over the canonical config dir.
+///
+/// Mirrors `sovera_core::config::default_path`: the config document lives
+/// at `<config-dir>/config.toml`, so its parent is the SOVERA config dir
+/// (`$SOVERA_CONFIG_DIR`, else `dirs::config_dir()/sovera`, else
+/// `./.sovera`). Extensions live in `<config-dir>/extensions` and the
+/// grant/audit state DB in `state.db` beside the config document — the
+/// same layout the CLI faces use (`sovera-term`'s `ext` module).
+fn extension_manager() -> Option<ExtensionManagerHandle> {
+    let config_dir = sovera_core::config::default_path()
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from(".sovera"));
+    // Same `<config-dir>/state.db` the CLI faces open (sovera-term's ext
+    // module): one file holding the grants table and the audit chain.
+    // `GrantStore` and the audit `Store` are separate connections to it,
+    // used sequentially on the UI thread.
+    let state_db = config_dir.join("state.db");
+    let store = match sovera_core::Store::open(&state_db) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            eprintln!("sovera-gui: extension store unavailable: {error}");
+            return None;
+        }
+    };
+    let grants = match sovera_core::GrantStore::open(&state_db) {
+        Ok(grants) => Arc::new(grants),
+        Err(error) => {
+            eprintln!("sovera-gui: extension grants unavailable: {error}");
+            return None;
+        }
+    };
+    let gateway = Arc::new(sovera_ext::CapabilityGateway::new(
+        grants,
+        Arc::clone(&store),
+    ));
+    let manager = sovera_ext::ExtensionManager::new(config_dir.join("extensions"), gateway, store);
+    Some(Arc::new(manager))
+}
+
+/// Maps one manager status onto the value-free mirror view: capability
+/// payloads (scopes) never cross into `GuiApp`, only their count does.
+fn ext_view_from_status(status: &sovera_ext::ExtStatus) -> ExtView {
+    ExtView {
+        id: status.id.clone(),
+        name: status.name.clone(),
+        version: status.version.clone(),
+        // Lowercase tier label, matching the manifest/serde spelling.
+        tier: match status.tier {
+            sovera_ext::ExtensionTier::Wasm => "wasm",
+            sovera_ext::ExtensionTier::Script => "script",
+            sovera_ext::ExtensionTier::Native => "native",
+            sovera_ext::ExtensionTier::Js => "js",
+        }
+        .to_owned(),
+        enabled: status.enabled,
+        needs_regrant: status.needs_regrant,
+        capability_count: status.capabilities.len(),
+    }
+}
+
+/// Re-lists the manager into the mirror (`list()` is infallible: broken
+/// installs are skipped by the manager, never surfaced as errors here).
+fn refresh_extensions(app: &mut GuiApp, manager: &ExtensionManagerHandle) {
+    app.set_extensions(manager.list().iter().map(ext_view_from_status).collect());
+}
+
+/// Applies queued mirror commands to the manager, then refreshes the
+/// mirror from the manager so the panel shows authoritative state.
+///
+/// With no manager (construction failed) the commands are drained, logged
+/// and dropped: the mirror keeps its optimistic flip, but nothing reaches
+/// disk. Called on the event-loop thread after every dispatch.
+fn drain_ext_commands(app: &mut GuiApp, manager: &Option<ExtensionManagerHandle>) {
+    let commands = app.take_ext_commands();
+    if commands.is_empty() {
+        return;
+    }
+    let Some(manager) = manager else {
+        for command in commands {
+            eprintln!("sovera-gui: dropping extension command {command:?} (no manager)");
+        }
+        return;
+    };
+    for command in &commands {
+        let result = match command {
+            ExtCommand::Enable(id) => manager.set_enabled(id, true),
+            ExtCommand::Disable(id) => manager.set_enabled(id, false),
+            ExtCommand::Remove(id) => manager.remove(id),
+        };
+        if let Err(error) = result {
+            eprintln!("sovera-gui: extension command {command:?} failed: {error}");
+        }
+    }
+    // Authoritative re-list: a failed op (e.g. unknown id) snaps the mirror
+    // back to manager state instead of keeping the optimistic flip.
+    refresh_extensions(app, manager);
+}
+
+fn wire_callbacks(
+    ui: &AppWindow,
+    controller: Arc<Mutex<GuiApp>>,
+    manager: Option<ExtensionManagerHandle>,
+) {
     let weak = ui.as_weak();
 
     ui.on_request_action({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let manager = manager.clone();
         move |command| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -288,6 +439,7 @@ fn wire_callbacks(ui: &AppWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             dispatch(&ui, &mut app, &command);
+            drain_ext_commands(&mut app, &manager);
             let quitting = app.quitting;
             refresh_ui(&ui, &app);
             if quitting {
@@ -351,7 +503,11 @@ fn wire_callbacks(ui: &AppWindow, controller: Arc<Mutex<GuiApp>>) {
 /// Global shortcuts arrive from a native thread. `Weak` is Send but upgrades
 /// only on the event-loop thread, so every action is marshalled through
 /// `invoke_from_event_loop` before touching Slint properties.
-fn register_hotkeys(weak: slint::Weak<AppWindow>, controller: Arc<Mutex<GuiApp>>) {
+fn register_hotkeys(
+    weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<GuiApp>>,
+    manager: Option<ExtensionManagerHandle>,
+) {
     use sovera_gui_native::HotkeyAction;
 
     let registration = sovera_gui_native::register_global_shortcuts(move |hotkey| {
@@ -364,6 +520,7 @@ fn register_hotkeys(weak: slint::Weak<AppWindow>, controller: Arc<Mutex<GuiApp>>
         };
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let manager = manager.clone();
         if let Err(error) = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -372,6 +529,7 @@ fn register_hotkeys(weak: slint::Weak<AppWindow>, controller: Arc<Mutex<GuiApp>>
                 return;
             };
             dispatch(&ui, &mut app, command);
+            drain_ext_commands(&mut app, &manager);
             refresh_ui(&ui, &app);
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
@@ -392,6 +550,21 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         return;
     }
 
+    // Extensions panel buttons ride the same `request-action(string)`
+    // channel as every other desktop command (ADR-0017 D5).
+    if let Some(id) = command.strip_prefix("ext-enable:") {
+        app.handle_action(GuiAction::EnableExtension(id.to_owned()));
+        return;
+    }
+    if let Some(id) = command.strip_prefix("ext-disable:") {
+        app.handle_action(GuiAction::DisableExtension(id.to_owned()));
+        return;
+    }
+    if let Some(id) = command.strip_prefix("ext-remove:") {
+        app.handle_action(GuiAction::RemoveExtension(id.to_owned()));
+        return;
+    }
+
     match command {
         "palette" => {
             app.palette_open = !app.palette_open;
@@ -404,6 +577,7 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "escape" => {
             app.palette_open = false;
             app.help_open = false;
+            app.extensions_open = false;
             app.status = String::from("Ready");
         }
         "next-pane" => {
@@ -429,6 +603,9 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             app.handle_action(GuiAction::Search(query));
         }
         "help" | "Help" => app.handle_action(GuiAction::Help),
+        "extensions" | "Extensions" | "open-extensions" => {
+            app.handle_action(GuiAction::OpenExtensions)
+        }
         "Open file…" => match sovera_gui_native::NativeBridge::open_file() {
             Some(path) => app.status = format!("Open file: {path}"),
             None => app.status = String::from("File dialog cancelled"),
@@ -484,6 +661,7 @@ fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
     ui.set_tab_count(as_i32(app.tabs.len()));
     ui.set_palette_open(app.palette_open);
     ui.set_help_open(app.help_open);
+    ui.set_extensions_open(app.extensions_open);
     ui.set_item_count(SharedString::from(format!("{} items", rows.len())));
     ui.set_view_name(SharedString::from(app.view.label()));
     ui.set_active_pane(SharedString::from(format!("Pane {}", app.active_tab + 1)));
@@ -534,6 +712,24 @@ fn rows_model(rows: Vec<FileRow>) -> ModelRc<FileRow> {
 
 fn strings_model(values: Vec<SharedString>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(values))
+}
+
+fn extensions_model(views: &[ExtView]) -> ModelRc<ExtensionRow> {
+    ModelRc::new(VecModel::from(
+        views.iter().map(extension_row).collect::<Vec<_>>(),
+    ))
+}
+
+fn extension_row(view: &ExtView) -> ExtensionRow {
+    ExtensionRow {
+        id: SharedString::from(view.id.as_str()),
+        name: SharedString::from(view.name.as_str()),
+        version: SharedString::from(view.version.as_str()),
+        tier: SharedString::from(view.tier.as_str()),
+        enabled: view.enabled,
+        needs_regrant: view.needs_regrant,
+        capability_count: as_i32(view.capability_count),
+    }
 }
 
 fn as_i32(value: usize) -> i32 {

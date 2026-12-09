@@ -1,0 +1,14 @@
+id = "dev.sovera.examples.image-converter"
+name = "Image Converter (example)"
+version = "0.1.0"
+api = "0"
+tier = "wasm"
+entry = "image-converter.wasm"
+
+[[capabilities]]
+kind = "fs-read"
+value = "sovera://local/**"
+
+[[capabilities]]
+kind = "fs-write"
+value = "sovera://local/**"

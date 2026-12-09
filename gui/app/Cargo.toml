@@ -17,6 +17,13 @@ gui = []
 slint = "1.19"
 sovera-a11y = { path = "../../crates/sovera-a11y" }
 sovera-core = { workspace = true }
+# M5 (ADR-0017 D5): desktop ExtensionManager wiring (list/enable/disable/
+# remove; no script host is invoked from this face). `default-features = false`
+# is currently a no-op — sovera-ext ships no feature gates yet (mlua is an
+# unconditional dependency there, so it also reaches the Android build that
+# links this crate transitively; gating it is workstream B's call) — but it
+# stops a future default "lua" feature from leaking into Android via this dep.
+sovera-ext = { path = "../../crates/sovera-ext", default-features = false }
 sovera-gui-native = { path = "../native" }
 sovera-preview = { workspace = true }
 sovera-theme = { path = "../../crates/sovera-theme" }

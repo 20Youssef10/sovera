@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! Installed-extension lifecycle: install, list, enable/disable, update,
+//! remove (ADR-0017 D4/D5).
+//!
+//! [`ExtensionManager`] owns a root directory holding one subdirectory per
+//! installed extension (`<root>/<id>/sovera.toml`, …). Registration state,
+//! the enabled set and user grants live in the [`CapabilityGateway`] and
+//! its stores, so the manager is a thin, audited facade over them:
+//!
+//! - install copies a directory tree into the root and registers its
+//!   manifest (JS/native tiers register too; *loading* them is refused by
+//!   [`ExtensionManager::check_loadable`]);
+//! - disable is an instant revoke: the gateway flips its enabled set
+//!   first, and every later host call is denied;
+//! - update replaces the installed tree and manifest; scopes whose grants
+//!   are missing report `needs_regrant` in [`ExtStatus`] until a face
+//!   re-grants them, and removed scopes deny by manifest intersection;
+//! - remove deletes the directory, revokes the manifest's grants and
+//!   unregisters the extension.
+//!
+//! Every lifecycle step appends a hash-chained audit entry
+//! (`ext.install`, `ext.enable`, …) through the shared [`Store`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sovera_core::{OpHook, Store};
+
+use crate::gateway::{CapabilityGateway, capability_scope, core_capability};
+use crate::{Capability, ExtensionManifest, ExtensionTier, parse_manifest};
+
+/// Errors surfaced by the extension host.
+///
+/// Variants are stable and serialisable so faces can map them onto exit
+/// codes and UI states without string matching: `NotGranted`,
+/// `InvalidSignature` and `HashMismatch` are user-actionable refusals,
+/// `TierNotImplemented` and `CompanionUnavailable` mean the execution
+/// backend is absent from this build/install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum ExtError {
+    /// A required capability, scope, grant or enabled flag was missing.
+    #[error("extension capability not granted: {0}")]
+    NotGranted(String),
+    /// The extension tier has no loader in this build (message follows
+    /// ADR-0017: `extension tier '<t>' is not available in this build`).
+    #[error("{0}")]
+    TierNotImplemented(String),
+    /// A script or companion call exceeded its time/instruction budget.
+    #[error("extension execution timed out")]
+    Timeout,
+    /// The `sovera-extwasm` companion binary is missing or unstartable.
+    #[error("extension companion unavailable: {0}")]
+    CompanionUnavailable(String),
+    /// The companion process exited (before answering, or while answering).
+    #[error("extension companion exited")]
+    CompanionExited,
+    /// The pinned registry pubkey is zeroed: no registry is configured.
+    #[error("signed registry is not configured")]
+    RegistryUnconfigured,
+    /// A manifest (or package claiming to hold one) is invalid.
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+    /// Registry index signature verification failed.
+    #[error("invalid registry signature: {0}")]
+    InvalidSignature(String),
+    /// A package's size or SHA-256 does not match its registry entry.
+    #[error("package hash mismatch: {0}")]
+    HashMismatch(String),
+    /// Framing/protocol failure speaking to the companion or registry.
+    #[error("extension protocol error: {0}")]
+    Protocol(String),
+    /// A Lua script failed at runtime.
+    #[error("extension script error: {0}")]
+    Script(String),
+    /// No extension with this id is registered or installed.
+    #[error("unknown extension: {0}")]
+    UnknownExtension(String),
+    /// Underlying I/O or backend failure.
+    #[error("extension io error: {0}")]
+    Io(String),
+}
+
+/// Builds an [`ExtError::Io`] from an error's display text.
+pub(crate) fn io_error(error: impl std::fmt::Display) -> ExtError {
+    ExtError::Io(error.to_string())
+}
+
+/// Lowercase tier name, matching the manifest spelling.
+pub(crate) fn tier_name(tier: ExtensionTier) -> &'static str {
+    match tier {
+        ExtensionTier::Wasm => "wasm",
+        ExtensionTier::Script => "script",
+        ExtensionTier::Native => "native",
+        ExtensionTier::Js => "js",
+    }
+}
+
+/// The face-facing snapshot of one extension (ADR-0017 D5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtStatus {
+    /// Reverse-DNS identifier.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Declared version.
+    pub version: String,
+    /// Execution tier.
+    pub tier: ExtensionTier,
+    /// Whether the gateway currently lets this extension act.
+    pub enabled: bool,
+    /// Whether any declared capability scope lacks a user grant (fresh
+    /// install, or new/widened scopes after an update).
+    pub needs_regrant: bool,
+    /// Capabilities declared by the current manifest.
+    pub capabilities: Vec<Capability>,
+}
+
+/// Owns the installed-extension root and drives lifecycle operations
+/// through the gateway. Cheap to share behind an `Arc` for faces.
+pub struct ExtensionManager {
+    root: PathBuf,
+    gateway: Arc<CapabilityGateway>,
+    store: Arc<Store>,
+}
+
+impl ExtensionManager {
+    /// Creates a manager rooted at `root` (created if missing), enforcing
+    /// through `gateway` and auditing through `store` (in production the
+    /// gateway's audit store and this store are the same shared store).
+    pub fn new(root: PathBuf, gateway: Arc<CapabilityGateway>, store: Arc<Store>) -> Self {
+        let _ = fs::create_dir_all(&root);
+        Self {
+            root,
+            gateway,
+            store,
+        }
+    }
+
+    /// Returns the installation root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the capability gateway backing this manager.
+    pub fn gateway(&self) -> &Arc<CapabilityGateway> {
+        &self.gateway
+    }
+
+    /// Installs the extension directory at `path` into the root as
+    /// `<root>/<id>/`, registers its manifest and audits `ext.install`.
+    ///
+    /// Re-installing an id replaces the previous tree. The extension
+    /// starts disabled (deny by default) until
+    /// [`ExtensionManager::set_enabled`] and any needed grants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::InvalidManifest`] when `path` has no parseable
+    /// `sovera.toml`, carries an unsafe id, or contains a symlink.
+    pub fn install_dir(&self, path: &Path) -> Result<ExtensionManifest, ExtError> {
+        self.install_dir_inner(path, "ext.install", "install")
+    }
+
+    /// Updates extension `id` from the newly packaged directory at
+    /// `new_dir`, auditing `ext.update`.
+    ///
+    /// The new manifest must declare the same id. Grants for unchanged
+    /// scopes keep working; new or widened scopes report
+    /// `needs_regrant` in [`ExtStatus`] until a face re-grants them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] when `id` is not installed,
+    /// and [`ExtError::InvalidManifest`] when the new package is invalid
+    /// or declares a different id.
+    pub fn update(&self, id: &str, new_dir: &Path) -> Result<ExtensionManifest, ExtError> {
+        if self.lookup_manifest(id).is_none() {
+            return Err(ExtError::UnknownExtension(id.to_owned()));
+        }
+        let manifest_path = new_dir.join("sovera.toml");
+        let text = fs::read_to_string(&manifest_path).map_err(|error| {
+            ExtError::InvalidManifest(format!("cannot read {}: {error}", manifest_path.display()))
+        })?;
+        let manifest =
+            parse_manifest(&text).map_err(|error| ExtError::InvalidManifest(error.to_string()))?;
+        if manifest.id != id {
+            return Err(ExtError::InvalidManifest(format!(
+                "update manifest id '{}' does not match '{}'",
+                manifest.id, id
+            )));
+        }
+        self.install_dir_inner(new_dir, "ext.update", "update")
+    }
+
+    /// Lists every known extension: those installed under the root plus
+    /// those registered with the gateway this session, sorted by id.
+    pub fn list(&self) -> Vec<ExtStatus> {
+        let mut by_id: BTreeMap<String, ExtensionManifest> = BTreeMap::new();
+        for manifest in self.disk_manifests() {
+            by_id.insert(manifest.id.clone(), manifest);
+        }
+        for manifest in self.gateway.manifests() {
+            by_id.insert(manifest.id.clone(), manifest);
+        }
+        by_id.into_values().map(|m| self.status_for(&m)).collect()
+    }
+
+    /// Returns the status of extension `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] when `id` is neither
+    /// registered nor installed.
+    pub fn status(&self, id: &str) -> Result<ExtStatus, ExtError> {
+        let manifest = self
+            .lookup_manifest(id)
+            .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
+        Ok(self.status_for(&manifest))
+    }
+
+    /// Alias for [`ExtensionManager::status`] (the face-facing `info`
+    /// command reads the same snapshot).
+    pub fn info(&self, id: &str) -> Result<ExtStatus, ExtError> {
+        self.status(id)
+    }
+
+    /// Enables or disables extension `id`, auditing `ext.enable` /
+    /// `ext.disable`. Disabling is an instant revoke: the gateway checks
+    /// the enabled set before anything else.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] when `id` is not known.
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), ExtError> {
+        if self.lookup_manifest(id).is_none() {
+            return Err(ExtError::UnknownExtension(id.to_owned()));
+        }
+        self.gateway.set_enabled(id, enabled);
+        Ok(())
+    }
+
+    /// Removes extension `id`: deletes its installed directory, revokes
+    /// its manifest's grants, unregisters it and audits `ext.remove`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] when `id` is not known.
+    pub fn remove(&self, id: &str) -> Result<(), ExtError> {
+        let manifest = self
+            .lookup_manifest(id)
+            .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
+        validate_path_safe_id(id)?;
+        let dir = self.root.join(id);
+        if dir.exists() {
+            if dir.is_dir() {
+                fs::remove_dir_all(&dir).map_err(io_error)?;
+            } else {
+                fs::remove_file(&dir).map_err(io_error)?;
+            }
+        }
+        for capability in &manifest.capabilities {
+            if let Some(core) = core_capability(capability) {
+                let _ = self
+                    .gateway
+                    .grants()
+                    .revoke(core, capability_scope(capability));
+            }
+        }
+        self.gateway.unregister_manifest(id);
+        self.audit("ext.remove", &format!("{id} remove allow"));
+        Ok(())
+    }
+
+    /// Checks that `id` can actually be loaded in this build.
+    ///
+    /// Script (Lua) and Wasm tiers load; JS and native tiers are
+    /// registered-but-refused at M5.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::TierNotImplemented`] with the ADR message for
+    /// JS/native tiers, and [`ExtError::UnknownExtension`] for unknown ids.
+    pub fn check_loadable(&self, id: &str) -> Result<(), ExtError> {
+        let manifest = self
+            .lookup_manifest(id)
+            .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
+        match manifest.tier {
+            ExtensionTier::Js | ExtensionTier::Native => {
+                Err(ExtError::TierNotImplemented(format!(
+                    "extension tier '{}' is not available in this build",
+                    tier_name(manifest.tier)
+                )))
+            }
+            ExtensionTier::Script | ExtensionTier::Wasm => Ok(()),
+        }
+    }
+
+    fn install_dir_inner(
+        &self,
+        path: &Path,
+        audit_action: &str,
+        audit_verb: &str,
+    ) -> Result<ExtensionManifest, ExtError> {
+        let manifest_path = path.join("sovera.toml");
+        let text = fs::read_to_string(&manifest_path).map_err(|error| {
+            ExtError::InvalidManifest(format!("cannot read {}: {error}", manifest_path.display()))
+        })?;
+        let manifest =
+            parse_manifest(&text).map_err(|error| ExtError::InvalidManifest(error.to_string()))?;
+        validate_path_safe_id(&manifest.id)?;
+
+        fs::create_dir_all(&self.root).map_err(io_error)?;
+        let staging = self.root.join(format!(
+            ".{}.installing-{}",
+            manifest.id,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&staging);
+        if let Err(error) = copy_tree(path, &staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        let dest = self.root.join(&manifest.id);
+        if dest.exists() {
+            let removed = if dest.is_dir() {
+                fs::remove_dir_all(&dest)
+            } else {
+                fs::remove_file(&dest)
+            };
+            if let Err(error) = removed {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(io_error(error));
+            }
+        }
+        if let Err(error) = fs::rename(&staging, &dest) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(io_error(error));
+        }
+        self.gateway.register_manifest(manifest.clone());
+        self.audit(audit_action, &format!("{} {audit_verb} allow", manifest.id));
+        Ok(manifest)
+    }
+
+    fn lookup_manifest(&self, id: &str) -> Option<ExtensionManifest> {
+        self.gateway
+            .manifest(id)
+            .or_else(|| self.disk_manifests().into_iter().find(|m| m.id == id))
+    }
+
+    fn disk_manifests(&self) -> Vec<ExtensionManifest> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut manifests = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(path.join("sovera.toml")) {
+                if let Ok(manifest) = parse_manifest(&text) {
+                    manifests.push(manifest);
+                }
+            }
+        }
+        manifests
+    }
+
+    fn status_for(&self, manifest: &ExtensionManifest) -> ExtStatus {
+        let needs_regrant =
+            manifest
+                .capabilities
+                .iter()
+                .any(|capability| match core_capability(capability) {
+                    Some(core) => !self
+                        .gateway
+                        .grants()
+                        .check(core, capability_scope(capability))
+                        .unwrap_or(false),
+                    None => false,
+                });
+        ExtStatus {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            tier: manifest.tier,
+            enabled: self.gateway.is_enabled(&manifest.id),
+            needs_regrant,
+            capabilities: manifest.capabilities.clone(),
+        }
+    }
+
+    fn audit(&self, action: &str, detail: &str) {
+        let _ = self.store.append_audit(action, detail);
+    }
+}
+
+/// The extension host's operation hook (ADR-0017 D4): the handle faces
+/// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`
+/// so core operations and the extension lifecycle share one manager.
+///
+/// At M5 it is a deliberate pass-through: it vetoes nothing
+/// (`OpHook`'s default `Allow` everywhere) and exists so faces can wire
+/// the seam today — per-extension operation policy needs an invoking
+/// extension identity in `OpContext`, which lands post-M5. Registering
+/// it is therefore behaviour-neutral by construction.
+pub struct ExtensionHooks(pub Arc<ExtensionManager>);
+
+impl OpHook for ExtensionHooks {}
+
+/// Rejects ids that cannot be a single path component under the root.
+fn validate_path_safe_id(id: &str) -> Result<(), ExtError> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+    {
+        return Err(ExtError::InvalidManifest(format!(
+            "extension id {id:?} is not safe to use as a directory name"
+        )));
+    }
+    Ok(())
+}
+
+/// Copies a directory tree, refusing symlinks anywhere in the package.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), ExtError> {
+    fs::create_dir_all(dst).map_err(io_error)?;
+    for entry in fs::read_dir(src).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let file_type = entry.file_type().map_err(io_error)?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_symlink() {
+            return Err(ExtError::InvalidManifest(format!(
+                "symlink in extension package: {}",
+                entry.path().display()
+            )));
+        } else if file_type.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target).map_err(io_error)?;
+        } else {
+            return Err(ExtError::InvalidManifest(format!(
+                "unsupported special file in extension package: {}",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::{ExtError, ExtensionManager};
+    use crate::CapabilityGateway;
+    use crate::{Capability, ExtensionTier};
+    use sovera_core::{Capability as CoreCapability, GrantStore, Store};
+
+    fn manager(root: &Path) -> (ExtensionManager, Arc<CapabilityGateway>, Arc<Store>) {
+        let grants = Arc::new(GrantStore::open_in_memory().expect("grants"));
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+        let manager =
+            ExtensionManager::new(root.to_owned(), Arc::clone(&gateway), Arc::clone(&store));
+        (manager, gateway, store)
+    }
+
+    fn write_extension(dir: &Path, version: &str, scope: &str) {
+        std::fs::create_dir_all(dir).expect("extension dir");
+        let manifest = format!(
+            r#"
+id = "dev.example.managed"
+name = "Managed"
+version = "{version}"
+api = "0"
+tier = "script"
+entry = "main.lua"
+
+[[capabilities]]
+kind = "fs-read"
+value = "{scope}"
+"#
+        );
+        std::fs::write(dir.join("sovera.toml"), manifest).expect("write manifest");
+        std::fs::write(dir.join("main.lua"), b"-- managed").expect("write entry");
+    }
+
+    #[test]
+    fn install_list_disable_update_remove_flow() {
+        let base = tempfile::tempdir().expect("base");
+        let source = base.path().join("package");
+        write_extension(&source, "1.0.0", "/data/**");
+        let root = base.path().join("root");
+        let (manager, gateway, store) = manager(&root);
+
+        let manifest = manager.install_dir(&source).expect("install");
+        assert_eq!(manifest.version, "1.0.0");
+        assert!(
+            root.join("dev.example.managed")
+                .join("sovera.toml")
+                .exists()
+        );
+
+        let listed = manager.list();
+        assert_eq!(listed.len(), 1);
+        let status = manager.status("dev.example.managed").expect("status");
+        assert_eq!(status.name, "Managed");
+        assert_eq!(status.tier, ExtensionTier::Script);
+        assert!(!status.enabled, "fresh installs start disabled");
+        assert!(status.needs_regrant, "no grant yet");
+        manager
+            .check_loadable("dev.example.managed")
+            .expect("script loads");
+
+        gateway
+            .grants()
+            .grant(CoreCapability::FsRead, "/data/**")
+            .expect("grant");
+        assert!(
+            !manager
+                .status("dev.example.managed")
+                .expect("status")
+                .needs_regrant,
+            "grant covers the declared scope"
+        );
+
+        manager
+            .set_enabled("dev.example.managed", true)
+            .expect("enable");
+        assert!(
+            manager
+                .status("dev.example.managed")
+                .expect("status")
+                .enabled
+        );
+        manager
+            .set_enabled("dev.example.managed", false)
+            .expect("disable");
+        assert!(
+            !manager
+                .status("dev.example.managed")
+                .expect("status")
+                .enabled
+        );
+
+        // Update with a widened scope: needs a fresh grant.
+        let updated = base.path().join("package-v2");
+        write_extension(&updated, "1.1.0", "/other/**");
+        manager
+            .update("dev.example.managed", &updated)
+            .expect("update");
+        let status = manager.status("dev.example.managed").expect("status");
+        assert_eq!(status.version, "1.1.0");
+        assert!(status.needs_regrant, "new scope must need a regrant");
+        assert_eq!(
+            status.capabilities,
+            vec![Capability::FsRead("/other/**".to_owned())]
+        );
+
+        manager.remove("dev.example.managed").expect("remove");
+        assert!(!root.join("dev.example.managed").exists());
+        assert!(manager.list().is_empty());
+        assert!(matches!(
+            manager.status("dev.example.managed"),
+            Err(ExtError::UnknownExtension(_))
+        ));
+
+        assert!(store.verify_audit_chain(), "lifecycle audit chain intact");
+    }
+
+    #[test]
+    fn js_and_native_tiers_register_but_refuse_to_load() {
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("root");
+        let (manager, gateway, _store) = manager(&root);
+
+        for (tier, entry) in [("js", "main.js"), ("native", "plugin.so")] {
+            let dir = base.path().join(format!("pkg-{tier}"));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let manifest = format!(
+                "id = \"dev.example.{tier}\"\nname = \"T\"\nversion = \"0.1.0\"\napi = \"0\"\ntier = \"{tier}\"\nentry = \"{entry}\"\n"
+            );
+            std::fs::write(dir.join("sovera.toml"), manifest).expect("manifest");
+            std::fs::write(dir.join(entry), b"x").expect("entry");
+
+            manager.install_dir(&dir).expect("install registers");
+            assert!(gateway.manifest(&format!("dev.example.{tier}")).is_some());
+            match manager.check_loadable(&format!("dev.example.{tier}")) {
+                Err(ExtError::TierNotImplemented(message)) => {
+                    assert_eq!(
+                        message,
+                        format!("extension tier '{tier}' is not available in this build")
+                    );
+                }
+                other => panic!("expected TierNotImplemented, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_ids_are_reported() {
+        let base = tempfile::tempdir().expect("base");
+        let (manager, _gateway, _store) = manager(&base.path().join("root"));
+        assert!(matches!(
+            manager.info("dev.example.absent"),
+            Err(ExtError::UnknownExtension(_))
+        ));
+        assert!(matches!(
+            manager.set_enabled("dev.example.absent", true),
+            Err(ExtError::UnknownExtension(_))
+        ));
+        assert!(matches!(
+            manager.remove("dev.example.absent"),
+            Err(ExtError::UnknownExtension(_))
+        ));
+    }
+}

@@ -34,6 +34,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::CoreError;
+use crate::hooks::{OpContext, OpHook, after_op_all, before_transfer_all};
 use crate::is_non_local_path;
 use crate::ops::resolve_target;
 
@@ -59,14 +60,29 @@ pub struct TransferReport {
     pub files: usize,
     /// Human-readable descriptions of failed or mismatched files.
     pub failed: Vec<String>,
+    /// Denials, timeouts and panics from `after_op` hooks run after the
+    /// transfer. Empty when no hooks are registered.
+    pub hook_warnings: Vec<String>,
 }
 
 /// Runs bulk copies with bounded parallelism and cooperative cancellation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransferManager {
     backend: Arc<LocalBackend>,
     workers: usize,
     cancelled: Arc<AtomicBool>,
+    hooks: Arc<Vec<Arc<dyn OpHook>>>,
+}
+
+impl std::fmt::Debug for TransferManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransferManager")
+            .field("workers", &self.workers)
+            .field("cancelled", &self.cancelled.load(Ordering::SeqCst))
+            .field("hooks", &self.hooks.len())
+            .finish()
+    }
 }
 
 impl Default for TransferManager {
@@ -84,7 +100,20 @@ impl TransferManager {
             backend: Arc::new(LocalBackend::new()),
             workers: workers.max(1),
             cancelled: Arc::new(AtomicBool::new(false)),
+            hooks: Arc::new(Vec::new()),
         }
+    }
+
+    /// Replaces the registered transfer hooks (empty by default).
+    ///
+    /// With hooks set, [`Self::copy_many`] calls `before_transfer` for every
+    /// file before starting any copy: a denial, panic or budget timeout
+    /// (500 ms, see [`crate::hooks`]) aborts the whole transfer
+    /// fail-closed. After a completed transfer, `after_op` runs per file
+    /// and its failures land in [`TransferReport::hook_warnings`]. With no
+    /// hooks set, behaviour is unchanged.
+    pub fn set_hooks(&mut self, hooks: Vec<Arc<dyn OpHook>>) {
+        self.hooks = Arc::new(hooks);
     }
 
     /// Requests cancellation of all in-flight and future transfers.
@@ -112,7 +141,10 @@ impl TransferManager {
     /// or during the transfer. Storage failures are per-file and collected in
     /// [`TransferReport::failed`] instead. Returns [`CoreError::Vfs`] wrapping
     /// [`VfsError::Unsupported`] when a source or destination is a SAF or
-    /// otherwise non-local path; no task is spawned in that case.
+    /// otherwise non-local path; no task is spawned in that case. Likewise,
+    /// when hooks are set, a `before_transfer` denial, panic or budget
+    /// timeout aborts the transfer before any file is copied, with the
+    /// reason in the error message.
     pub async fn copy_many<F>(
         &self,
         pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)>,
@@ -130,6 +162,22 @@ impl TransferManager {
                 if is_non_local_path(path) {
                     return Err(CoreError::Vfs(VfsError::Unsupported(format!(
                         "{path}: transfer manager is local-only in M4; SAF roots are not supported"
+                    ))));
+                }
+            }
+        }
+
+        // Hook gate: every file is vetted before any copy starts, so a
+        // denial aborts the whole transfer with nothing written.
+        let hook_pairs: Vec<(VfsPath, VfsPath)> = pairs
+            .iter()
+            .map(|(src, dst, _)| (src.clone(), dst.clone()))
+            .collect();
+        if !self.hooks.is_empty() {
+            for (src, dst) in &hook_pairs {
+                if let Err(reason) = before_transfer_all(&self.hooks, src, dst).await {
+                    return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                        "hook denied transfer {src} -> {dst}: {reason}"
                     ))));
                 }
             }
@@ -223,10 +271,22 @@ impl TransferManager {
             return Err(CoreError::Cancelled);
         }
 
+        // `after_op` per completed file, reusing the op context with the
+        // destination as primary path. Failures are warnings only; a
+        // cancelled transfer returns above and skips this notification.
+        let mut hook_warnings = Vec::new();
+        if !self.hooks.is_empty() {
+            for (src, dst) in &hook_pairs {
+                let ctx = OpContext::new("transfer", dst.clone()).with_secondary(src.clone());
+                after_op_all(&self.hooks, &ctx, &mut hook_warnings).await;
+            }
+        }
+
         Ok(TransferReport {
             bytes,
             files: files_ok,
             failed,
+            hook_warnings,
         })
     }
 }

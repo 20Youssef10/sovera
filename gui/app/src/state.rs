@@ -38,6 +38,31 @@ impl ViewMode {
     }
 }
 
+/// Value-free mirror of one extension's manager status (ADR-0017 D5).
+///
+/// This is the face-side projection of `sovera_ext::ExtStatus`: capability
+/// payloads (scopes, URLs) never cross into `GuiApp`, only their count does,
+/// so the snapshot stays safe to hand to a11y trees and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtView {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub tier: String,
+    pub enabled: bool,
+    pub needs_regrant: bool,
+    pub capability_count: usize,
+}
+
+/// An extension mutation queued by [`GuiApp::handle_action`] for the face
+/// wiring to apply to the `ExtensionManager`, then re-list into the mirror.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtCommand {
+    Enable(String),
+    Disable(String),
+    Remove(String),
+}
+
 /// All mutable state behind the native shell.
 #[derive(Debug)]
 pub struct GuiApp {
@@ -56,6 +81,9 @@ pub struct GuiApp {
     pub(crate) view: ViewMode,
     pub(crate) palette_open: bool,
     pub(crate) help_open: bool,
+    pub(crate) extensions_open: bool,
+    pub(crate) extensions: Vec<ExtView>,
+    pub(crate) ext_commands: Vec<ExtCommand>,
     pub(crate) quitting: bool,
 }
 
@@ -80,6 +108,9 @@ impl GuiApp {
             view: ViewMode::List,
             palette_open: false,
             help_open: false,
+            extensions_open: false,
+            extensions: Vec::new(),
+            ext_commands: Vec::new(),
             quitting: false,
         })
     }
@@ -141,6 +172,24 @@ impl GuiApp {
         } else {
             String::from("Layout: LTR")
         };
+    }
+
+    /// Replaces the extensions mirror with the face wiring's current list.
+    ///
+    /// The desktop face feeds this from `ExtensionManager::list`; Android
+    /// leaves it empty unless a host seeds it. Headless tests drive it
+    /// directly: no manager exists in this state machine.
+    pub fn set_extensions(&mut self, extensions: Vec<ExtView>) {
+        self.extensions = extensions;
+    }
+
+    /// Drains the pending extension commands queued by
+    /// [`GuiApp::handle_action`], oldest first.
+    ///
+    /// The face wiring owns the `ExtensionManager` (desktop) or drops them
+    /// after logging (Android, ADR-0017 D5: no manager wired there).
+    pub fn take_ext_commands(&mut self) -> Vec<ExtCommand> {
+        std::mem::take(&mut self.ext_commands)
     }
 
     /// Applies one UI intent. Failures are reported in the status line rather
@@ -229,6 +278,39 @@ impl GuiApp {
                 self.view = self.view.next();
                 self.status = format!("View: {}", self.view.label());
             }
+            GuiAction::OpenExtensions => {
+                // State-wise no-op for the mirror itself: the panel opens
+                // over the current list, which only the face wiring refreshes.
+                self.extensions_open = true;
+                self.status = String::from("Extensions");
+            }
+            GuiAction::EnableExtension(id) => {
+                if let Some(entry) = self.extensions.iter_mut().find(|entry| entry.id == id) {
+                    entry.enabled = true;
+                    self.status = format!("Extension enabled: {id}");
+                    self.ext_commands.push(ExtCommand::Enable(id));
+                } else {
+                    self.status = format!("Unknown extension: {id}");
+                }
+            }
+            GuiAction::DisableExtension(id) => {
+                if let Some(entry) = self.extensions.iter_mut().find(|entry| entry.id == id) {
+                    entry.enabled = false;
+                    self.status = format!("Extension disabled: {id}");
+                    self.ext_commands.push(ExtCommand::Disable(id));
+                } else {
+                    self.status = format!("Unknown extension: {id}");
+                }
+            }
+            GuiAction::RemoveExtension(id) => {
+                if let Some(position) = self.extensions.iter().position(|entry| entry.id == id) {
+                    self.extensions.remove(position);
+                    self.status = format!("Extension removed: {id}");
+                    self.ext_commands.push(ExtCommand::Remove(id));
+                } else {
+                    self.status = format!("Unknown extension: {id}");
+                }
+            }
             GuiAction::Help => {
                 self.help_open = !self.help_open;
                 self.status = if self.help_open {
@@ -254,6 +336,7 @@ impl GuiApp {
             tab_count: self.tabs.len(),
             selected: self.selected,
             status: self.status.clone(),
+            extensions: self.extensions.clone(),
         }
     }
 

@@ -21,6 +21,17 @@ use sovera_vfs::{
     ConflictPolicy, Entry, EntryKind, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath,
 };
 
+mod archive;
+mod ext;
+
+pub use archive::{run_archive_extract, run_archive_list};
+pub use ext::{
+    DoctorReport, doctor_report, open_default_manager, open_manager_at, run_doctor,
+    run_ext_disable, run_ext_enable, run_ext_info, run_ext_install, run_ext_list, run_ext_remove,
+    run_ext_update, tui_snapshot,
+};
+pub use sovera_ext::{ExtStatus, ExtensionManager};
+
 /// Version stamped into every JSON document emitted by this crate.
 ///
 /// Bump it only together with a documented schema change.
@@ -226,7 +237,7 @@ struct CommandOutput<'a, T: serde::Serialize> {
 }
 
 /// Serialises one command result inside the common envelope.
-fn render_command_json<T: serde::Serialize>(
+pub(crate) fn render_command_json<T: serde::Serialize>(
     command: &str,
     dry_run: bool,
     result: &T,
@@ -817,6 +828,12 @@ async fn perform_plan(
     let journal = if dry_run {
         None
     } else {
+        // TODO(M5-B follow-up): core hooks have landed
+        // (`sovera_core::hooks::{OpHook, HookDecision}` +
+        // `OpsEngine::set_hooks`), but B exposes no ExtensionHooks wrapper
+        // around its gateway/manager yet (ADR-0017 D4). Register one here
+        // via `engine.set_hooks(vec![extension_hooks])` once it exists; the
+        // engine runs hook-free exactly as before M5 until then.
         Some(OpsEngine::new().execute(plan.clone()).await?)
     };
     let result = summarise_plan(&plan, journal.as_ref());

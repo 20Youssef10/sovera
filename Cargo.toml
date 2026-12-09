@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sovera-a11y",
+    "crates/sovera-archive",
     "crates/sovera-core",
     "crates/sovera-ext",
     "crates/sovera-extwasm",
@@ -23,6 +24,7 @@ members = [
 # build can see it, but the NDK feature must never leak into host jobs.
 default-members = [
     "crates/sovera-a11y",
+    "crates/sovera-archive",
     "crates/sovera-core",
     "crates/sovera-ext",
     "crates/sovera-extwasm",
@@ -71,6 +73,18 @@ toml = "0.8"
 trash = "5"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 blake3 = "1.5"
+# ADR-0017 D3 archive codecs. zip stays on the 2.x line (locked 2.6.1); the
+# 9.x preview is not adopted mid-milestone. sevenz-rust keeps its optional
+# `bzip2` feature (which pins bzip2 ^0.4.4) off: `compress` only. `unrar` is
+# consumed solely by sovera-archive behind its opt-in `rar` feature.
+bzip2 = "0.6"
+flate2 = "1"
+sevenz-rust = { version = "0.6", default-features = false, features = ["compress"] }
+tar = "0.4"
+unrar = "0.5"
+xz2 = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "time"] }
+zstd = "0.14"
 
 # Internal crates actually consumed today (Cargo 1.100 warns on unused
 # workspace dependencies; add others back when their milestones land).

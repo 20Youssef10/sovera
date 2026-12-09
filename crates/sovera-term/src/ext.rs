@@ -1,0 +1,961 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 SOVERA contributors
+
+//! Extension manager face for the CLI (`sovera ext ...`, `sovera doctor`).
+//!
+//! Operates on workstream B's [`ExtensionManager`] (ADR-0017 D5) rooted at
+//! the config extensions directory: `<config-dir>/extensions`, where the
+//! config directory comes from `sovera_core::config::default_path()`'s
+//! parent (`$SOVERA_CONFIG_DIR`, else `dirs::config_dir()/sovera`, else
+//! `./.sovera`). Grants and the audit chain live in `<config-dir>/state.db`
+//! (core exposes no store-path helper, so the database sits beside
+//! `config.toml`); the grant store and audit store are opened on that path
+//! and shared with the capability gateway, as B's gateway docs prescribe.
+//!
+//! Face-specific behaviour on top of the manager:
+//!
+//! - `install` grants every scoped manifest capability after printing them
+//!   (the grant prompt for this non-interactive face; `--yes-grant-all` is
+//!   the scripted consent flag) and enables the extension. `--dry-run`
+//!   copies and grants nothing.
+//! - `install`/`update`/`enable` refuse the not-yet-loadable `js`/`native`
+//!   tiers with B's `TierNotImplemented` message before any state changes
+//!   (B registers such tiers; loading them is refused — see
+//!   [`ExtensionManager::check_loadable`]).
+//! - The enabled set itself is session-scoped in B's gateway, so a fresh
+//!   CLI process lists disk-installed extensions as disabled until enabled
+//!   in that process; install/update enable within their own invocation.
+//!
+//! Exit codes follow ADR-0017 D5 via [`ext_to_cli`]: not-granted /
+//! signature / hash / registry-unconfigured 4, tier / companion / timeout /
+//! protocol / script 5, invalid manifest 2, unknown extension 6, I/O 3.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Serialize;
+use sovera_core::{Capability as CoreCapability, GrantStore, Store};
+use sovera_ext::{
+    Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
+    ExtensionManifest, ExtensionTier, parse_manifest,
+};
+
+use crate::{CliError, SCHEMA_VERSION, render_command_json};
+
+/// Directory holding user configuration and state.
+///
+/// Derived from `sovera_core::config::default_path()` (that is,
+/// `$SOVERA_CONFIG_DIR/config.toml`, else `dirs::config_dir()/sovera/
+/// config.toml`, else `./.sovera/config.toml`) by taking its parent, so the
+/// CLI resolves the same directory core configuration does.
+pub fn config_dir() -> PathBuf {
+    sovera_core::config::default_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(".sovera"))
+}
+
+/// Directory extensions are installed into: `<config-dir>/extensions`.
+pub fn extensions_root() -> PathBuf {
+    config_dir().join("extensions")
+}
+
+/// State database holding grants and the audit chain: `<config-dir>/state.db`.
+pub fn state_db_path() -> PathBuf {
+    config_dir().join("state.db")
+}
+
+/// Stable lowercase label for an extension tier.
+fn tier_label(tier: ExtensionTier) -> &'static str {
+    match tier {
+        ExtensionTier::Wasm => "wasm",
+        ExtensionTier::Script => "script",
+        ExtensionTier::Native => "native",
+        ExtensionTier::Js => "js",
+    }
+}
+
+/// Stable label for one requested capability, `"<kind> <scope>"` or the bare
+/// kind for scope-less capabilities such as `ui.palette`.
+fn capability_label(capability: &ExtCapability) -> String {
+    match capability {
+        ExtCapability::FsRead(scope) => format!("fs.read {scope}"),
+        ExtCapability::FsWrite(scope) => format!("fs.write {scope}"),
+        ExtCapability::UiPalette => "ui.palette".to_owned(),
+        ExtCapability::NetFetch(origin) => format!("net.fetch {origin}"),
+    }
+}
+
+/// Maps a manifest capability to its grant-store counterpart and scope.
+/// `UiPalette` has no core counterpart (ADR-0017 D4) and needs no grant.
+fn core_capability(capability: &ExtCapability) -> Option<(CoreCapability, &str)> {
+    match capability {
+        ExtCapability::FsRead(scope) => Some((CoreCapability::FsRead, scope)),
+        ExtCapability::FsWrite(scope) => Some((CoreCapability::FsWrite, scope)),
+        ExtCapability::NetFetch(origin) => Some((CoreCapability::NetFetch, origin)),
+        ExtCapability::UiPalette => None,
+    }
+}
+
+/// Whether any scoped capability in `capabilities` lacks a stored grant.
+fn needs_regrant_for(grants: &GrantStore, capabilities: &[ExtCapability]) -> bool {
+    capabilities
+        .iter()
+        .filter_map(core_capability)
+        .any(|(capability, scope)| !grants.check(capability, scope).unwrap_or(false))
+}
+
+/// Grants every scoped capability in `manifest`; returns how many grants
+/// were written.
+fn grant_manifest(
+    manager: &ExtensionManager,
+    manifest: &ExtensionManifest,
+) -> Result<usize, CliError> {
+    let grants = manager.gateway().grants();
+    let mut granted = 0;
+    for capability in &manifest.capabilities {
+        if let Some((core, scope)) = core_capability(capability) {
+            grants
+                .grant(core, scope)
+                .map_err(|error| CliError::Io(error.to_string()))?;
+            granted += 1;
+        }
+    }
+    Ok(granted)
+}
+
+/// Maps B's [`ExtError`] onto the stable CLI exit-code table (ADR-0017 D5).
+fn ext_to_cli(error: &ExtError) -> CliError {
+    match error {
+        ExtError::NotGranted(_) | ExtError::InvalidSignature(_) | ExtError::HashMismatch(_) => {
+            CliError::PermissionDenied(error.to_string())
+        }
+        ExtError::RegistryUnconfigured => CliError::PermissionDenied(error.to_string()),
+        ExtError::TierNotImplemented(_)
+        | ExtError::Timeout
+        | ExtError::CompanionUnavailable(_)
+        | ExtError::CompanionExited
+        | ExtError::Protocol(_)
+        | ExtError::Script(_) => CliError::Backend(error.to_string()),
+        ExtError::UnknownExtension(id) => CliError::NotFound(format!("extension '{id}'")),
+        ExtError::InvalidManifest(_) => CliError::Usage(error.to_string()),
+        ExtError::Io(message) => CliError::Io(message.clone()),
+    }
+}
+
+/// Opens a manager on `root` with grants/audit in the database at
+/// `state_db` (created, with parent directories, when missing).
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] when either store cannot be opened.
+pub fn open_manager_at(root: &Path, state_db: &Path) -> Result<ExtensionManager, CliError> {
+    let grants =
+        Arc::new(GrantStore::open(state_db).map_err(|error| CliError::Io(error.to_string()))?);
+    let store = Arc::new(Store::open(state_db).map_err(|error| CliError::Io(error.to_string()))?);
+    let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+    Ok(ExtensionManager::new(root.to_path_buf(), gateway, store))
+}
+
+/// Opens the manager at the default locations ([`extensions_root`] and
+/// [`state_db_path`]).
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] when a store cannot be opened.
+pub fn open_default_manager() -> Result<ExtensionManager, CliError> {
+    open_manager_at(&extensions_root(), &state_db_path())
+}
+
+/// JSON projection of B's [`ExtStatus`] with string tier/capability labels,
+/// keeping the CLI document identical in shape to the TUI snapshot fields.
+#[derive(Serialize)]
+struct ExtStatusJson {
+    id: String,
+    name: String,
+    version: String,
+    tier: String,
+    enabled: bool,
+    needs_regrant: bool,
+    capabilities: Vec<String>,
+}
+
+fn status_json(status: &ExtStatus) -> ExtStatusJson {
+    ExtStatusJson {
+        id: status.id.clone(),
+        name: status.name.clone(),
+        version: status.version.clone(),
+        tier: tier_label(status.tier).to_owned(),
+        enabled: status.enabled,
+        needs_regrant: status.needs_regrant,
+        capabilities: status.capabilities.iter().map(capability_label).collect(),
+    }
+}
+
+/// Result document for `ext list`.
+#[derive(Serialize)]
+struct ExtListResult {
+    extensions: Vec<ExtStatusJson>,
+    total: usize,
+}
+
+/// Result document for `ext info` (status fields plus the entry artefact).
+#[derive(Serialize)]
+struct ExtInfoResult {
+    #[serde(flatten)]
+    status: ExtStatusJson,
+    entry: String,
+}
+
+/// Result document for `ext install`.
+#[derive(Serialize)]
+struct ExtInstallResult {
+    id: String,
+    installed: bool,
+    granted: bool,
+    enabled: bool,
+    root: String,
+    capabilities: Vec<String>,
+}
+
+/// Result document for `ext enable` / `ext disable`.
+#[derive(Serialize)]
+struct ExtToggleResult {
+    id: String,
+    enabled: bool,
+}
+
+/// Result document for `ext remove`.
+#[derive(Serialize)]
+struct ExtRemoveResult {
+    id: String,
+    removed: bool,
+}
+
+/// Result document for `ext update`.
+#[derive(Serialize)]
+struct ExtUpdateResult {
+    id: String,
+    updated: bool,
+    needs_regrant: bool,
+    capabilities: Vec<String>,
+}
+
+/// Entry artefact for `id`: the gateway registration when present in this
+/// process, else the on-disk manifest. Unsafe ids never reach the disk
+/// fallback.
+fn entry_of(manager: &ExtensionManager, id: &str) -> String {
+    if let Some(manifest) = manager.gateway().manifest(id) {
+        return manifest.entry;
+    }
+    if id.contains('/') || id.contains('\\') || id.contains('\0') {
+        return String::new();
+    }
+    let path = manager.root().join(id).join("sovera.toml");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| parse_manifest(&text).ok())
+        .map(|manifest| manifest.entry)
+        .unwrap_or_default()
+}
+
+/// Refuses not-yet-loadable tiers with B's stable message, before any state
+/// change. B registers js/native; this face simply will not install or
+/// update to a tier it cannot load.
+fn refuse_unavailable_tier(manifest: &ExtensionManifest) -> Result<(), CliError> {
+    match manifest.tier {
+        ExtensionTier::Js | ExtensionTier::Native => {
+            Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
+                "extension tier '{}' is not available in this build",
+                tier_label(manifest.tier)
+            ))))
+        }
+        ExtensionTier::Wasm | ExtensionTier::Script => Ok(()),
+    }
+}
+
+fn require_entry_file(src_dir: &Path, manifest: &ExtensionManifest) -> Result<(), CliError> {
+    if !src_dir.join(&manifest.entry).is_file() {
+        return Err(CliError::Usage(format!(
+            "manifest entry '{}' not found in {}",
+            manifest.entry,
+            src_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves an install/update source (directory or `sovera.toml` file) to
+/// its directory plus parsed manifest.
+fn read_source(src: &Path) -> Result<(PathBuf, ExtensionManifest), CliError> {
+    let src_dir = if src.is_dir() {
+        src.to_path_buf()
+    } else if src.is_file() {
+        src.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                CliError::Usage(format!(
+                    "cannot determine extension directory for {}",
+                    src.display()
+                ))
+            })?
+    } else {
+        return Err(CliError::NotFound(src.display().to_string()));
+    };
+    let manifest_path = src_dir.join("sovera.toml");
+    if !manifest_path.is_file() {
+        return Err(CliError::NotFound(manifest_path.display().to_string()));
+    }
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|error| CliError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest = parse_manifest(&text).map_err(|error| {
+        CliError::Usage(format!(
+            "invalid manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    Ok((src_dir, manifest))
+}
+
+// ---------------------------------------------------------------------------
+// Command runners (default manager) and their manager-parameterised cores
+// ---------------------------------------------------------------------------
+
+fn with_default<T>(
+    run: impl FnOnce(&ExtensionManager) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let manager = open_default_manager()?;
+    run(&manager)
+}
+
+/// `sovera ext list`.
+pub fn run_ext_list(json: bool) -> Result<String, CliError> {
+    with_default(|manager| list_with(manager, json))
+}
+
+fn list_with(manager: &ExtensionManager, json: bool) -> Result<String, CliError> {
+    let statuses = manager.list();
+    if json {
+        let extensions: Vec<ExtStatusJson> = statuses.iter().map(status_json).collect();
+        let total = extensions.len();
+        render_command_json("ext.list", false, &ExtListResult { extensions, total })
+    } else if statuses.is_empty() {
+        Ok("no extensions installed\n".to_owned())
+    } else {
+        let mut output = String::new();
+        for status in &statuses {
+            output.push_str(&format!(
+                "{} {} {} {} enabled={} regrant={}\n",
+                status.id,
+                status.name,
+                status.version,
+                tier_label(status.tier),
+                status.enabled,
+                status.needs_regrant
+            ));
+        }
+        Ok(output)
+    }
+}
+
+/// `sovera ext info <id>`.
+pub fn run_ext_info(id: &str, json: bool) -> Result<String, CliError> {
+    with_default(|manager| info_with(manager, id, json))
+}
+
+fn info_with(manager: &ExtensionManager, id: &str, json: bool) -> Result<String, CliError> {
+    let status = manager.info(id).map_err(|error| ext_to_cli(&error))?;
+    let entry = entry_of(manager, id);
+    if json {
+        render_command_json(
+            "ext.info",
+            false,
+            &ExtInfoResult {
+                status: status_json(&status),
+                entry,
+            },
+        )
+    } else {
+        Ok(format!(
+            "{} {} {} {} enabled={} regrant={} entry={}\n",
+            status.id,
+            status.name,
+            status.version,
+            tier_label(status.tier),
+            status.enabled,
+            status.needs_regrant,
+            entry
+        ))
+    }
+}
+
+/// `sovera ext install <path> [--dry-run] [--yes-grant-all]`.
+pub fn run_ext_install(
+    path: &str,
+    dry_run: bool,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    with_default(|manager| install_with(manager, Path::new(path), dry_run, grant_all, json))
+}
+
+fn install_with(
+    manager: &ExtensionManager,
+    src: &Path,
+    dry_run: bool,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let _ = grant_all; // Consent flag for scripts; grants always follow the printed list.
+    let (src_dir, manifest) = read_source(src)?;
+    refuse_unavailable_tier(&manifest)?;
+    require_entry_file(&src_dir, &manifest)?;
+    let dest = manager.root().join(&manifest.id);
+    let capabilities: Vec<String> = manifest.capabilities.iter().map(capability_label).collect();
+    if dry_run {
+        let result = ExtInstallResult {
+            id: manifest.id.clone(),
+            installed: false,
+            granted: false,
+            enabled: false,
+            root: dest.display().to_string(),
+            capabilities,
+        };
+        return render_install(&result, true, json);
+    }
+    let installed = manager
+        .install_dir(&src_dir)
+        .map_err(|error| ext_to_cli(&error))?;
+    let granted = grant_manifest(manager, &installed)? > 0;
+    manager
+        .set_enabled(&installed.id, true)
+        .map_err(|error| ext_to_cli(&error))?;
+    let enabled = manager
+        .info(&installed.id)
+        .map(|status| status.enabled)
+        .unwrap_or(false);
+    let result = ExtInstallResult {
+        id: installed.id.clone(),
+        installed: true,
+        granted,
+        enabled,
+        root: dest.display().to_string(),
+        capabilities,
+    };
+    render_install(&result, false, json)
+}
+
+fn render_install(
+    result: &ExtInstallResult,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        render_command_json("ext.install", dry_run, result)
+    } else {
+        let mut output = String::new();
+        for capability in &result.capabilities {
+            output.push_str(&format!("grant {capability}\n"));
+        }
+        output.push_str(&format!(
+            "{} {} {} (enabled={})\n",
+            if dry_run {
+                "would install"
+            } else {
+                "installed"
+            },
+            result.id,
+            result.root,
+            result.enabled
+        ));
+        Ok(output)
+    }
+}
+
+/// `sovera ext disable <id>`.
+pub fn run_ext_disable(id: &str, json: bool) -> Result<String, CliError> {
+    with_default(|manager| toggle_with(manager, id, false, json))
+}
+
+/// `sovera ext enable <id>`.
+pub fn run_ext_enable(id: &str, json: bool) -> Result<String, CliError> {
+    with_default(|manager| toggle_with(manager, id, true, json))
+}
+
+fn toggle_with(
+    manager: &ExtensionManager,
+    id: &str,
+    enable: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    manager.info(id).map_err(|error| ext_to_cli(&error))?;
+    if enable {
+        // Loading-adjacent: refuse js/native tiers here too (exit 5).
+        manager
+            .check_loadable(id)
+            .map_err(|error| ext_to_cli(&error))?;
+    }
+    manager
+        .set_enabled(id, enable)
+        .map_err(|error| ext_to_cli(&error))?;
+    let enabled = manager
+        .info(id)
+        .map(|status| status.enabled)
+        .unwrap_or(enable);
+    if json {
+        render_command_json(
+            if enable { "ext.enable" } else { "ext.disable" },
+            false,
+            &ExtToggleResult {
+                id: id.to_owned(),
+                enabled,
+            },
+        )
+    } else {
+        Ok(format!("{id} enabled={enabled}\n"))
+    }
+}
+
+/// Converts installed extensions into the TUI panel snapshot rows.
+pub fn tui_snapshot(manager: &ExtensionManager) -> Vec<sovera_tui::ExtStatus> {
+    manager.list()
+}
+
+/// `sovera ext remove <id>`.
+pub fn run_ext_remove(id: &str, json: bool) -> Result<String, CliError> {
+    with_default(|manager| remove_with(manager, id, json))
+}
+
+fn remove_with(manager: &ExtensionManager, id: &str, json: bool) -> Result<String, CliError> {
+    manager.remove(id).map_err(|error| ext_to_cli(&error))?;
+    if json {
+        render_command_json(
+            "ext.remove",
+            false,
+            &ExtRemoveResult {
+                id: id.to_owned(),
+                removed: true,
+            },
+        )
+    } else {
+        Ok(format!("removed {id}\n"))
+    }
+}
+
+/// `sovera ext update <path> [--dry-run] [--yes-grant-all]`.
+pub fn run_ext_update(
+    path: &str,
+    dry_run: bool,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    with_default(|manager| update_with(manager, Path::new(path), dry_run, grant_all, json))
+}
+
+fn update_with(
+    manager: &ExtensionManager,
+    src: &Path,
+    dry_run: bool,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let (src_dir, manifest) = read_source(src)?;
+    refuse_unavailable_tier(&manifest)?;
+    require_entry_file(&src_dir, &manifest)?;
+    let previous = manager
+        .info(&manifest.id)
+        .map_err(|error| ext_to_cli(&error))?;
+    let capabilities: Vec<String> = manifest.capabilities.iter().map(capability_label).collect();
+    if dry_run {
+        let result = ExtUpdateResult {
+            id: manifest.id.clone(),
+            updated: false,
+            needs_regrant: needs_regrant_for(manager.gateway().grants(), &manifest.capabilities),
+            capabilities,
+        };
+        return render_update(&result, true, json);
+    }
+    let updated = manager
+        .update(&manifest.id, &src_dir)
+        .map_err(|error| ext_to_cli(&error))?;
+    if grant_all {
+        grant_manifest(manager, &updated)?;
+    }
+    manager
+        .set_enabled(&updated.id, previous.enabled)
+        .map_err(|error| ext_to_cli(&error))?;
+    let needs_regrant = manager
+        .info(&updated.id)
+        .map(|status| status.needs_regrant)
+        .unwrap_or(true);
+    let result = ExtUpdateResult {
+        id: updated.id.clone(),
+        updated: true,
+        needs_regrant,
+        capabilities,
+    };
+    render_update(&result, false, json)
+}
+
+fn render_update(result: &ExtUpdateResult, dry_run: bool, json: bool) -> Result<String, CliError> {
+    if json {
+        render_command_json("ext.update", dry_run, result)
+    } else {
+        Ok(format!(
+            "{} {} regrant={}\n",
+            if dry_run { "would update" } else { "updated" },
+            result.id,
+            result.needs_regrant
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Doctor: companion (sovera-extwasm) availability probe
+// ---------------------------------------------------------------------------
+
+/// Minimal `sovera doctor` report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    /// JSON envelope version; always [`SCHEMA_VERSION`] today.
+    pub schema_version: u32,
+    /// `"available"` when the companion binary resolves, else `"absent"`.
+    pub wasm_host: String,
+    /// Resolved companion path, when available.
+    pub companion_path: Option<String>,
+    /// SOVERA version (workspace version via `sovera_core::version`).
+    pub version: String,
+}
+
+/// Resolves the companion binary: an explicit override wins, otherwise the
+/// sibling of `exe`. Returns `Some(path)` only for an existing executable
+/// file.
+pub fn resolve_companion(exe: &Path, override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+    let candidate = exe.parent()?.join(companion_name());
+    is_executable_file(&candidate).then_some(candidate)
+}
+
+fn companion_name() -> &'static str {
+    if cfg!(windows) {
+        "sovera-extwasm.exe"
+    } else {
+        "sovera-extwasm"
+    }
+}
+
+/// Whether `path` is a regular file the current user could execute.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Builds a doctor report for the binary at `exe` with an optional
+/// `$SOVERA_EXTWASM`-style override. Pure apart from filesystem probes, so
+/// tests can drive it with fixture paths and never mutate the environment.
+pub fn doctor_report(exe: &Path, override_path: Option<&Path>) -> DoctorReport {
+    let companion = resolve_companion(exe, override_path);
+    DoctorReport {
+        schema_version: SCHEMA_VERSION,
+        wasm_host: if companion.is_some() {
+            "available"
+        } else {
+            "absent"
+        }
+        .to_owned(),
+        companion_path: companion.map(|path| path.display().to_string()),
+        version: sovera_core::version().to_owned(),
+    }
+}
+
+/// `sovera doctor`. The companion is `$SOVERA_EXTWASM` when set, else the
+/// sibling of the current executable.
+pub fn run_doctor(json: bool) -> Result<String, CliError> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sovera"));
+    let override_path = std::env::var_os("SOVERA_EXTWASM").map(PathBuf::from);
+    let report = doctor_report(&exe, override_path.as_deref());
+    if json {
+        serde_json::to_string(&report).map_err(|error| CliError::Io(error.to_string()))
+    } else {
+        Ok(format!(
+            "wasm_host: {}\ncompanion_path: {}\nversion: {}\n",
+            report.wasm_host,
+            report.companion_path.as_deref().unwrap_or("-"),
+            report.version
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use super::{
+        doctor_report, info_with, install_with, is_executable_file, list_with, needs_regrant_for,
+        resolve_companion, toggle_with, update_with,
+    };
+    use crate::CliError;
+    use sovera_core::{Capability as CoreCapability, GrantStore, Store};
+    use sovera_ext::{CapabilityGateway, ExtensionManager};
+
+    fn test_manager(root: &Path) -> ExtensionManager {
+        let grants = Arc::new(GrantStore::open_in_memory().expect("grants"));
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+        ExtensionManager::new(root.to_path_buf(), gateway, store)
+    }
+
+    fn write_source_ext(
+        parent: &Path,
+        dirname: &str,
+        id: &str,
+        version: &str,
+        tier: &str,
+        entry: &str,
+        extra_capabilities: &str,
+    ) -> PathBuf {
+        let dir = parent.join(dirname);
+        std::fs::create_dir_all(&dir).expect("create source dir");
+        std::fs::write(dir.join(entry), b"-- entry\n").expect("write entry");
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"Example {id}\"\nversion = \"{version}\"\napi = \"0\"\ntier = \"{tier}\"\nentry = \"{entry}\"\n{extra_capabilities}"
+        );
+        std::fs::write(dir.join("sovera.toml"), manifest).expect("write manifest");
+        dir
+    }
+
+    fn read_capability_block(scope: &str) -> String {
+        format!("[[capabilities]]\nkind = \"fs-read\"\nvalue = \"{scope}\"\n")
+    }
+
+    #[test]
+    fn install_grants_then_list_disable_enable_round_trip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let src = write_source_ext(
+            dir.path(),
+            "src-v1",
+            "dev.example.tagger",
+            "0.1.0",
+            "script",
+            "main.lua",
+            &read_capability_block(&scope),
+        );
+        let root = dir.path().join("extensions");
+        let manager = test_manager(&root);
+
+        let output = install_with(&manager, &src, false, false, true).expect("install");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["schema_version"], 1);
+        assert_eq!(document["command"], "ext.install");
+        assert_eq!(document["result"]["id"], "dev.example.tagger");
+        assert_eq!(document["result"]["installed"], true);
+        assert_eq!(document["result"]["granted"], true);
+        assert_eq!(document["result"]["enabled"], true);
+
+        let status = manager.info("dev.example.tagger").expect("status");
+        assert!(status.enabled && !status.needs_regrant);
+        assert!(
+            manager
+                .gateway()
+                .grants()
+                .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
+                .expect("grant check")
+        );
+
+        let listed = list_with(&manager, true).expect("list json");
+        let document: serde_json::Value = serde_json::from_str(&listed).expect("valid JSON");
+        assert_eq!(document["command"], "ext.list");
+        assert_eq!(document["result"]["total"], 1);
+        assert_eq!(document["result"]["extensions"][0]["tier"], "script");
+        assert_eq!(
+            document["result"]["extensions"][0]["capabilities"][0],
+            format!("fs.read {scope}")
+        );
+
+        let info = info_with(&manager, "dev.example.tagger", true).expect("info json");
+        let document: serde_json::Value = serde_json::from_str(&info).expect("valid JSON");
+        assert_eq!(document["result"]["entry"], "main.lua");
+
+        let disabled = toggle_with(&manager, "dev.example.tagger", false, true).expect("disable");
+        let document: serde_json::Value = serde_json::from_str(&disabled).expect("valid JSON");
+        assert_eq!(document["result"]["enabled"], false);
+        let enabled = toggle_with(&manager, "dev.example.tagger", true, false).expect("enable");
+        assert_eq!(enabled, "dev.example.tagger enabled=true\n");
+    }
+
+    #[test]
+    fn dry_run_install_and_update_raise_no_writes_and_new_scopes_need_regrant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let src = write_source_ext(
+            dir.path(),
+            "src-v1",
+            "dev.example.tagger",
+            "0.1.0",
+            "script",
+            "main.lua",
+            &read_capability_block(&scope),
+        );
+        let root = dir.path().join("extensions");
+        let manager = test_manager(&root);
+
+        let preview = install_with(&manager, &src, true, false, true).expect("dry install");
+        let document: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
+        assert_eq!(document["dry_run"], true);
+        assert_eq!(document["result"]["installed"], false);
+        assert!(manager.list().is_empty(), "dry run must not install");
+
+        install_with(&manager, &src, false, false, true).expect("install");
+
+        let widened_caps = format!(
+            "[[capabilities]]\nkind = \"fs-write\"\nvalue = \"{}/out/**\"\n",
+            dir.path().display()
+        );
+        let src_v2 = write_source_ext(
+            dir.path(),
+            "src-v2",
+            "dev.example.tagger",
+            "0.2.0",
+            "script",
+            "main.lua",
+            &format!("{}{widened_caps}", read_capability_block(&scope)),
+        );
+        let preview = update_with(&manager, &src_v2, true, false, true).expect("dry update");
+        let document: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
+        assert_eq!(document["result"]["updated"], false);
+        assert_eq!(document["result"]["needs_regrant"], true);
+
+        let updated = update_with(&manager, &src_v2, false, false, true).expect("update");
+        let document: serde_json::Value = serde_json::from_str(&updated).expect("valid JSON");
+        assert_eq!(document["result"]["updated"], true);
+        assert_eq!(document["result"]["needs_regrant"], true);
+
+        let status = manager
+            .info("dev.example.tagger")
+            .expect("status after update");
+        assert_eq!(status.version, "0.2.0");
+        assert!(status.enabled, "update preserves the enabled state");
+        assert!(needs_regrant_for(
+            manager.gateway().grants(),
+            &status.capabilities
+        ));
+
+        let granted =
+            update_with(&manager, &src_v2, false, true, true).expect("update --yes-grant-all");
+        let document: serde_json::Value = serde_json::from_str(&granted).expect("valid JSON");
+        assert_eq!(document["result"]["needs_regrant"], false);
+    }
+
+    #[test]
+    fn missing_ids_and_unavailable_tiers_map_to_stable_exit_codes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = test_manager(&dir.path().join("extensions"));
+
+        let missing = info_with(&manager, "dev.example.absent", true).expect_err("missing id");
+        assert!(matches!(missing, CliError::NotFound(_)));
+        assert_eq!(missing.exit_code(), 6);
+
+        // Traversal-shaped ids simply do not resolve (lookup is by id
+        // equality, never by joining the id onto a path first).
+        let unsafe_id = info_with(&manager, "../escape", true).expect_err("unsafe id");
+        assert!(matches!(unsafe_id, CliError::NotFound(_)));
+        assert_eq!(unsafe_id.exit_code(), 6);
+
+        for tier in ["native", "js"] {
+            let src = write_source_ext(
+                dir.path(),
+                &format!("src-{tier}"),
+                &format!("dev.example.{tier}"),
+                "0.1.0",
+                tier,
+                "entry.bin",
+                "",
+            );
+            let error = install_with(&manager, &src, false, false, true)
+                .expect_err("unavailable tier must be refused before install");
+            assert!(matches!(error, CliError::Backend(_)), "{tier}: {error:?}");
+            assert_eq!(error.exit_code(), 5);
+        }
+        assert!(manager.list().is_empty(), "refused tiers are not installed");
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+    }
+
+    #[cfg(not(unix))]
+    fn make_executable(_path: &Path) {}
+
+    #[test]
+    fn doctor_resolves_sibling_and_override_and_reports_absent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("sovera");
+        std::fs::write(&exe, b"fake-binary").expect("write fake exe");
+
+        // Nothing beside the fake exe and no override: absent, no path.
+        let absent = doctor_report(&exe, None);
+        assert_eq!(absent.schema_version, 1);
+        assert_eq!(absent.wasm_host, "absent");
+        assert_eq!(absent.companion_path, None);
+        assert!(!absent.version.is_empty());
+
+        // Executable sibling appears: resolved without an override.
+        let sibling = dir.path().join(super::companion_name());
+        std::fs::write(&sibling, b"fake-companion").expect("write sibling");
+        make_executable(&sibling);
+        assert!(is_executable_file(&sibling));
+        let present = doctor_report(&exe, None);
+        assert_eq!(present.wasm_host, "available");
+        assert_eq!(
+            present.companion_path.as_deref(),
+            Some(sibling.display().to_string().as_str())
+        );
+
+        // An explicit override (the $SOVERA_EXTWASM path) wins over the sibling.
+        let other = dir.path().join("elsewhere").join("companion");
+        std::fs::create_dir_all(other.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&other, b"fake-companion").expect("write override target");
+        make_executable(&other);
+        assert_eq!(resolve_companion(&exe, Some(&other)), Some(other.clone()));
+
+        // A dangling override is absent even though the sibling exists.
+        let dangling = dir.path().join("does-not-exist");
+        let report = doctor_report(&exe, Some(&dangling));
+        assert_eq!(report.wasm_host, "absent");
+        assert_eq!(report.companion_path, None);
+    }
+
+    #[test]
+    fn doctor_json_shape_is_flat() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let report = doctor_report(&dir.path().join("sovera"), None);
+        let document: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&report).expect("serialise"))
+                .expect("valid JSON");
+        assert_eq!(document["schema_version"], 1);
+        assert_eq!(document["wasm_host"], "absent");
+        assert_eq!(document["companion_path"], serde_json::Value::Null);
+        assert!(document["version"].is_string());
+    }
+}

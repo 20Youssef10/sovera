@@ -9,6 +9,17 @@ use crate::error::VfsError;
 const URI_PREFIX: &str = "sovera://";
 const LOCAL_SCHEME: &str = "local";
 const SAF_SCHEME: &str = "saf";
+const ARCHIVE_SCHEME: &str = "archive";
+
+/// Prefix for archive locations (ADR-0017 D1/D2).
+///
+/// The payload is `sovera://archive/<oid>[/<inner>]` where `<oid>` is the
+/// 32-character lowercase hex mount id minted by `sovera-archive` and
+/// `<inner>` is a `/`-separated path inside that archive (empty for the
+/// archive root). The vfs contract crate only names the scheme; all archive
+/// codecs stay in the `sovera-archive` crate so portable builds are not
+/// polluted with compression/native dependencies.
+pub const ARCHIVE_URI_PREFIX: &str = "sovera://archive/";
 
 /// Prefix for Android Storage Access Framework locations.
 ///
@@ -28,8 +39,9 @@ const SAF_INVALID_PAYLOAD: &str = "!invalid";
 ///
 /// The representation is opaque on purpose: backends and faces should not
 /// inspect or construct the inner string directly. Use [`VfsPath::parse`] for
-/// user input, [`VfsPath::local`] for trusted OS paths and [`VfsPath::saf`] for
-/// opaque Android SAF document/tree URIs.
+/// user input, [`VfsPath::local`] for trusted OS paths, [`VfsPath::saf`] for
+/// opaque Android SAF document/tree URIs and [`VfsPath::archive`] for entries
+/// inside a mounted archive.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VfsPath {
     inner: String,
@@ -44,6 +56,8 @@ impl VfsPath {
     /// - `sovera://saf/<opaque content:// URI>[!name...]` — an Android SAF
     ///   document or tree URI, optionally with a `!`-separated display-name
     ///   trail for descendants;
+    /// - `sovera://archive/<oid>[/<inner path>]` — an entry inside a mounted
+    ///   archive, where `<oid>` is 32 lowercase hex characters (ADR-0017);
     /// - any absolute or relative OS path.
     ///
     /// Returns [`VfsError::Unsupported`] for unknown schemes and
@@ -85,6 +99,29 @@ impl VfsPath {
                     inner: input.to_owned(),
                 });
             }
+            if scheme == ARCHIVE_SCHEME {
+                let tail = tail.ok_or_else(|| {
+                    VfsError::InvalidPath(format!("archive URI '{input}' has no archive id"))
+                })?;
+                let (oid, inner) = match tail.split_once('/') {
+                    Some((oid, inner)) => (oid, Some(inner)),
+                    None => (tail, None),
+                };
+                if !valid_archive_oid(oid) {
+                    return Err(VfsError::InvalidPath(format!(
+                        "archive id '{oid}' in '{input}' is not 32 lowercase hex characters"
+                    )));
+                }
+                if let Some(inner) = inner {
+                    validate_archive_inner(inner, input)?;
+                }
+                // Duplicate separators and a trailing slash are normalised
+                // away, exactly as for local paths; `.`/`..`/backslash inner
+                // components were rejected above and never reach storage.
+                return Ok(Self {
+                    inner: normalise(input),
+                });
+            }
             if scheme != LOCAL_SCHEME {
                 return Err(VfsError::Unsupported(format!(
                     "VFS scheme '{scheme}' is not supported by this build"
@@ -111,7 +148,7 @@ impl VfsPath {
 
         if input.contains("://") {
             return Err(VfsError::Unsupported(format!(
-                "'{input}' does not use the sovera://local or sovera://saf scheme"
+                "'{input}' does not use the sovera://local, sovera://saf or sovera://archive scheme"
             )));
         }
 
@@ -157,12 +194,50 @@ impl VfsPath {
         Ok(Self::saf(uri))
     }
 
+    /// Builds an archive path from a mount id and an inner archive path.
+    ///
+    /// `oid` is the 32-character lowercase hex id minted by
+    /// `ArchiveRegistry` (ADR-0017 D2); `inner` is a `/`-separated relative
+    /// path inside the archive (leading `/`s are stripped, empty means the
+    /// archive root). Like [`VfsPath::saf`] the constructor is infallible: an
+    /// `oid` that is not 32 lowercase hex characters, or an `inner` carrying
+    /// `.`/`..` components, yields a value that [`VfsPath::parse`] rejects,
+    /// so an invalid id can never reach a backend. Callers handling untrusted
+    /// input should validate with [`VfsPath::parse`] instead.
+    pub fn archive(oid: &str, inner: &str) -> Self {
+        let inner = inner.trim_start_matches('/');
+        let text = if inner.is_empty() {
+            format!("{ARCHIVE_URI_PREFIX}{oid}")
+        } else {
+            format!("{ARCHIVE_URI_PREFIX}{oid}/{inner}")
+        };
+        Self {
+            inner: normalise(&text),
+        }
+    }
+
+    /// Splits an archive path into its mount id and inner path.
+    ///
+    /// Returns `Some((oid, inner))` for `sovera://archive/<oid>[/<inner>]`
+    /// paths, with `inner == ""` for the archive root, and `None` for local
+    /// and SAF paths.
+    pub fn archive_parts(&self) -> Option<(&str, &str)> {
+        let rest = self.inner.strip_prefix(ARCHIVE_URI_PREFIX)?;
+        match rest.split_once('/') {
+            Some((oid, inner)) => Some((oid, inner)),
+            None => Some((rest, "")),
+        }
+    }
+
     /// Returns the backend scheme encoded in this path.
     ///
     /// Paths created by [`VfsPath::local`] or parsed from plain OS paths report
-    /// `"local"`; paths created by [`VfsPath::saf`] report `"saf"`.
+    /// `"local"`; paths created by [`VfsPath::saf`] report `"saf"`; paths
+    /// created by [`VfsPath::archive`] report `"archive"`.
     pub fn scheme(&self) -> &str {
-        if self.inner.starts_with(SAF_URI_PREFIX) {
+        if self.inner.starts_with(ARCHIVE_URI_PREFIX) {
+            ARCHIVE_SCHEME
+        } else if self.inner.starts_with(SAF_URI_PREFIX) {
             SAF_SCHEME
         } else {
             LOCAL_SCHEME
@@ -183,8 +258,10 @@ impl VfsPath {
     /// path, using the separator appropriate for the backend.
     ///
     /// SAF paths use `!` because the opaque `content://` URI itself contains
-    /// `/` characters; local paths use `/`. Component validation rejects
-    /// empty names, `.`, `..`, NUL bytes and, for SAF, `!` characters.
+    /// `/` characters; local and archive paths use `/` (archive inners are
+    /// `/`-separated by construction, and [`VfsPath::parse`] re-validates the
+    /// grown archive path). Component validation rejects empty names, `.`,
+    /// `..`, NUL bytes and, for SAF, `!` characters.
     pub fn join(&self, relative: &str) -> Result<Self, VfsError> {
         if relative.is_empty() || relative.starts_with('/') || relative.contains('\0') {
             return Err(VfsError::InvalidPath(format!(
@@ -208,6 +285,10 @@ impl VfsPath {
                 inner.push_str(component);
             }
             Ok(Self { inner })
+        } else if self.scheme() == ARCHIVE_SCHEME {
+            // Archive inners are `/`-separated; re-parsing validates the oid
+            // and rejects `.`/`..`/backslash components in the grown path.
+            VfsPath::parse(&format!("{}/{relative}", self.inner.trim_end_matches('/')))
         } else {
             VfsPath::parse(&format!("{}/{relative}", self.inner.trim_end_matches('/')))
         }
@@ -318,6 +399,37 @@ fn validate_saf_payload(payload: &str, input: &str) -> Result<(), VfsError> {
         if name.is_empty() || name.contains('\0') {
             return Err(VfsError::InvalidPath(format!(
                 "SAF URI '{input}' has an empty or malformed name component"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a string is a well-formed archive mount id: exactly 32
+/// lowercase hex characters (ADR-0017 D2: the first 32 hex chars of a SHA-256).
+pub(crate) fn valid_archive_oid(oid: &str) -> bool {
+    oid.len() == 32
+        && oid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Validates the inner path of a `sovera://archive/<oid>/<inner>` URI.
+///
+/// Inner paths are clean relative `/`-separated entry names: `.` and `..`
+/// components and backslashes (a traversal smuggling vector on Windows) are
+/// rejected. Empty components from duplicate or trailing separators are
+/// tolerated here and removed by [`normalise`] on storage.
+fn validate_archive_inner(inner: &str, input: &str) -> Result<(), VfsError> {
+    if inner.contains('\\') {
+        return Err(VfsError::InvalidPath(format!(
+            "archive path '{input}' contains a backslash; archive inners use '/'"
+        )));
+    }
+    for component in inner.split('/') {
+        if component == "." || component == ".." {
+            return Err(VfsError::InvalidPath(format!(
+                "archive path '{input}' contains a '{component}' component"
             )));
         }
     }
@@ -532,5 +644,82 @@ mod tests {
         );
         assert!(saf.join("../escape").is_err());
         assert!(saf.join("bad!name").is_err());
+    }
+
+    const ARCHIVE_OID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn archive_constructor_round_trips_through_parse() {
+        let path = VfsPath::archive(ARCHIVE_OID, "a/b.txt");
+        assert_eq!(path.scheme(), "archive");
+        assert_eq!(
+            path.as_str(),
+            format!("sovera://archive/{ARCHIVE_OID}/a/b.txt")
+        );
+        assert_eq!(path.archive_parts(), Some((ARCHIVE_OID, "a/b.txt")));
+        assert_eq!(VfsPath::parse(path.as_ref()).expect("round trip"), path);
+        // Non-archive paths have no archive parts.
+        assert_eq!(
+            VfsPath::parse("/tmp/example")
+                .expect("local")
+                .archive_parts(),
+            None
+        );
+        assert_eq!(VfsPath::saf(SAF_ROOT).archive_parts(), None);
+    }
+
+    #[test]
+    fn archive_root_has_an_empty_inner_path() {
+        let path = VfsPath::archive(ARCHIVE_OID, "");
+        assert_eq!(path.as_str(), format!("sovera://archive/{ARCHIVE_OID}"));
+        assert_eq!(path.archive_parts(), Some((ARCHIVE_OID, "")));
+        assert_eq!(VfsPath::parse(path.as_ref()).expect("root"), path);
+        // A leading slash on the inner path is stripped by the constructor.
+        assert_eq!(
+            VfsPath::archive(ARCHIVE_OID, "/a.txt"),
+            VfsPath::archive(ARCHIVE_OID, "a.txt")
+        );
+    }
+
+    #[test]
+    fn archive_join_uses_slash_and_validates() {
+        let root = VfsPath::archive(ARCHIVE_OID, "");
+        let joined = root.join("nested/file.txt").expect("archive join");
+        assert_eq!(
+            joined.archive_parts(),
+            Some((ARCHIVE_OID, "nested/file.txt"))
+        );
+        assert_eq!(joined, VfsPath::archive(ARCHIVE_OID, "nested/file.txt"));
+        assert!(root.join("../escape").is_err());
+        assert!(root.join("a/../b").is_err());
+        assert!(root.join("/absolute").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_archive_uris() {
+        let short = &ARCHIVE_OID[..31];
+        let long = format!("{ARCHIVE_OID}0");
+        let upper = ARCHIVE_OID.to_uppercase();
+        for input in [
+            "sovera://archive".to_owned(),
+            "sovera://archive/".to_owned(),
+            format!("sovera://archive/{short}/a.txt"),
+            format!("sovera://archive/{long}/a.txt"),
+            format!("sovera://archive/{upper}/a.txt"),
+            format!("sovera://archive/{}/a.txt", "g".repeat(32)),
+            format!("sovera://archive/{ARCHIVE_OID}/../evil"),
+            format!("sovera://archive/{ARCHIVE_OID}/a/../b"),
+            format!("sovera://archive/{ARCHIVE_OID}/a/./b"),
+            format!("sovera://archive/{ARCHIVE_OID}/a\\b.txt"),
+        ] {
+            assert!(
+                matches!(VfsPath::parse(&input), Err(VfsError::InvalidPath(_))),
+                "{input} should be rejected"
+            );
+        }
+        // The infallible constructor quarantines a malformed oid or inner
+        // path: the result must not parse back.
+        assert!(VfsPath::parse(VfsPath::archive("not-hex", "a.txt").as_ref()).is_err());
+        assert!(VfsPath::parse(VfsPath::archive(ARCHIVE_OID, "../evil").as_ref()).is_err());
     }
 }

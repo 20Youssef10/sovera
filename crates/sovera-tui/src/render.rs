@@ -225,6 +225,7 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &AppState, dialog: &Dialo
         DialogKind::Palette => render_palette_dialog(frame, box_area, state),
         DialogKind::Help => render_help_dialog(frame, box_area),
         DialogKind::Confirm => render_confirm_dialog(frame, box_area, state),
+        DialogKind::Extensions => render_extensions_dialog(frame, box_area, state),
     }
 }
 
@@ -403,7 +404,8 @@ fn render_help_dialog(frame: &mut Frame, area: Rect) {
         " r/a      rename/new Del/x    trash/delete  .      hidden\n",
         " ;//      find/filter n/N     next/prev      :      command\n",
         " z        frecency   ?        help          F8     dual pane\n",
-        " Esc      cancel     u        undo          q      quit\n",
+        " :ext     extensions  Esc      cancel     u      undo\n",
+        " q        quit\n",
     );
     let block = Block::default().borders(Borders::ALL).title(" Help ");
     frame.render_widget(Paragraph::new(text).block(block), area);
@@ -418,6 +420,71 @@ fn render_confirm_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
     );
     let block = Block::default().borders(Borders::ALL).title(" Confirm ");
     frame.render_widget(Paragraph::new(text).block(block), area);
+}
+
+/// Draws the installed-extension list: `[x]`/`[ ]` enabled markers, a
+/// `[regrant]` suffix when fresh grants are missing, and one key hint line.
+/// Rendering is pure; the rows come from the [`AppState::extensions`] snapshot.
+fn render_extensions_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::default().borders(Borders::ALL).title(" Extensions ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let (Some(list_area), Some(hint_area)) = (rows.first(), rows.get(1)) else {
+        return;
+    };
+    if state.extensions.is_empty() {
+        frame.render_widget(Paragraph::new(" (no extensions installed)"), *list_area);
+    } else {
+        let items: Vec<ListItem> = state
+            .extensions
+            .iter()
+            .enumerate()
+            .map(|(index, extension)| {
+                let cursor = if index == state.extensions_selected {
+                    ">"
+                } else {
+                    " "
+                };
+                let mark = if extension.enabled { "[x]" } else { "[ ]" };
+                let regrant = if extension.needs_regrant {
+                    " [regrant]"
+                } else {
+                    ""
+                };
+                let style = if index == state.extensions_selected {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(vec![Span::styled(
+                    format!(
+                        "{cursor}{mark} {} {} {} {regrant}",
+                        extension.name,
+                        extension.version,
+                        tier_label(extension.tier)
+                    ),
+                    style,
+                )]))
+            })
+            .collect();
+        frame.render_widget(List::new(items), *list_area);
+    }
+    frame.render_widget(
+        Paragraph::new(" arrows/jk: move · space: enable/disable · x: remove · Esc: close "),
+        *hint_area,
+    );
+}
+
+/// Stable lowercase label for an extension tier, matching the manifest
+/// spelling.
+fn tier_label(tier: sovera_ext::ExtensionTier) -> &'static str {
+    match tier {
+        sovera_ext::ExtensionTier::Wasm => "wasm",
+        sovera_ext::ExtensionTier::Script => "script",
+        sovera_ext::ExtensionTier::Native => "native",
+        sovera_ext::ExtensionTier::Js => "js",
+    }
 }
 
 /// Draws the one-line Input or Command editor over the footer.

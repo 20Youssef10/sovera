@@ -74,6 +74,11 @@ pub(crate) fn join_path(base: &VfsPath, name: &str) -> VfsPath {
 }
 
 /// Executes `plan` with `OpsEngine` on a detached worker thread.
+///
+/// TODO(M5-B follow-up): core hooks have landed
+/// (`sovera_core::hooks::OpHook` + `OpsEngine::set_hooks`), but B exposes
+/// no `ExtensionHooks` wrapper yet (ADR-0017 D4); register one here once
+/// it exists.
 pub(crate) fn execute_plan(
     engine: &mut OpsEngine,
     plan: OperationPlan,

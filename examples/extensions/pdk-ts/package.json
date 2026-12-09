@@ -1,0 +1,11 @@
+{
+  "name": "@sovera/pdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PDK v0 type declarations for the SOVERA extension host API (authoring-only, types only).",
+  "types": "sovera.d.ts",
+  "files": [
+    "sovera.d.ts"
+  ],
+  "license": "GPL-3.0-or-later"
+}

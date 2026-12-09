@@ -62,20 +62,23 @@ jobs:
       # backend-android-activity-06 and drags fontconfig-sys into portable
       # jobs (it broke macOS clippy in CI run 47644023085). Android crates
       # are built only by the android-* jobs below.
+      # sovera-extwasm is excluded too (ADR-0017 D7): wasmtime must never
+      # build in the portable matrix; the extwasm job below owns the
+      # companion. sovera-archive/sovera-ext stay in --workspace.
       - name: Lint (clippy, warnings are errors)
-        run: cargo clippy --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --exclude sovera-extwasm --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --all-targets --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --exclude sovera-extwasm --all-targets --locked
 
       - name: Doc tests
-        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --doc --locked
+        run: cargo test --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --exclude sovera-extwasm --doc --locked
 
       - name: Apple Silicon cross-check (Intel macOS host)
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin
-          cargo check --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --target aarch64-apple-darwin --locked
+          cargo check --workspace --exclude sovera-gui --exclude sovera-gui-native --exclude sovera-gui-android --exclude sovera-extwasm --target aarch64-apple-darwin --locked
 
   # End-to-end proof that the walking slice actually walks: builds the binary,
   # asserts the JSON contract, and pins the documented exit code.
@@ -116,6 +119,25 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 6 || { echo "expected exit 6 for missing path, got $code"; exit 1; }
+
+          # M5 CLI faces (ADR-0017 D5/D7): ext list and doctor JSON contracts.
+          # A throwaway config dir keeps the assertion independent of the
+          # runner's real ~/.config; no companion is installed in smoke, so
+          # wasm_host "absent" is the expected (accepted) value here.
+          export SOVERA_CONFIG_DIR=$(mktemp -d)
+          ext=$(cargo run --quiet --locked -p sovera-term -- ext list --json)
+          printf '%s\n' "$ext"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; assert d["command"]=="ext.list", d; assert isinstance(d["result"]["extensions"], list), d' "$ext"
+          doctor=$(cargo run --quiet --locked -p sovera-term -- doctor --json)
+          printf '%s\n' "$doctor"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; assert d["wasm_host"] in ("available","absent"), d; assert "version" in d, d' "$doctor"
+          unset SOVERA_CONFIG_DIR
+
+          # M5 archive CLI: a stored-entry ZIP generated in-test must list.
+          python3 -c 'import zipfile; z=zipfile.ZipFile("/tmp/sovera-smoke.zip","w",zipfile.ZIP_STORED); z.writestr("hello.txt","hi"); z.close()'
+          arch=$(cargo run --quiet --locked -p sovera-term -- archive list /tmp/sovera-smoke.zip --json)
+          printf '%s\n' "$arch"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; names=[e["name"] for e in d["result"]["entries"]]; assert names==["hello.txt"], names' "$arch"
 
   # Headless Slint spike: proves the optional `gui` feature links against the
   # native toolkit on each desktop OS without opening a window. Linux needs the
@@ -307,6 +329,103 @@ jobs:
 
       - name: Lint TUI (clippy, warnings are errors)
         run: cargo clippy -p sovera-tui --all-targets --locked -- -D warnings
+
+  # M5 companion gate (ADR-0017 D7): wasmtime lives only in sovera-extwasm,
+  # so the portable core matrix excludes it (like the GUI crates) and this
+  # job owns it. Ubuntu builds and tests for real; windows-latest is a
+  # smoke leg (build + --help). The Rust WASM examples build for
+  # wasm32-wasip1; the TS example bundles when esbuild resolves and skips
+  # its Javy step gracefully when the pinned Javy CLI is absent.
+  extwasm:
+    name: extwasm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: core
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Install WASM target
+        run: rustup target add wasm32-wasip1
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test companion
+        run: cargo test -p sovera-extwasm --locked
+
+      - name: Build companion (release)
+        run: cargo build -p sovera-extwasm --release --locked
+
+      # M5-C contract: --help exits 0 (7 is reserved for fatal start-up
+      # errors and unknown arguments).
+      - name: Companion --help exits 0
+        shell: bash
+        run: |
+          set -uo pipefail
+          bin=./target/release/sovera-extwasm
+          [ -f "$bin" ] || bin=./target/release/sovera-extwasm.exe
+          "$bin" --help >/dev/null
+
+      - name: Build Rust WASM examples (wasm32-wasip1)
+        run: |
+          cargo build --manifest-path examples/extensions/git-status-column/Cargo.toml --target wasm32-wasip1 --release
+          cargo build --manifest-path examples/extensions/image-converter/Cargo.toml --target wasm32-wasip1 --release
+
+      - name: Bundle TS example (graceful without Javy)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          node --version
+          npm --prefix examples/extensions/webdav-url-copier install --ignore-scripts --no-audit --no-fund
+          node examples/extensions/webdav-url-copier/build.mjs
+
+      - name: Upload companion artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sovera-extwasm-${{ matrix.os }}
+          path: target/release/sovera-extwasm*
+          if-no-files-found: error
+          retention-days: 14
+
+  # M5 rar gate (ADR-0017 D3/D7): unrar_sys is the only native build and is
+  # never in portable/Android jobs. The step self-skips until sovera-archive
+  # (M5-A) exists as a workspace member with a `rar` feature.
+  archives-rar:
+    name: archives-rar (feature rar)
+    runs-on: ubuntu-latest
+    needs: core
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test sovera-archive with rar feature (skips until M5-A lands)
+        run: |
+          if [ -d crates/sovera-archive ]; then
+            cargo test -p sovera-archive --features rar --locked
+          else
+            echo "crates/sovera-archive not present yet (M5-A); skipping rar tests."
+          fi
 
   # ---- M4 Android verification (ADR-0016 D6). Additive only: the 12 baseline
   # jobs above are unchanged. These jobs need `core` and nothing needs them, so

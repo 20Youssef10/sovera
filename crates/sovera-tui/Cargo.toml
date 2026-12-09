@@ -16,6 +16,7 @@ dirs = { workspace = true }
 ratatui = { workspace = true, features = ["crossterm"] }
 serde = { workspace = true }
 sovera-core = { workspace = true }
+sovera-ext = { path = "../sovera-ext" }
 sovera-search = { workspace = true }
 sovera-vfs = { workspace = true }
 thiserror = { workspace = true }

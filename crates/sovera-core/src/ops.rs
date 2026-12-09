@@ -42,9 +42,14 @@
 //! reaching [`OpsEngine::execute`] is rejected before the first action runs
 //! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]), so it can
 //! never be silently interpreted as a local filename or partially applied.
+//! Operation hooks ([`crate::hooks`], registered via
+//! [`OpsEngine::set_hooks`], empty by default) do not change this rejection.
+
+use std::sync::Arc;
 
 use sovera_vfs::{ConflictPolicy, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath};
 
+use crate::hooks::{OpContext, OpHook, after_op_all, before_op_all};
 use crate::{CoreError, is_non_local_path};
 
 /// Upper bound on numbered destinations probed for `ConflictPolicy::Rename`.
@@ -150,6 +155,23 @@ fn non_local_path(op: &Op) -> Option<&VfsPath> {
     }
 }
 
+/// Builds the hook context for `op`: kind name, primary path, destination.
+fn op_context(op: &Op) -> OpContext {
+    match op {
+        Op::CreateDir { path, .. } => OpContext::new("create_dir", path.clone()),
+        Op::Copy { src, dst, .. } => {
+            OpContext::new("copy", src.clone()).with_secondary(dst.clone())
+        }
+        Op::Move { src, dst, .. } => {
+            OpContext::new("move", src.clone()).with_secondary(dst.clone())
+        }
+        Op::Rename { from, to } => {
+            OpContext::new("rename", from.clone()).with_secondary(to.clone())
+        }
+        Op::Remove { path, .. } => OpContext::new("remove", path.clone()),
+    }
+}
+
 /// An ordered set of actions to apply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperationPlan {
@@ -166,6 +188,11 @@ pub struct OpJournal {
     pub completed: Vec<Op>,
     /// Actions that failed, paired with a human-readable reason.
     pub failed: Vec<(Op, String)>,
+    /// Denials, timeouts and panics from `after_op` hooks. `after_op`
+    /// failures never fail the plan (the work already happened), so they
+    /// are recorded here instead; empty when no hooks are registered or
+    /// every hook allowed promptly.
+    pub hook_warnings: Vec<String>,
 }
 
 /// A LIFO stack of inverse actions.
@@ -224,11 +251,23 @@ impl ApplyOutcome {
 /// action order, which is easier to guarantee without concurrent execution.
 /// Bulk, high-throughput copies belong in
 /// [`TransferManager`](crate::transfer::TransferManager).
-#[derive(Debug)]
 pub struct OpsEngine {
     backend: LocalBackend,
     undo_log: UndoLog,
     next_id: u64,
+    hooks: Vec<Arc<dyn OpHook>>,
+}
+
+impl std::fmt::Debug for OpsEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpsEngine")
+            .field("backend", &self.backend)
+            .field("undo_log", &self.undo_log)
+            .field("next_id", &self.next_id)
+            .field("hooks", &self.hooks.len())
+            .finish()
+    }
 }
 
 impl Default for OpsEngine {
@@ -244,7 +283,20 @@ impl OpsEngine {
             backend: LocalBackend::new(),
             undo_log: UndoLog::default(),
             next_id: 0,
+            hooks: Vec::new(),
         }
+    }
+
+    /// Replaces the registered operation hooks (empty by default).
+    ///
+    /// With hooks set, [`Self::execute`] calls `before_op` before each
+    /// action and `after_op` after it, each under the hook budget in
+    /// [`crate::hooks`] (500 ms): a `before_op` denial, panic or timeout
+    /// aborts the rest of the plan fail-closed, while `after_op` failures
+    /// land in [`OpJournal::hook_warnings`]. With no hooks set, behaviour
+    /// is unchanged, including the local-only rejection below.
+    pub fn set_hooks(&mut self, hooks: Vec<Arc<dyn OpHook>>) {
+        self.hooks = hooks;
     }
 
     /// Plans copies of `sources` into `dst`.
@@ -299,13 +351,20 @@ impl OpsEngine {
     /// Failures are per-action and never abort the remaining plan. Successful
     /// actions append their inverse to the undo log.
     ///
+    /// When hooks are registered (see [`Self::set_hooks`]), `before_op` runs
+    /// before each action: a denial, panic or budget timeout aborts the
+    /// remaining plan fail-closed (actions already applied stay applied and
+    /// undoable). `after_op` runs after each action; its failures are
+    /// recorded in [`OpJournal::hook_warnings`], never returned.
+    ///
     /// # Errors
     ///
     /// Storage errors for local paths do not fail this method; they are
     /// recorded in [`OpJournal::failed`]. It returns [`CoreError::Vfs`] with
     /// [`VfsError::Unsupported`] when any action targets a SAF or otherwise
-    /// non-local path, before any action is applied. This engine has no other
-    /// failure mode today.
+    /// non-local path, before any action is applied, and likewise when a
+    /// `before_op` hook denies or overruns its budget (the reason is in the
+    /// message). This engine has no other failure mode today.
     pub async fn execute(&mut self, plan: OperationPlan) -> Result<OpJournal, CoreError> {
         if let Some(path) = plan.actions.iter().find_map(non_local_path) {
             return Err(CoreError::Vfs(VfsError::Unsupported(format!(
@@ -319,9 +378,19 @@ impl OpsEngine {
             id,
             completed: Vec::new(),
             failed: Vec::new(),
+            hook_warnings: Vec::new(),
         };
 
         for op in plan.actions {
+            let ctx = op_context(&op);
+            if !self.hooks.is_empty() {
+                if let Err(reason) = before_op_all(&self.hooks, &ctx).await {
+                    return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                        "hook denied {} on {}: {reason}",
+                        ctx.op, ctx.path
+                    ))));
+                }
+            }
             let outcome = self.apply(&op).await;
             for done in outcome.performed {
                 self.undo_log.record(&done);
@@ -329,6 +398,9 @@ impl OpsEngine {
             }
             if let Some((failed_op, message)) = outcome.failed {
                 journal.failed.push((failed_op, message));
+            }
+            if !self.hooks.is_empty() {
+                after_op_all(&self.hooks, &ctx, &mut journal.hook_warnings).await;
             }
         }
         Ok(journal)

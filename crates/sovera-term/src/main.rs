@@ -9,9 +9,10 @@
 //! # argv dispatch: TTY versus pipe
 //!
 //! When a subcommand is present, dispatch is explicit by name: the thirteen
-//! scriptable commands and the two terminal commands ([`Command::Tui`] and
-//! [`Command::Pick`]) are dispatched without inspecting stdin, so no existing
-//! subcommand ever opens a TUI. When no subcommand is present, stdin decides:
+//! scriptable commands, the `ext`/`doctor`/`archive` commands and the two
+//! terminal commands ([`Command::Tui`] and [`Command::Pick`]) are dispatched
+//! without inspecting stdin, so no existing subcommand ever opens a TUI.
+//! When no subcommand is present, stdin decides:
 //! an interactive terminal launches the full-screen TUI at the current
 //! directory, while a pipe or redirect keeps the historical scriptable
 //! behaviour — help on stderr and exit status 2, which the non-TTY CI smoke
@@ -23,8 +24,10 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use sovera_term::{
-    CliError, run_cp, run_du, run_find, run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename,
-    run_rm, run_stat, run_tree, run_verify,
+    CliError, run_archive_extract, run_archive_list, run_cp, run_doctor, run_du, run_ext_disable,
+    run_ext_enable, run_ext_info, run_ext_install, run_ext_list, run_ext_remove, run_ext_update,
+    run_find, run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename, run_rm, run_stat,
+    run_tree, run_verify,
 };
 use sovera_tui::{TuiError, TuiOutcome};
 use sovera_vfs::VfsPath;
@@ -269,6 +272,25 @@ enum Command {
         jsonl: bool,
     },
 
+    /// Manage installed extensions (list, install, update, enable, remove).
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
+    },
+
+    /// Report whether the sovera-extwasm companion is available.
+    Doctor {
+        /// Emit the versioned JSON report instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List or extract a local archive file.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveAction,
+    },
+
     /// Launch the full-screen terminal interface at PATH (default ".").
     Tui {
         /// Directory to open; defaults to the current directory.
@@ -285,6 +307,127 @@ enum Command {
         /// Restrict the picker to directories.
         #[arg(long)]
         dir: bool,
+    },
+}
+
+/// Extension-manager subcommands (`sovera ext ...`).
+#[derive(Debug, Subcommand)]
+enum ExtAction {
+    /// List installed extensions.
+    List {
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show details for one installed extension.
+    Info {
+        /// Extension id, for example `dev.example.tagger`.
+        id: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Install an extension from a directory (or its sovera.toml).
+    ///
+    /// Grants every scoped capability in the manifest after printing them,
+    /// unless `--dry-run` is given. `--yes-grant-all` is the scripted
+    /// consent flag for that grant step.
+    Install {
+        /// Source directory, or path to its sovera.toml.
+        path: String,
+
+        /// Print the planned install without copying or granting anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Confirm granting every manifest capability.
+        #[arg(long)]
+        yes_grant_all: bool,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Disable one installed extension.
+    Disable {
+        /// Extension id.
+        id: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Enable one installed extension.
+    Enable {
+        /// Extension id.
+        id: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove one installed extension.
+    Remove {
+        /// Extension id.
+        id: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Update an installed extension from a source directory.
+    ///
+    /// Existing grants are kept; new scopes are granted only with
+    /// `--yes-grant-all`, otherwise they are reported as needing a regrant.
+    Update {
+        /// Source directory, or path to its sovera.toml.
+        path: String,
+
+        /// Print the planned update without replacing anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Grant newly requested capability scopes.
+        #[arg(long)]
+        yes_grant_all: bool,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Archive subcommands (`sovera archive ...`).
+#[derive(Debug, Subcommand)]
+enum ArchiveAction {
+    /// List the entries of a local archive file.
+    List {
+        /// Local archive file to list.
+        file: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Extract a local archive file into a destination directory.
+    Extract {
+        /// Local archive file to extract.
+        file: String,
+
+        /// Destination directory (created when missing).
+        dest: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -373,6 +516,32 @@ async fn main() -> ExitCode {
             hashfile,
             jsonl,
         } => emit(run_verify(&path, &hashfile, jsonl).await),
+        Command::Ext { action } => match action {
+            ExtAction::List { json } => emit(run_ext_list(json)),
+            ExtAction::Info { id, json } => emit(run_ext_info(&id, json)),
+            ExtAction::Install {
+                path,
+                dry_run,
+                yes_grant_all,
+                json,
+            } => emit(run_ext_install(&path, dry_run, yes_grant_all, json)),
+            ExtAction::Disable { id, json } => emit(run_ext_disable(&id, json)),
+            ExtAction::Enable { id, json } => emit(run_ext_enable(&id, json)),
+            ExtAction::Remove { id, json } => emit(run_ext_remove(&id, json)),
+            ExtAction::Update {
+                path,
+                dry_run,
+                yes_grant_all,
+                json,
+            } => emit(run_ext_update(&path, dry_run, yes_grant_all, json)),
+        },
+        Command::Doctor { json } => emit(run_doctor(json)),
+        Command::Archive { action } => match action {
+            ArchiveAction::List { file, json } => emit(run_archive_list(&file, json).await),
+            ArchiveAction::Extract { file, dest, json } => {
+                emit(run_archive_extract(&file, &dest, json).await)
+            }
+        },
         Command::Tui { path } => launch_tui(&path),
         Command::Pick { multi, dir } => run_pick(multi, dir),
     }

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+#
+# Standalone example crate: intentionally outside the SOVERA workspace
+# (the empty [workspace] opts it out of the parent workspace).
+
+[package]
+name = "git-status-column"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Example WASM extension: echoes a palette-command payload as JSON"
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]

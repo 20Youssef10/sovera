@@ -25,9 +25,12 @@
 #![forbid(unsafe_code)]
 
 pub mod conformance;
+pub mod iso;
 mod memory;
 mod scripted;
 pub mod write_conformance;
+
+pub use iso::build_minimal_iso;
 
 pub use conformance::{FixtureWriter, assert_read_dir_contract, memory_fixture};
 pub use memory::MemoryVfs;

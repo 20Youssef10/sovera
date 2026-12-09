@@ -17,7 +17,7 @@
 mod support;
 
 use ratatui::{Terminal, backend::TestBackend};
-use sovera_tui::{AppState, render_state};
+use sovera_tui::{AppState, DialogKind, ExtStatus, Mode, render_state};
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 use support::flatten;
@@ -205,4 +205,73 @@ fn dual_pane_snapshot_shows_both_listings() {
         "both panes must render the listing: {rendered}"
     );
     assert_status_visible(&rendered, &state);
+}
+
+#[test]
+fn extensions_panel_snapshot_shows_markers_and_hint() {
+    let mut state = AppState::new(fixture_root(), Vec::new());
+    state.set_extensions(vec![
+        ExtStatus {
+            id: "dev.example.alpha-tagger".to_owned(),
+            name: "Alpha Tagger".to_owned(),
+            version: "0.1.0".to_owned(),
+            tier: sovera_ext::ExtensionTier::Script,
+            enabled: true,
+            needs_regrant: false,
+            capabilities: vec![sovera_ext::Capability::FsWrite(
+                "sovera://local/**".to_owned(),
+            )],
+        },
+        ExtStatus {
+            id: "dev.example.beta".to_owned(),
+            name: "Beta".to_owned(),
+            version: "1.2.0".to_owned(),
+            tier: sovera_ext::ExtensionTier::Wasm,
+            enabled: false,
+            needs_regrant: true,
+            capabilities: Vec::new(),
+        },
+    ]);
+    state.dialog = Some(DialogKind::Extensions);
+    state.mode = Mode::Dialog;
+    let rendered = render_state_text(&state);
+
+    insta::assert_snapshot!(rendered.as_str(), @r###"
+
+
+
+    ┌ Extensions ──────────────────────────────────────────────────────────┐
+    │>[x] Alpha Tagger 0.1.0 script                                        │
+    │ [ ] Beta 1.2.0 wasm  [regrant]                                       │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │ arrows/jk: move · space: enable/disable · x: remove · Esc: close     │
+    └──────────────────────────────────────────────────────────────────────┘
+
+
+
+"###);
+
+    assert_eq!(
+        rendered.lines().count(),
+        usize::from(HEIGHT),
+        "the snapshot must cover the whole rendered matrix"
+    );
+    for needle in ["Extensions", "[x] Alpha Tagger", "[ ] Beta", "[regrant]"] {
+        assert!(
+            rendered.contains(needle),
+            "the panel must show '{needle}': {rendered}"
+        );
+    }
 }

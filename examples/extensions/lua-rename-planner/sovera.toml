@@ -1,0 +1,10 @@
+id = "dev.sovera.examples.rename-planner"
+name = "Rename Planner (example)"
+version = "0.1.0"
+api = "0"
+tier = "script"
+entry = "main.lua"
+
+[[capabilities]]
+kind = "fs-read"
+value = "sovera://local/**"

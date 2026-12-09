@@ -26,6 +26,7 @@ mod state;
 pub use error::TuiError;
 pub use keymap::{KEYMAP_PRESETS, KeyBinding, Keymap, Verb};
 pub use render::render_state;
+pub use sovera_ext::ExtStatus;
 pub use sovera_vfs::{Entry, EntryKind, VfsPath};
 pub use state::{
     AppState, ConfirmState, DialogKind, InputAction, Mode, PaletteState, PaneState, RenameRow,
@@ -54,6 +55,23 @@ pub enum TuiOutcome {
     Cancelled,
 }
 
+/// An intended change to one installed extension, queued by the extensions
+/// panel for the embedding face to apply through its `ExtensionManager`.
+///
+/// The panel flips the snapshot row immediately so the screen stays
+/// responsive; the face owns persistence (enabled set, grants, removal) and
+/// retrieves queued actions with [`TuiApp::drain_ext_actions`] after handling
+/// a key. The identifier is the extension `id`, never a filesystem path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtAction {
+    /// Enable the extension with this id.
+    Enable(String),
+    /// Disable the extension with this id.
+    Disable(String),
+    /// Remove the extension with this id.
+    Remove(String),
+}
+
 /// Event-driven terminal application.
 ///
 /// [`TuiApp::state`] and [`TuiApp::state_mut`] expose the observable
@@ -63,6 +81,8 @@ pub struct TuiApp {
     keymap: Keymap,
     engine: OpsEngine,
     transfer: TransferManager,
+    /// Extension changes queued by the panel, drained by the embedding face.
+    ext_actions: Vec<ExtAction>,
 }
 
 impl TuiApp {
@@ -104,6 +124,7 @@ impl TuiApp {
             keymap,
             engine: OpsEngine::new(),
             transfer: TransferManager::new(2),
+            ext_actions: Vec::new(),
         })
     }
 
@@ -161,6 +182,26 @@ impl TuiApp {
     /// Mutable application state, for tests that want to seed a fixture.
     pub fn state_mut(&mut self) -> &mut AppState {
         &mut self.state
+    }
+
+    /// Replaces the extensions panel snapshot shown by
+    /// [`DialogKind::Extensions`].
+    ///
+    /// Faces build the snapshot from their `ExtensionManager::list()`; the
+    /// panel mutates only this copy and
+    /// queues [`ExtAction`]s for the face to persist.
+    pub fn set_extensions(&mut self, extensions: Vec<ExtStatus>) {
+        self.state.set_extensions(extensions);
+    }
+
+    /// The current extensions panel snapshot.
+    pub fn extensions(&self) -> &[ExtStatus] {
+        &self.state.extensions
+    }
+
+    /// Takes every extension change queued since the last call, in order.
+    pub fn drain_ext_actions(&mut self) -> Vec<ExtAction> {
+        std::mem::take(&mut self.ext_actions)
     }
 
     /// Active pane's selected paths: marks when present, else the cursor.
@@ -347,6 +388,7 @@ impl TuiApp {
                 Ok(TuiOutcome::Continue)
             }
             Some(DialogKind::Confirm) => self.dialog_confirm(key),
+            Some(DialogKind::Extensions) => self.dialog_extensions(key),
             None => {
                 self.state.mode = Mode::Normal;
                 Ok(TuiOutcome::Continue)
@@ -767,6 +809,7 @@ impl TuiApp {
             "dual",
             "hidden",
             "transfer",
+            "extensions",
             "help",
             "frecency",
             "undo",
@@ -832,6 +875,7 @@ impl TuiApp {
                 pane.apply_view();
             }
             "transfer" => self.open_transfer(),
+            "extensions" => self.open_extensions(),
             "help" => self.open_dialog(DialogKind::Help),
             "frecency" => self.open_palette(true),
             "undo" => self.undo_last()?,
@@ -1257,6 +1301,75 @@ impl TuiApp {
             }
         }
         Ok(TuiOutcome::Continue)
+    }
+
+    fn open_extensions(&mut self) {
+        if self.state.picker {
+            self.state.status = "Extensions are unavailable in the picker".to_owned();
+            return;
+        }
+        self.open_dialog(DialogKind::Extensions);
+        self.state.status = "Extensions · space: enable/disable · x: remove".to_owned();
+    }
+
+    /// Keys in the extensions panel (direct handling, like the transfer
+    /// dialog's `c` key): arrows or `j`/`k` move, `space`/`Enter` toggles the
+    /// highlighted extension, `x`/`Delete` removes it from the snapshot.
+    /// Every change is also queued as an [`ExtAction`] for the embedding face
+    /// to apply through its `ExtensionManager`; removal is a plain key here
+    /// because the shared confirm dialog is path-based and deletes files.
+    fn dialog_extensions(&mut self, key: KeyEvent) -> Result<TuiOutcome, TuiError> {
+        let last = self.state.extensions.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.state.extensions_selected = self.state.extensions_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.state.extensions_selected =
+                    self.state.extensions_selected.saturating_add(1).min(last);
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_selected_extension(),
+            KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                self.remove_selected_extension();
+            }
+            _ => {}
+        }
+        Ok(TuiOutcome::Continue)
+    }
+
+    fn toggle_selected_extension(&mut self) {
+        let selected = self.state.extensions_selected;
+        let Some(extension) = self.state.extensions.get_mut(selected) else {
+            self.state.status = "No extensions installed".to_owned();
+            return;
+        };
+        extension.enabled = !extension.enabled;
+        let (id, enabled) = (extension.id.clone(), extension.enabled);
+        self.ext_actions.push(if enabled {
+            ExtAction::Enable(id.clone())
+        } else {
+            ExtAction::Disable(id.clone())
+        });
+        self.state.status = format!(
+            "Extension {id}: {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+
+    fn remove_selected_extension(&mut self) {
+        if self.state.extensions.is_empty() {
+            self.state.status = "No extensions installed".to_owned();
+            return;
+        }
+        let selected = self
+            .state
+            .extensions_selected
+            .min(self.state.extensions.len().saturating_sub(1));
+        let removed = self.state.extensions.remove(selected);
+        self.state.extensions_selected =
+            selected.min(self.state.extensions.len().saturating_sub(1));
+        self.ext_actions.push(ExtAction::Remove(removed.id.clone()));
+        self.state.status = format!("Removed extension {}", removed.id);
     }
 
     fn open_confirm(&mut self) {

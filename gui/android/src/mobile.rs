@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
 use sovera_core::{Entry, EntryKind};
-use sovera_gui::{GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
+use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
 
-use crate::{FileRow, MobileWindow, SoveraTheme};
+use crate::{ExtensionRow, FileRow, MobileWindow, SoveraTheme};
 
 /// SAF backend installed by the JNI bridge for `content://` roots.
 ///
@@ -48,6 +48,10 @@ pub fn apply_mobile_snapshot(ui: &MobileWindow, snap: &GuiSnapshot) -> Result<()
     ui.set_selected(as_i32(snap.selected));
     ui.set_status(SharedString::from(snap.status.as_str()));
     ui.set_breadcrumb_text(SharedString::from(snap.root.as_str()));
+    // ADR-0017 D5 mirror only: MobileWindow carries the same `extensions`
+    // model property as the desktop face (no panel is drawn on mobile at
+    // M5), so the shared snapshot field stays current on Android too.
+    ui.set_extensions(extensions_model(&snap.extensions));
 
     let fallback = sovera_gui::theme_tokens("sovera.light")
         .expect("the bundled light theme must always be available");
@@ -115,7 +119,11 @@ fn start_command_pump(
             changed = true;
         }
         if changed {
-            if let Ok(app) = controller.lock() {
+            if let Ok(mut app) = controller.lock() {
+                // Bridge intents never queue ext commands today, but drain
+                // here too so a future intent-mapped ext action cannot
+                // strand work in the queue (logged/no-op: no manager).
+                drain_ext_commands(&mut app);
                 let _ = refresh(&ui, &app);
             }
         }
@@ -154,6 +162,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             dispatch(&mut app, &command);
+            drain_ext_commands(&mut app);
             let _ = refresh(&ui, &app);
         }
     });
@@ -219,6 +228,23 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         return;
     }
 
+    // ADR-0017 D5 (Android): ext actions ride the same `request-action`
+    // channel as desktop and land on the shared `GuiApp` mirror. No
+    // manager is wired here, so they mutate the mirror only (see
+    // `drain_ext_commands`); there is no JNI and no install/update.
+    if let Some(id) = command.strip_prefix("ext-enable:") {
+        app.handle_action(GuiAction::EnableExtension(id.to_owned()));
+        return;
+    }
+    if let Some(id) = command.strip_prefix("ext-disable:") {
+        app.handle_action(GuiAction::DisableExtension(id.to_owned()));
+        return;
+    }
+    if let Some(id) = command.strip_prefix("ext-remove:") {
+        app.handle_action(GuiAction::RemoveExtension(id.to_owned()));
+        return;
+    }
+
     match command {
         "back" | "Back" => app.handle_action(GuiAction::Back),
         "forward" | "Forward" => app.handle_action(GuiAction::Forward),
@@ -232,8 +258,41 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         "toggle-pro" | "Toggle Pro mode" => app.handle_action(GuiAction::TogglePro),
         "next-view" | "Next view" => app.handle_action(GuiAction::NextView),
         "help" | "Help" => app.handle_action(GuiAction::Help),
+        "extensions" | "Extensions" => app.handle_action(GuiAction::OpenExtensions),
         _ => {}
     }
+}
+
+/// Drains extension commands queued on the shared mirror.
+///
+/// ADR-0017 D5 wires no `ExtensionManager` on Android (list/disable/remove
+/// operate on the mirror only; install/update are out of scope and no JNI
+/// is added), so drained commands are logged and dropped rather than
+/// applied. The desktop face drains into its manager instead.
+fn drain_ext_commands(app: &mut GuiApp) {
+    for command in app.take_ext_commands() {
+        eprintln!(
+            "sovera-gui-android: ignoring extension command {command:?} \
+             (no ExtensionManager on Android, ADR-0017 D5)"
+        );
+    }
+}
+
+fn extensions_model(views: &[ExtView]) -> ModelRc<ExtensionRow> {
+    ModelRc::new(VecModel::from(
+        views
+            .iter()
+            .map(|view| ExtensionRow {
+                id: SharedString::from(view.id.as_str()),
+                name: SharedString::from(view.name.as_str()),
+                version: SharedString::from(view.version.as_str()),
+                tier: SharedString::from(view.tier.as_str()),
+                enabled: view.enabled,
+                needs_regrant: view.needs_regrant,
+                capability_count: i32::try_from(view.capability_count).unwrap_or(i32::MAX),
+            })
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Lists the current root through the shared core VFS facade.
@@ -340,6 +399,37 @@ mod tests {
         );
         dispatch(&mut app, "toggle-mark:2");
         assert!(app.snapshot_state().status.contains("marked row 2"));
+    }
+
+    #[test]
+    fn mobile_dispatch_forwards_extension_actions_to_the_mirror() {
+        use sovera_gui::ExtCommand;
+
+        let mut app = GuiApp::new().unwrap();
+        app.set_extensions(vec![ExtView {
+            id: String::from("dev.example.alpha"),
+            name: String::from("Alpha"),
+            version: String::from("1.0.0"),
+            tier: String::from("wasm"),
+            enabled: true,
+            needs_regrant: false,
+            capability_count: 1,
+        }]);
+
+        dispatch(&mut app, "ext-disable:dev.example.alpha");
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.extensions.len(), 1);
+        assert!(
+            !snapshot.extensions[0].enabled,
+            "mobile ext-disable must flip the shared mirror"
+        );
+        assert_eq!(
+            app.take_ext_commands(),
+            vec![ExtCommand::Disable(String::from("dev.example.alpha"))]
+        );
+
+        dispatch(&mut app, "Extensions");
+        assert_eq!(app.snapshot_state().status, "Extensions");
     }
 
     #[test]

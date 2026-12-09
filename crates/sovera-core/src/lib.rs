@@ -18,7 +18,11 @@
 //! remain under their module for clarity.
 //!
 //! M1 adds the operations engine ([`ops`]) with its undo journal and the
-//! bounded bulk-transfer manager ([`transfer`]).
+//! bounded bulk-transfer manager ([`transfer`]). M5 adds budgeted
+//! operation hooks ([`hooks`], registered via `OpsEngine::set_hooks` /
+//! `TransferManager::set_hooks`, empty by default) and the
+//! scheme/archive [`MountTable`] ([`mount`]) behind
+//! [`Session::with_mounts`].
 //!
 //! # Backend injection and the M4 SAF limit
 //!
@@ -37,6 +41,8 @@
 
 pub mod config;
 pub mod grants;
+pub mod hooks;
+pub mod mount;
 pub mod ops;
 pub mod store;
 pub mod transfer;
@@ -48,8 +54,12 @@ use thiserror::Error;
 
 pub use config::{BehaviourConfig, Config, ConfigError, UiConfig};
 pub use grants::{Capability, Grant, GrantError, GrantStore, scope_matches};
+pub use hooks::{HOOK_BUDGET, HookDecision, NoopHooks, OpContext, OpHook};
+pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
-pub use sovera_vfs::{ConflictPolicy, Entry, EntryKind, RemoveMode, VfsError, VfsPath};
+pub use sovera_vfs::{
+    BackendRegistry, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsError, VfsPath,
+};
 pub use store::{Bookmark, GENESIS_PREV_HASH, Store, StoreError};
 pub use transfer::{TransferManager, TransferProgress, TransferReport};
 
@@ -84,6 +94,7 @@ pub fn version() -> &'static str {
 pub struct Session {
     root: VfsPath,
     backend: Arc<dyn VfsBackend>,
+    mounts: Option<MountTable>,
 }
 
 impl Session {
@@ -105,7 +116,36 @@ impl Session {
     /// hold the same session handle. No I/O happens here: errors surface from
     /// [`Session::list`].
     pub fn with_backend(root: VfsPath, backend: Arc<dyn VfsBackend>) -> Self {
-        Self { root, backend }
+        Self {
+            root,
+            backend,
+            mounts: None,
+        }
+    }
+
+    /// Opens a session rooted at `root`, resolving the backend through a
+    /// [`MountTable`] (scheme registry plus per-archive mounts) instead of
+    /// a single injected backend.
+    ///
+    /// The stored fallback backend is whatever the table resolves `root`
+    /// to (or a local backend when it resolves to nothing, so construction
+    /// stays infallible); [`Session::list`] re-resolves through the table
+    /// on every call. No I/O happens here.
+    pub fn with_mounts(root: VfsPath, mounts: MountTable) -> Self {
+        let backend = mounts
+            .backend_for(&root)
+            .unwrap_or_else(|_| Arc::new(LocalBackend::new()) as Arc<dyn VfsBackend>);
+        Self {
+            root,
+            backend,
+            mounts: Some(mounts),
+        }
+    }
+
+    /// Returns the mount table this session resolves through, when opened
+    /// with [`Session::with_mounts`].
+    pub fn mounts(&self) -> Option<&MountTable> {
+        self.mounts.as_ref()
     }
 
     /// Returns the root path this session was opened on.
@@ -114,7 +154,9 @@ impl Session {
     }
 
     /// Lists the direct children of the session root through the injected
-    /// backend (the local backend for [`Session::open`]).
+    /// backend (the local backend for [`Session::open`]), or through the
+    /// mount table's backend for the root when opened with
+    /// [`Session::with_mounts`].
     ///
     /// # Errors
     ///
@@ -122,7 +164,11 @@ impl Session {
     /// for example a missing root, a permission denial or an unsupported
     /// scheme.
     pub async fn list(&self) -> Result<Vec<Entry>, CoreError> {
-        Ok(self.backend.read_dir(&self.root).await?)
+        let backend = match &self.mounts {
+            Some(mounts) => mounts.backend_for(&self.root)?,
+            None => Arc::clone(&self.backend),
+        };
+        Ok(backend.read_dir(&self.root).await?)
     }
 }
 

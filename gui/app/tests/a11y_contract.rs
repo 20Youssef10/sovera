@@ -43,6 +43,7 @@ fn gui_snapshot_to_a11y_snapshot_preserves_labels_and_state() {
         tab_count: 3,
         selected: 2,
         status: String::from("Ready"),
+        extensions: Vec::new(),
     };
 
     let a11y = A11ySnapshot::from(&gui);
@@ -79,7 +80,7 @@ fn gui_app_snapshot_adds_active_tab_and_visible_dialog_state() {
     assert!(with_help.dialog_open);
     assert_eq!(with_help.dialog_label, "Help");
 
-    // snapshot_state() keeps its original seven-field shape and values.
+    // snapshot_state() keeps its value-free shape and values.
     let plain = app.snapshot_state();
     assert_eq!(plain.tab_count, 3);
     assert_eq!(plain.status, String::from("Help"));

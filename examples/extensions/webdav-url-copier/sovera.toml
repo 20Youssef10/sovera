@@ -1,0 +1,14 @@
+id = "dev.sovera.examples.webdav-url-copier"
+name = "WebDAV URL Copier (example)"
+version = "0.1.0"
+api = "0"
+tier = "wasm"
+entry = "webdav-url-copier.wasm"
+
+[[capabilities]]
+kind = "fs-read"
+value = "sovera://local/**"
+
+[[capabilities]]
+kind = "net-fetch"
+value = "https://dav.example.invalid/**"

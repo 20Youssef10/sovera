@@ -17,6 +17,18 @@ export struct FileRow {
     marked: bool,
 }
 
+// Value-free mirror of one extension (ADR-0017 D5): ids and display strings
+// only — capability scopes never reach the UI, just their count.
+export struct ExtensionRow {
+    id: string,
+    name: string,
+    version: string,
+    tier: string,
+    enabled: bool,
+    needs-regrant: bool,
+    capability-count: int,
+}
+
 // Token values are the canonical M3 values from docs/design.md. The first
 // three are mirrored from `sovera_theme::ThemeTokens` by `apply_snapshot`.
 export global SoveraTheme {
@@ -676,6 +688,190 @@ component PaletteOverlay inherits Rectangle {
     }
 }
 
+// M5 extensions panel (ADR-0017 D5): one labelled overlay over the desktop
+// face, instantiated only while `extensions-open` is true so the rest-state
+// tree and geometry are unchanged. Row actions ride the same
+// `request-action(string)` channel as every other control, as
+// "ext-enable:<id>" / "ext-disable:<id>" / "ext-remove:<id>".
+component ExtensionsPanel inherits Rectangle {
+    in property <[ExtensionRow]> extensions;
+    callback ext-enable(string);
+    callback ext-disable(string);
+    callback ext-remove(string);
+    callback close();
+
+    background: SoveraTheme.bg-pane;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: groupbox;
+    accessible-label: "Extensions";
+
+    VerticalLayout {
+        spacing: 10px;
+        padding: 18px;
+
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Text {
+                text: "Extensions";
+                color: SoveraTheme.fg-primary;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 72px;
+                height: 32px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-subtle;
+                background: area-close.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: button;
+                accessible-label: "Close extensions";
+                Text {
+                    text: "Close";
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                area-close := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+
+        if root.extensions.length == 0 : Text {
+            text: "No extensions installed";
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+        }
+
+        ListView {
+            for ext in root.extensions : Rectangle {
+                height: 48px;
+                border-radius: SoveraTheme.radius;
+                border-color: SoveraTheme.border-subtle;
+                border-width: 1px;
+                accessible-role: groupbox;
+                accessible-label: "Extension " + ext.name;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: ext.name;
+                            color: SoveraTheme.fg-primary;
+                            font-size: SoveraTheme.body-size;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: ext.version + " · " + ext.tier;
+                            color: SoveraTheme.fg-muted;
+                            font-size: SoveraTheme.mono-size;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        width: 76px;
+                        text: ext.enabled ? "Enabled" : "Disabled";
+                        color: ext.enabled ? SoveraTheme.accent : SoveraTheme.fg-muted;
+                        font-size: SoveraTheme.body-size;
+                        vertical-alignment: center;
+                    }
+                    if ext.needs-regrant : Text {
+                        width: 104px;
+                        text: "Needs regrant";
+                        color: SoveraTheme.accent;
+                        font-size: SoveraTheme.body-size;
+                        vertical-alignment: center;
+                    }
+                    if !ext.needs-regrant : Rectangle { width: 104px; }
+
+                    if ext.enabled : Rectangle {
+                        width: 76px;
+                        height: 32px;
+                        border-radius: SoveraTheme.radius;
+                        border-width: SoveraTheme.focus-width;
+                        border-color: SoveraTheme.border-subtle;
+                        background: area-disable.has-hover ? SoveraTheme.bg-selected : transparent;
+                        accessible-role: button;
+                        accessible-label: "Disable " + ext.name;
+                        Text {
+                            text: "Disable";
+                            color: SoveraTheme.fg-primary;
+                            font-size: SoveraTheme.body-size;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        area-disable := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => { root.ext-disable(ext.id); }
+                        }
+                    }
+                    if !ext.enabled : Rectangle {
+                        width: 76px;
+                        height: 32px;
+                        border-radius: SoveraTheme.radius;
+                        border-width: SoveraTheme.focus-width;
+                        border-color: SoveraTheme.border-subtle;
+                        background: area-enable.has-hover ? SoveraTheme.bg-selected : transparent;
+                        accessible-role: button;
+                        accessible-label: "Enable " + ext.name;
+                        Text {
+                            text: "Enable";
+                            color: SoveraTheme.fg-primary;
+                            font-size: SoveraTheme.body-size;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        area-enable := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => { root.ext-enable(ext.id); }
+                        }
+                    }
+                    Rectangle {
+                        width: 68px;
+                        height: 32px;
+                        border-radius: SoveraTheme.radius;
+                        border-width: SoveraTheme.focus-width;
+                        border-color: SoveraTheme.border-subtle;
+                        background: area-remove.has-hover ? SoveraTheme.bg-selected : transparent;
+                        accessible-role: button;
+                        accessible-label: "Remove " + ext.name;
+                        Text {
+                            text: "Remove";
+                            color: SoveraTheme.fg-primary;
+                            font-size: SoveraTheme.body-size;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        area-remove := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => { root.ext-remove(ext.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "SOVERA";
     width: 1280px;
@@ -710,6 +906,8 @@ export component AppWindow inherits Window {
     in-out property <string> search-text: "";
     in-out property <bool> palette-open: false;
     in-out property <bool> help-open: false;
+    in-out property <bool> extensions-open: false;
+    in property <[ExtensionRow]> extensions: [];
 
     callback request-action(string);
     callback request-open(string);
@@ -829,6 +1027,14 @@ export component AppWindow inherits Window {
             clicked => { root.request-action("help"); }
         }
     }
+
+    if root.extensions-open : ExtensionsPanel {
+        extensions: root.extensions;
+        ext-enable(extid) => { root.request-action("ext-enable:" + extid); }
+        ext-disable(extid) => { root.request-action("ext-disable:" + extid); }
+        ext-remove(extid) => { root.request-action("ext-remove:" + extid); }
+        close => { root.request-action("escape"); }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -938,6 +1144,11 @@ export component MobileWindow inherits Window {
     in property <string> free-space: "Free space: —";
     in-out property <string> breadcrumb-text: "/";
     in-out property <string> query-text: "";
+    // M5 mirror only (ADR-0017 D5): the snapshot's extensions are pushed
+    // here so the shared model compiles and stays current on Android, but
+    // no mobile panel is drawn at M5 and no manager is wired (no JNI).
+    in property <[ExtensionRow]> extensions: [];
+    in-out property <bool> extensions-open: false;
 
     // Mirrors of AppWindow's four callbacks: the Rust host maps these straight
     // onto GuiApp::handle_action, so no GUI logic is forked for mobile.
