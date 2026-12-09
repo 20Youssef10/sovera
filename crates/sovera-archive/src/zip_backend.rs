@@ -85,7 +85,7 @@ impl FormatDriver for ZipDriver {
                         dt.second() as i64,
                     )
                 });
-                let entry = ArchiveEntry {
+                ArchiveEntry {
                     inner: normalize_entry_name(&raw_name),
                     kind,
                     size: file.size(),
@@ -93,8 +93,7 @@ impl FormatDriver for ZipDriver {
                     codec: codec_label(file.compression()),
                     offset: i as u64,
                     read_only: false,
-                };
-                entry
+                }
             };
             index.insert(entry);
         }

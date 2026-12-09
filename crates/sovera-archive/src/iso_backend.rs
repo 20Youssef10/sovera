@@ -173,7 +173,7 @@ impl IsoDriver {
             };
             validate_entry_name(&inner)?;
             limits.check_entry_count(index.entries.len() + 1)?;
-            let subdir = record.is_dir.then(|| (record.offset, record.size));
+            let subdir = record.is_dir.then_some((record.offset, record.size));
             index.insert(ArchiveEntry {
                 inner: normalize_entry_name(&inner),
                 kind: if record.is_dir {
