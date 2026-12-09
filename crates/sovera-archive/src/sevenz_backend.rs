@@ -128,11 +128,13 @@ impl FormatDriver for SevenZDriver {
             // sevenz-rust2 stores entry names verbatim; build the record
             // directly so inner paths round-trip exactly (no staging dir,
             // no source-path prefix surprises).
-            let mut record = sevenz_rust2::ArchiveEntry::default();
-            record.name = entry.name.clone();
-            record.is_directory = entry.is_dir;
-            record.has_stream = !entry.is_dir;
-            record.size = entry.data.len() as u64;
+            let record = sevenz_rust2::ArchiveEntry {
+                name: entry.name.clone(),
+                is_directory: entry.is_dir,
+                has_stream: !entry.is_dir,
+                size: entry.data.len() as u64,
+                ..Default::default()
+            };
             if entry.is_dir {
                 writer
                     .push_archive_entry(record, None::<std::io::Empty>)

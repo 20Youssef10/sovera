@@ -264,13 +264,23 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
             choco install nsis -y --no-progress | Out-Host
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          }
+          if ($makensis) {
+            $makensisPath = $makensis.Source
+          } elseif (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+            $makensisPath = "C:\Program Files (x86)\NSIS\makensis.exe"
+          } else {
+            throw "makensis not found after choco install"
           }
           New-Item -ItemType Directory -Force staging | Out-Null
           '' | Set-Content staging/sovera.exe
           '' | Set-Content staging/sovera-extwasm.exe
-          makensis "-DSTAGING_DIR=$((Resolve-Path staging).Path)" packaging/windows/sovera.nsi
+          & $makensisPath "-DSTAGING_DIR=$((Resolve-Path staging).Path)" packaging/windows/sovera.nsi
 
   docs:
     name: docs (link check)
