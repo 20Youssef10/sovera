@@ -268,10 +268,10 @@ impl Default for WasmClient {
 /// non-blank, else the `sovera-extwasm` sibling of the current
 /// executable (`sovera-extwasm.exe` on Windows).
 pub fn default_companion_path() -> PathBuf {
-    if let Ok(path) = std::env::var("SOVERA_EXTWASM") {
-        if !path.trim().is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Ok(path) = std::env::var("SOVERA_EXTWASM")
+        && !path.trim().is_empty()
+    {
+        return PathBuf::from(path);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sovera-extwasm"));
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();

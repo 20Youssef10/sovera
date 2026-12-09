@@ -362,10 +362,10 @@ impl ExtensionManager {
             if !path.is_dir() {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(path.join("sovera.toml")) {
-                if let Ok(manifest) = parse_manifest(&text) {
-                    manifests.push(manifest);
-                }
+            if let Ok(text) = fs::read_to_string(path.join("sovera.toml"))
+                && let Ok(manifest) = parse_manifest(&text)
+            {
+                manifests.push(manifest);
             }
         }
         manifests
