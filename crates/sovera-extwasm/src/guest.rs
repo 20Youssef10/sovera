@@ -277,7 +277,8 @@ fn parse_stdout(stdout: &MemoryOutputPipe, stderr: &MemoryOutputPipe) -> Result<
 
 /// Map a wasmtime failure to the wire error: `proc_exit(status)` becomes
 /// an exit-status message with the stderr tail, an epoch-deadline trap
-/// becomes exactly `"timeout"`, anything else is a trap with the tail.
+/// (reported as `wasm trap: interrupt` by wasmtime 51) becomes exactly
+/// `"timeout"`, anything else is a trap with the tail.
 fn classify_error(error: &wasmtime::Error, stderr_tail: &str) -> GuestError {
     let chain = format!("{error:#}");
     if let Some(status) = exit_status(&chain) {
@@ -286,7 +287,8 @@ fn classify_error(error: &wasmtime::Error, stderr_tail: &str) -> GuestError {
             stderr_tail,
         ));
     }
-    if chain.to_ascii_lowercase().contains("epoch") {
+    let lowered = chain.to_ascii_lowercase();
+    if lowered.contains("epoch") || lowered.contains("wasm trap: interrupt") {
         return GuestError::Timeout;
     }
     GuestError::Failed(with_tail(format!("guest trap: {chain}"), stderr_tail))
