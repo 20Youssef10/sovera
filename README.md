@@ -4,7 +4,7 @@
 
 SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in Rust. The terminal faces share one multi-call `sovera` binary; the GUI is a native Slint application. All three run on the same platform-agnostic core, with no webview and no store account.
 
-> **Status: M3 — Slint GUI desktop alpha complete (pre-alpha).** The native GUI (light default + dark Pro, preview, palette, native dialogs, theming, RTL mirroring, AccessKit labels) is green in GitHub Actions alongside M0–M2. Next: M4 (Android mobile bring-up). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
+> **Status: M4 — Android mobile bring-up prepared (pre-alpha).** The Slint Android app (safe-area/keyboard insets, touch gestures), the canonical `sovera-a11y` AccessKit tree with the Android `embedded-dex` bridge, and the SAF JNI/VFS backend are green in GitHub Actions alongside M0–M3, including per-ABI APK builds and an emulator tree smoke. The public alpha is prepared but **not published**, and TalkBack sign-off on two physical devices remains open. Next: M5 (archives and extensions). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Stack
 

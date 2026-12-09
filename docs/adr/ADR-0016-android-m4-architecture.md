@@ -1,6 +1,6 @@
 # ADR-0016: Android M4 architecture — Slint native, AccessKit bridge, SAF and release preparation
 
-Status: Proposed | Date: 2026-12-05 | Extends ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015 | Purpose: unblock four parallel M4 implementation agents
+Status: Accepted (implemented; CI run 48198273585 green) | Date: 2026-12-05 | Extends ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015 | Purpose: unblock four parallel M4 implementation agents
 
 ## Context
 
