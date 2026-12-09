@@ -21,7 +21,7 @@
 //! read-only formats never reach this module.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -62,6 +62,30 @@ pub(crate) fn temp_archive_path(source: &Path, oid: &str) -> PathBuf {
     }
 }
 
+/// Wraps a raw I/O error with the operation and path that produced it, so
+/// bundle-level failures (probe create, journal read, fsync, …) name the
+/// exact callsite instead of surfacing a bare "Access is denied".
+fn io_context(op: &str, path: &Path, error: io::Error) -> ArchiveError {
+    let detail = format!("{op} {}: {error}", path.display());
+    match error.kind() {
+        io::ErrorKind::NotFound => ArchiveError::NotFound(detail),
+        io::ErrorKind::StorageFull => ArchiveError::NoSpace,
+        _ => ArchiveError::Io(detail),
+    }
+}
+
+/// Adds operation/path context to a driver [`ArchiveError`], preserving its
+/// variant (only the free-form variants gain the prefix).
+fn with_context(op: &str, path: &Path, error: ArchiveError) -> ArchiveError {
+    match error {
+        ArchiveError::Io(detail) => ArchiveError::Io(format!("{op} {}: {detail}", path.display())),
+        ArchiveError::NotFound(detail) => {
+            ArchiveError::NotFound(format!("{op} {}: {detail}", path.display()))
+        }
+        other => other,
+    }
+}
+
 /// fsyncs a directory so a rename inside it survives a crash. Best-effort:
 /// directory fsync is unavailable on some platforms (Windows), where the
 /// rename swap still holds for process crashes.
@@ -86,7 +110,8 @@ fn fsync_dir(_dir: &Path) {}
 fn swap_into_place(temp: &Path, source: &Path) -> Result<(), ArchiveError> {
     #[cfg(unix)]
     {
-        std::fs::rename(temp, source)?;
+        std::fs::rename(temp, source)
+            .map_err(|error| io_context("installing rewritten archive", source, error))?;
     }
     #[cfg(not(unix))]
     {
@@ -120,10 +145,12 @@ fn swap_into_place(temp: &Path, source: &Path) -> Result<(), ArchiveError> {
 
 /// `std::fs::rename` with bounded retries for transient Windows handle
 /// contention (access denied / sharing violation while the file is being
-/// scanned or was just read). Non-retryable errors fail immediately.
+/// scanned or was just read). Budget is ~5s total (60 attempts, backoff
+/// 10ms growing to 100ms) because CI Defender contention on a just-read
+/// source can exceed a shorter window. Non-retryable errors fail at once.
 #[cfg(not(unix))]
 fn rename_retries(from: &Path, to: &Path, what: &str) -> Result<(), ArchiveError> {
-    const MAX_ATTEMPTS: u32 = 25;
+    const MAX_ATTEMPTS: u32 = 60;
     for attempt in 0..MAX_ATTEMPTS {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
@@ -139,7 +166,7 @@ fn rename_retries(from: &Path, to: &Path, what: &str) -> Result<(), ArchiveError
                         to.display()
                     )));
                 }
-                let backoff_ms = u64::from((10 + attempt * 2).min(50));
+                let backoff_ms = u64::from((10 + attempt * 2).min(100));
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
             }
         }
@@ -189,7 +216,7 @@ pub(crate) fn repack(
         Err(error) if error.kind() == io::ErrorKind::StorageFull => {
             return Err(ArchiveError::NoSpace);
         }
-        Err(error) => return Err(ArchiveError::Io(error.to_string())),
+        Err(error) => return Err(io_context("create repack temp", &dest, error)),
     }
 
     let driver = driver_for(mount.format());
@@ -206,7 +233,16 @@ pub(crate) fn repack(
                 is_dir: true,
             }),
             ArchiveEntryKind::File | ArchiveEntryKind::Symlink => {
-                let data = driver.read_entry(&source, &entry)?;
+                // Each read_entry opens and drops its own source handle(s)
+                // before returning, so no source reader is alive when the
+                // swap runs below.
+                let data = driver.read_entry(&source, &entry).map_err(|error| {
+                    with_context(
+                        &format!("read entry `{}` from", entry.inner),
+                        &source,
+                        error,
+                    )
+                })?;
                 entries.push(WriteEntry {
                     name: entry.inner,
                     data,
@@ -219,15 +255,19 @@ pub(crate) fn repack(
 
     if let Err(error) = driver.write_archive(&dest, &entries) {
         let _ = std::fs::remove_file(&dest);
-        return Err(error);
+        return Err(with_context("write repack archive", &dest, error));
     }
     // Durability: fsync the new archive's contents, then close the handle
     // explicitly — Windows refuses to rename a file with any open handle,
     // including our own sync handle. (All driver writer handles are already
-    // dropped by write_archive returning.)
+    // dropped by write_archive returning: each driver's finish() consumes
+    // its writer and the returned handle is dropped before we get here.)
     {
-        let synced = std::fs::File::open(&dest)?;
-        synced.sync_all()?;
+        let synced = std::fs::File::open(&dest)
+            .map_err(|error| io_context("open repack archive for fsync", &dest, error))?;
+        synced
+            .sync_all()
+            .map_err(|error| io_context("fsync repack archive", &dest, error))?;
     }
     swap_into_place(&dest, &source)?;
     if let Some(parent) = source.parent() {
@@ -235,6 +275,7 @@ pub(crate) fn repack(
     }
 
     index_archive(&source, mount.format(), mount.limits())
+        .map_err(|error| with_context("index rewritten archive", &source, error))
 }
 
 /// The async writer behind `VfsBackend::open_write` for archive mounts.
@@ -245,10 +286,17 @@ pub(crate) fn repack(
 /// rather than through a detached task, so a closed writer always implies a
 /// visible result. Closing the writer before the repack matters on Windows:
 /// an open handle in the directory can block the rename-swap (and removing
-/// the journal file afterwards). Dropping without shutdown abandons the
-/// journal file, which the next mount's orphan cleanup removes.
+/// the journal file afterwards).
+///
+/// The journal is held as a plain `std::fs::File`, not `tokio::fs::File`:
+/// dropping a tokio fs handle only *enqueues* the close on the blocking
+/// pool, which raced the subsequent read/rename steps on Windows. A std
+/// handle writes synchronously in `poll_write` (same bounded-poll tradeoff
+/// as the commit itself) and closes synchronously on drop, so by the time
+/// the repack runs no journal handle exists. Dropping without shutdown
+/// abandons the journal file, which the next mount's orphan cleanup removes.
 pub(crate) struct PendingWrite {
-    file: Option<tokio::fs::File>,
+    file: Option<std::fs::File>,
     temp_path: PathBuf,
     mount: Arc<ArchiveMount>,
     inner_name: String,
@@ -257,12 +305,16 @@ pub(crate) struct PendingWrite {
 
 impl PendingWrite {
     /// Creates the journal temp file for a new entry write.
+    ///
+    /// The create itself is one synchronous syscall done inline; the async
+    /// signature is kept for the backend call site.
     pub(crate) async fn create(
         mount: Arc<ArchiveMount>,
         inner_name: String,
     ) -> Result<Self, ArchiveError> {
         let temp_path = temp_archive_path(mount.source_path(), mount.oid());
-        let file = tokio::fs::File::create(&temp_path).await?;
+        let file = std::fs::File::create(&temp_path)
+            .map_err(|error| io_context("create journal temp", &temp_path, error))?;
         Ok(Self {
             file: Some(file),
             temp_path,
@@ -273,14 +325,16 @@ impl PendingWrite {
     }
 
     fn commit(&mut self) -> Result<(), ArchiveError> {
-        // Close the journal writer before reading it back and repacking.
-        // (poll_flush has already run, so the bytes are on disk; dropping
-        // the tokio handle enqueues the close on the blocking pool, and
-        // the repack's own reads plus rename retries absorb any residue.)
+        // Sync and *really* close the journal writer before reading it back
+        // and repacking: std File drop closes the handle synchronously, so
+        // no journal handle survives into the rename-swap.
         if let Some(file) = self.file.take() {
+            file.sync_all()
+                .map_err(|error| io_context("sync journal temp", &self.temp_path, error))?;
             drop(file);
         }
-        let data = std::fs::read(&self.temp_path)?;
+        let data = std::fs::read(&self.temp_path)
+            .map_err(|error| io_context("read journal temp", &self.temp_path, error))?;
         let index = repack(
             &self.mount,
             vec![WriteEntry {
@@ -299,12 +353,13 @@ impl PendingWrite {
 impl AsyncWrite for PendingWrite {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         match this.file.as_mut() {
-            Some(file) => Pin::new(file).poll_write(cx, buf),
+            // Synchronous write on the journal handle (see struct docs).
+            Some(file) => Poll::Ready(file.write(buf)),
             None => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "archive journal writer is already closed",
@@ -312,38 +367,33 @@ impl AsyncWrite for PendingWrite {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.file.as_mut() {
-            Some(file) => Pin::new(file).poll_flush(cx),
+            Some(file) => Poll::Ready(file.flush()),
             None => Poll::Ready(Ok(())),
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.committed {
             return Poll::Ready(Ok(()));
         }
-        // Flush while the writer is open; commit() closes it before the
-        // repack (see commit()).
-        let flushed = match this.file.as_mut() {
-            Some(file) => Pin::new(file).poll_flush(cx),
-            None => Poll::Ready(Ok(())),
-        };
-        match flushed {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                this.committed = true;
-                match this.commit() {
-                    Ok(()) => Poll::Ready(Ok(())),
-                    Err(error) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        error.to_string(),
-                    ))),
-                }
+        if let Some(file) = this.file.as_mut() {
+            if let Err(error) = file.flush() {
+                return Poll::Ready(Err(error));
             }
+        }
+        this.committed = true;
+        // commit() syncs and synchronously closes the journal writer before
+        // reading it back and running the repack (see commit()).
+        match this.commit() {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(error) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error.to_string(),
+            ))),
         }
     }
 }

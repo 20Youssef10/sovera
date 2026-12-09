@@ -251,89 +251,46 @@ mod tests {
     use super::{run_archive_extract, run_archive_list, safe_join};
     use crate::CliError;
 
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &byte in data {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
+    /// Writes a stored-entry ZIP fixture with the real `zip` crate writer,
+    /// so the bytes are exactly what the backend's reader accepts.
+    fn write_fixture(dir: &tempfile::TempDir, name: &str, files: &[(&str, &[u8])]) -> String {
+        use std::io::Write as _;
 
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_u32(out: &mut Vec<u8>, value: u32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Builds a stored-entry ZIP archive in memory (valid central directory
-    /// with correct CRCs, readable by the real `zip` backend).
-    fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut locals = Vec::new();
-        let mut central = Vec::new();
-        for (name, data) in files {
-            let crc = crc32(data);
-            let local_offset = locals.len() as u32;
-            push_u32(&mut locals, 0x0403_4b50);
-            push_u16(&mut locals, 20);
-            push_u16(&mut locals, 0);
-            push_u16(&mut locals, 0);
-            push_u16(&mut locals, 0);
-            push_u16(&mut locals, 0);
-            push_u32(&mut locals, crc);
-            push_u32(&mut locals, data.len() as u32);
-            push_u32(&mut locals, data.len() as u32);
-            push_u16(&mut locals, name.len() as u16);
-            push_u16(&mut locals, 0);
-            locals.extend_from_slice(name.as_bytes());
-            locals.extend_from_slice(data);
-
-            push_u32(&mut central, 0x0201_4b50);
-            push_u16(&mut central, 20);
-            push_u16(&mut central, 20);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u32(&mut central, crc);
-            push_u32(&mut central, data.len() as u32);
-            push_u32(&mut central, data.len() as u32);
-            push_u16(&mut central, name.len() as u16);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u16(&mut central, 0);
-            push_u32(&mut central, 0);
-            push_u32(&mut central, 0);
-            push_u32(&mut central, local_offset);
-            central.extend_from_slice(name.as_bytes());
-        }
-        let cd_offset = locals.len() as u32;
-        let mut out = locals;
-        out.extend_from_slice(&central);
-        push_u32(&mut out, 0x0605_4b50);
-        push_u16(&mut out, 0);
-        push_u16(&mut out, 0);
-        push_u16(&mut out, files.len() as u16);
-        push_u16(&mut out, files.len() as u16);
-        push_u32(&mut out, central.len() as u32);
-        push_u32(&mut out, cd_offset);
-        push_u16(&mut out, 0);
-        out
-    }
-
-    fn write_fixture(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> String {
         let path = dir.path().join(name);
-        std::fs::write(&path, bytes).expect("write zip fixture");
+        let file = std::fs::File::create(&path).expect("create zip fixture");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (entry_name, data) in files {
+            writer
+                .start_file(entry_name.to_owned(), options)
+                .expect("start zip entry");
+            writer.write_all(data).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip fixture");
         path.to_str().expect("UTF-8 path").to_owned()
+    }
+
+    /// Writes a ZIP whose single entry name traverses upwards. The writer
+    /// validates names on write, so a same-length placeholder name is
+    /// written first and patched in place afterwards — entry names are
+    /// stored verbatim in the local and central headers, so lengths,
+    /// offsets and CRCs (over data, not names) stay valid.
+    fn write_traversal_fixture(dir: &tempfile::TempDir) -> String {
+        let path = write_fixture(dir, "evil.zip", &[("aa/evil.txt", b"pwned")]);
+        let mut bytes = std::fs::read(&path).expect("read zip fixture");
+        const FROM: &[u8] = b"aa/evil.txt";
+        const TO: &[u8] = b"../evil.txt";
+        assert_eq!(FROM.len(), TO.len());
+        let mut at = 0;
+        while at + FROM.len() <= bytes.len() {
+            if &bytes[at..at + FROM.len()] == FROM {
+                bytes[at..at + FROM.len()].copy_from_slice(TO);
+            }
+            at += 1;
+        }
+        std::fs::write(&path, &bytes).expect("patch traversal name");
+        path
     }
 
     #[tokio::test]
@@ -342,7 +299,7 @@ mod tests {
         let zip = write_fixture(
             &dir,
             "sample.zip",
-            &build_zip(&[("a.txt", b"hello"), ("dir/b.txt", b"world!")]),
+            &[("a.txt", b"hello"), ("dir/b.txt", b"world!")],
         );
         let dest = dir.path().join("out");
         let dest_str = dest.to_str().expect("UTF-8 path");
@@ -384,7 +341,7 @@ mod tests {
     #[tokio::test]
     async fn traversing_entries_fail_at_mount_before_any_write() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let zip = write_fixture(&dir, "evil.zip", &build_zip(&[("../evil.txt", b"pwned")]));
+        let zip = write_traversal_fixture(&dir);
         let dest = dir.path().join("out");
         let error = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), false)
             .await
