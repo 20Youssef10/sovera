@@ -22,10 +22,22 @@ printf '%s\n' "$start_out"
 sleep 6
 adb logcat -d -v brief > sovera-logcat.txt || true
 
+adb shell uiautomator dump /sdcard/sovera-tree.xml || true
+adb pull /sdcard/sovera-tree.xml sovera-tree.xml || true
+# The emulator's Pixel Launcher intermittently raises an ANR dialog
+# ("Pixel Launcher isn't responding") over the app; uiautomator then dumps
+# the dialog window instead of SOVERA. Dismiss it via "Wait" and re-dump.
+attempt=0
+while grep -q "isn't responding" sovera-tree.xml 2>/dev/null && [ "$attempt" -lt 3 ]; do
+  attempt=$((attempt + 1))
+  echo "Dismissing launcher ANR dialog (attempt $attempt)"
+  adb shell input tap 160 379 || true
+  sleep 3
+  adb shell uiautomator dump /sdcard/sovera-tree.xml || true
+  adb pull /sdcard/sovera-tree.xml sovera-tree.xml || true
+done
 adb shell screencap -p /sdcard/sovera-ui.png
 adb pull /sdcard/sovera-ui.png sovera-ui.png
-adb shell uiautomator dump /sdcard/sovera-tree.xml
-adb pull /sdcard/sovera-tree.xml sovera-tree.xml
 
 # Tree/label/role assertions only. UIAutomator exposes the injected
 # canonical AccessKit tree (sovera-a11y) via text/content-desc and roles
