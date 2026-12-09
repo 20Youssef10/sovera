@@ -383,13 +383,13 @@ impl OpsEngine {
 
         for op in plan.actions {
             let ctx = op_context(&op);
-            if !self.hooks.is_empty() {
-                if let Err(reason) = before_op_all(&self.hooks, &ctx).await {
-                    return Err(CoreError::Vfs(VfsError::Unsupported(format!(
-                        "hook denied {} on {}: {reason}",
-                        ctx.op, ctx.path
-                    ))));
-                }
+            if !self.hooks.is_empty()
+                && let Err(reason) = before_op_all(&self.hooks, &ctx).await
+            {
+                return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                    "hook denied {} on {}: {reason}",
+                    ctx.op, ctx.path
+                ))));
             }
             let outcome = self.apply(&op).await;
             for done in outcome.performed {
