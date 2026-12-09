@@ -4,7 +4,7 @@
 
 SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in Rust. The terminal faces share one multi-call `sovera` binary; the GUI is a native Slint application. All three run on the same platform-agnostic core, with no webview and no store account.
 
-> **Status: M4 — Android mobile bring-up prepared (pre-alpha).** The Slint Android app (safe-area/keyboard insets, touch gestures), the canonical `sovera-a11y` AccessKit tree with the Android `embedded-dex` bridge, and the SAF JNI/VFS backend are green in GitHub Actions alongside M0–M3, including per-ABI APK builds and an emulator tree smoke. The public alpha is prepared but **not published**, and TalkBack sign-off on two physical devices remains open. Next: M5 (archives and extensions). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
+> **Status: M5 — Archives and extensions complete (pre-alpha).** The archive VFS backend (zip, tar with gzip/xz/zstd/bzip2, 7z, rar/iso read-only, nested mounts, journaled repack writes), the hybrid extension host (in-process sandboxed Lua behind the capability gateway, the `sovera-extwasm` WASM companion over JSONL stdio with hard timeouts), the extension manager in CLI/TUI/GUI, budgeted operation hooks, a signed registry v0 and six first-party examples are green in GitHub Actions alongside M0–M4. The public alpha is prepared but **not published**, production registry key custody is post-M5, and TalkBack sign-off on two physical devices remains open. Next: M6 (hardening). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Stack
 

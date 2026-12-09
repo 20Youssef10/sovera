@@ -1,6 +1,6 @@
 # Roadmap
 
-**Current milestone: M4 — Android mobile bring-up, prepared (CI green; physical-device sign-off open).** GitHub Actions is green across the five host runners, the Apple Silicon cross-check, three GUI desktop OSes, the TUI suite, CLI smoke, budgets, docs, plus the new `android-contract`, `android-build` (three per-ABI APKs) and `android-ui` emulator jobs. The public alpha is prepared but **not published**; TalkBack acceptance on two physical devices remains an explicit owner handoff (see [m4-acceptance.md](m4-acceptance.md)). M5 (archives and extensions) is next.
+**Current milestone: M5 — Archives and extensions, complete.** GitHub Actions is green across all 18 jobs, including the new `extwasm` companion and `archives-rar` jobs: the archive backend (zip/tar+codecs/7z/rar/iso, nested ≤3, journaled repack), the Lua host and WASM companion (`sovera-extwasm`, JSONL stdio, epoch/hard-kill timeouts), the extension manager in CLI/TUI/GUI, budgeted op hooks, registry v0 (fixture-signed; production key custody post-M5) and six first-party examples are in. M4's physical-device TalkBack sign-off and alpha publication remain open owner handoffs. M6 (hardening) is next.
 
 SOVERA 1.0 ships on **four GA platforms — Windows, macOS, Linux and Android — together**. **iOS is optional and best-effort**: the code stays in the workspace and nightly CI, but iOS builds do not gate milestones, releases, budgets or accessibility sign-off ([ADR-0014](adr/ADR-0014-ios-optional.md)). There is no desktop-first / mobile-later split; Android is a first-class GA platform.
 
