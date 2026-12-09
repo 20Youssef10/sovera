@@ -401,15 +401,29 @@ impl ExtensionManager {
 }
 
 /// The extension host's operation hook (ADR-0017 D4): the handle faces
-/// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`
-/// so core operations and the extension lifecycle share one manager.
+/// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`.
 ///
 /// At M5 it is a deliberate pass-through: it vetoes nothing
 /// (`OpHook`'s default `Allow` everywhere) and exists so faces can wire
 /// the seam today — per-extension operation policy needs an invoking
 /// extension identity in `OpContext`, which lands post-M5. Registering
 /// it is therefore behaviour-neutral by construction.
-pub struct ExtensionHooks(pub Arc<ExtensionManager>);
+///
+/// It is a unit struct on purpose: `OpHook` requires `Send + Sync`, but
+/// [`ExtensionManager`] holds an `Arc<Store>` over a rusqlite connection
+/// and is therefore `!Sync`, so the hooks cannot store the manager.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExtensionHooks;
+
+impl ExtensionHooks {
+    /// Compatibility constructor for call sites that already hold the
+    /// manager (ADR-0017's `ExtensionHooks(Arc<ExtensionManager>)`
+    /// shape). The manager is intentionally not stored — see the type
+    /// docs for why.
+    pub fn new(_manager: Arc<ExtensionManager>) -> Self {
+        Self
+    }
+}
 
 impl OpHook for ExtensionHooks {}
 

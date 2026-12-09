@@ -112,8 +112,10 @@ pub fn write_frame_std<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Res
     let frame = encode_frame(value)?;
     writer
         .write_all(&frame)
-        .and_then(|()| writer.flush())
-        .map_err(|error| ExtError::Protocol(format!("frame write failed: {error}")))
+        .map_err(|error| ExtError::Protocol(format!("frame write failed: {error}")))?;
+    writer
+        .flush()
+        .map_err(|error| ExtError::Protocol(format!("frame flush failed: {error}")))
 }
 
 /// Reads one length-framed payload from a blocking reader.
@@ -153,8 +155,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer
         .write_all(&frame)
         .await
-        .and_then(|()| writer.flush().await)
-        .map_err(|error| ExtError::Protocol(format!("frame write failed: {error}")))
+        .map_err(|error| ExtError::Protocol(format!("frame write failed: {error}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| ExtError::Protocol(format!("frame flush failed: {error}")))
 }
 
 /// Reads one length-framed payload from an async reader.

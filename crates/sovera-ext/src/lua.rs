@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use mlua::{Error as LuaError, HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
 use sovera_core::MountTable;
-use sovera_vfs::{VfsBackend, VfsPath};
+use sovera_vfs::VfsPath;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::Capability;
@@ -149,16 +149,16 @@ fn script_error(error: LuaError) -> ExtError {
 /// runtime. Host functions execute on the Lua blocking thread, which has
 /// no reactor of its own; a fresh runtime per call keeps this simple and
 /// correct for local and in-memory backends alike.
-fn block_on<F>(future: F) -> Result<F::Output, ExtError>
+fn block_on<F, T>(future: F) -> Result<T, ExtError>
 where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: std::future::Future<Output = Result<T, ExtError>> + Send + 'static,
+    T: Send + 'static,
 {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| ExtError::Io(format!("tokio runtime: {error}")))?;
-    Ok(runtime.block_on(future))
+    runtime.block_on(future)
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), LuaError> {
@@ -357,18 +357,20 @@ fn register_host_functions(
     let read_cancelled = Arc::clone(&cancelled);
     let read_ext = ext_id.clone();
     let read_fn = lua
-        .create_function(move |lua, path: String| -> Result<mlua::String, LuaError> {
-            check_cancelled(&read_cancelled)?;
-            let bytes = fs_read_bytes(
-                &read_gateway,
-                &read_mounts,
-                &read_cancelled,
-                &read_ext,
-                &path,
-            )
-            .map_err(lua_err)?;
-            lua.create_string(&bytes)
-        })
+        .create_function(
+            move |lua, path: String| -> Result<mlua::LuaString, LuaError> {
+                check_cancelled(&read_cancelled)?;
+                let bytes = fs_read_bytes(
+                    &read_gateway,
+                    &read_mounts,
+                    &read_cancelled,
+                    &read_ext,
+                    &path,
+                )
+                .map_err(lua_err)?;
+                lua.create_string(&bytes)
+            },
+        )
         .map_err(script_error)?;
 
     // fs.list
@@ -557,7 +559,8 @@ fn value_to_string(value: Value) -> Result<String, ExtError> {
         Value::Boolean(flag) => Ok(flag.to_string()),
         Value::Integer(number) => Ok(number.to_string()),
         Value::Number(number) => Ok(number.to_string()),
-        Value::String(text) => Ok(text.to_string_lossy().into_owned()),
+        // mlua 0.12: LuaString::to_string_lossy() already returns String.
+        Value::String(text) => Ok(text.to_string_lossy()),
         _ => Err(ExtError::Script(
             "script returned a non-scalar value".to_owned(),
         )),
