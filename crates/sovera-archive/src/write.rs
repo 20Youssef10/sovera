@@ -262,8 +262,14 @@ pub(crate) fn repack(
     // including our own sync handle. (All driver writer handles are already
     // dropped by write_archive returning: each driver's finish() consumes
     // its writer and the returned handle is dropped before we get here.)
+    // The fsync handle must be opened read+write: sync_all() maps to
+    // FlushFileBuffers, which returns ERROR_ACCESS_DENIED on a read-only
+    // handle on Windows.
     {
-        let synced = std::fs::File::open(&dest)
+        let synced = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dest)
             .map_err(|error| io_context("open repack archive for fsync", &dest, error))?;
         synced
             .sync_all()
