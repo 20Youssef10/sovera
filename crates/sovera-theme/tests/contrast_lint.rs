@@ -63,7 +63,7 @@ fn bundled_themes_meet_wcag_contrast_for_checked_pairs() {
     assert!(themes.iter().any(|t| t.id == "sovera.light"));
 
     for theme in &themes {
-        let text_ratio = contrast(&theme.tokens.fg_primary, theme.tokens.bg_primary);
+        let text_ratio = contrast(&theme.tokens.fg_primary, &theme.tokens.bg_primary);
         eprintln!(
             "CONTRAST theme={} pair=fg_primary_on_bg_primary ratio={text_ratio:.2} minimum={TEXT_MINIMUM}",
             theme.id
@@ -75,7 +75,7 @@ fn bundled_themes_meet_wcag_contrast_for_checked_pairs() {
             theme.id
         );
 
-        let accent_ratio = contrast(&theme.tokens.accent_primary, theme.tokens.bg_primary);
+        let accent_ratio = contrast(&theme.tokens.accent_primary, &theme.tokens.bg_primary);
         eprintln!(
             "CONTRAST theme={} pair=accent_primary_on_bg_primary ratio={accent_ratio:.2} minimum={LARGE_UI_MINIMUM}",
             theme.id

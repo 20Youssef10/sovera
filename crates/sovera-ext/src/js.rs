@@ -426,7 +426,7 @@ fn run_js(
     let last_error: Arc<Mutex<Option<ExtError>>> = Arc::new(Mutex::new(None));
 
     context.with(|ctx| {
-        register_sovera(ctx, &gateway, &mounts, &cancelled, &ext_id, &last_error)?;
+        register_sovera(&ctx, &gateway, &mounts, &cancelled, &ext_id, &last_error)?;
 
         let map = |error: rquickjs::Error| map_js_error(error, &last_error, &timed_out, &cancelled);
         ctx.eval::<(), _>(source.as_bytes().to_vec()).map_err(map)?;

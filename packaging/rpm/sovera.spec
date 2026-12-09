@@ -1,6 +1,11 @@
 # SOVERA RPM spec. Built by packaging/rpm/build_rpm.sh, which stages the
 # two binaries into the Source0 tarball (sovera-<version>.tar.gz holding
 # `sovera` and `sovera-extwasm` at its root).
+#
+# No debuginfo subpackage: both shipped binaries are stripped (and the
+# packaging-validation dry-runs use script dummies), so rpmbuild's
+# find-debuginfo step would generate an empty debugfiles.list and fail.
+%define debug_package %{nil}
 Name:           sovera
 Version:        %{version}
 Release:        1%{?dist}

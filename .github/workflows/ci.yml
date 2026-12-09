@@ -246,6 +246,7 @@ jobs:
                    packaging/android/collect_apks.sh; do bash -n "$f"; done
       - name: Renderer dry-runs + YAML lint
         run: |
+          python3 -m pip install --quiet pyyaml
           python3 -c "import yaml; [yaml.safe_load(open(p)) for p in ['packaging/flatpak/sovera.yml','packaging/android/izzyonandroid.yml','.github/workflows/release.yml']]"
           Z=$(printf '0%.0s' {1..64})
           python3 packaging/homebrew/render.py --version 0.1.0 --formula-url https://example.invalid/s.tar.gz --formula-sha256 "$Z" --out /tmp/hb
