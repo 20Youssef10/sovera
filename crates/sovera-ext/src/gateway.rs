@@ -25,7 +25,7 @@
 //! lands post-M5 (ADR-0017 risks).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
 
@@ -67,18 +67,13 @@ fn capability_name(capability: &Capability) -> &'static str {
 /// The sole enforcement point between extensions and host authority.
 ///
 /// Interior-locked (`&self` methods throughout) so hosts and the manager
-/// can share one gateway behind an `Arc` from several threads.
-///
-/// The grant/audit stores sit behind [`Mutex`]es: `Store` wraps a
-/// rusqlite connection and is `Send` but not `Sync`, so a bare
-/// `Arc<Store>` field would make the gateway `!Sync` — unusable from
-/// the Lua host's `spawn_blocking` thread. The mutex serialises access
-/// (matching the store's single-writer design); it is held only across
-/// the one store/grant call it guards, never across audit calls or any
-/// other code, so lock ordering stays trivial (one lock at a time).
+/// can share one gateway behind an `Arc` from several threads. The
+/// backing stores are `Sync` in their own right (`Store` serialises its
+/// connection internally), so the gateway is `Send + Sync` and can be
+/// captured by the Lua host's `spawn_blocking` thread.
 pub struct CapabilityGateway {
-    grants: Mutex<Arc<GrantStore>>,
-    store: Mutex<Arc<Store>>,
+    grants: Arc<GrantStore>,
+    store: Arc<Store>,
     enabled: RwLock<BTreeSet<String>>,
     manifests: RwLock<BTreeMap<String, ExtensionManifest>>,
 }
@@ -92,24 +87,21 @@ impl CapabilityGateway {
     /// in-memory stores and verify the audit one.
     pub fn new(grants: Arc<GrantStore>, store: Arc<Store>) -> Self {
         Self {
-            grants: Mutex::new(grants),
-            store: Mutex::new(store),
+            grants,
+            store,
             enabled: RwLock::new(BTreeSet::new()),
             manifests: RwLock::new(BTreeMap::new()),
         }
     }
 
-    /// Returns a shared handle to the backing grant store (faces
-    /// grant/revoke through it). The gateway's own paths serialise
-    /// through its mutex; callers using the returned handle directly
-    /// are responsible for not racing the same store.
-    pub fn grants(&self) -> Arc<GrantStore> {
-        Arc::clone(&self.lock_grants())
+    /// Returns the backing grant store (faces grant/revoke through it).
+    pub fn grants(&self) -> &Arc<GrantStore> {
+        &self.grants
     }
 
-    /// Returns a shared handle to the audit store.
-    pub fn store(&self) -> Arc<Store> {
-        Arc::clone(&self.lock_store())
+    /// Returns the audit store.
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
     }
 
     /// Registers (or replaces) the manifest for its `id`.
@@ -160,11 +152,7 @@ impl CapabilityGateway {
     /// must not turn an allowed host call into a different failure, and
     /// the chain still verifies over whatever rows landed.
     pub fn audit(&self, action: &str, detail: &str) {
-        // Hold the store lock across the append: `Store` is !Sync, so
-        // concurrent `&self` appends must be serialised by this mutex.
-        // append_audit calls no gateway code, so this cannot deadlock.
-        let store = self.lock_store();
-        let _ = store.append_audit(action, detail);
+        let _ = self.store.append_audit(action, detail);
     }
 
     /// Checks whether extension `ext_id` may exercise `capability` on
@@ -217,13 +205,7 @@ impl CapabilityGateway {
             ));
         }
         if let Some(core) = core_capability(capability) {
-            // Lock scoped to the check call only; released before any
-            // audit (deny paths below audit through the store lock).
-            let result = {
-                let grants = self.lock_grants();
-                grants.check(core, scope)
-            };
-            match result {
+            match self.grants.check(core, scope) {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(deny("no user grant for this capability/scope".to_owned()));
@@ -233,18 +215,6 @@ impl CapabilityGateway {
         }
         self.audit("ext.invoke", &format!("{ext_id} {cap_name} {scope} allow"));
         Ok(())
-    }
-
-    fn lock_grants(&self) -> MutexGuard<'_, Arc<GrantStore>> {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn lock_store(&self) -> MutexGuard<'_, Arc<Store>> {
-        self.store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn read_enabled(&self) -> RwLockReadGuard<'_, BTreeSet<String>> {

@@ -27,6 +27,7 @@
 //! chain, which verification then reports as broken.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -89,11 +90,17 @@ pub enum StoreError {
 
 /// The SQLite-backed state store.
 ///
-/// Holds the connection for the lifetime of the store; `rusqlite::Connection`
-/// is `Send` but not `Sync`, so one store belongs to one owner and is not
-/// shared across threads.
+/// Holds the connection for the lifetime of the store. A
+/// `rusqlite::Connection` is `Send` but not `Sync`, so the connection
+/// sits behind a [`Mutex`]: every method locks it for the duration of
+/// the call, which makes `Store` itself `Send + Sync` and shareable
+/// across threads (for example behind an `Arc` on a blocking thread)
+/// while preserving single-writer semantics in-process — concurrent
+/// calls are serialised, never interleaved on the connection. The
+/// single-writing-*process* assumption for the audit chain still
+/// applies across processes (see the module docs).
 pub struct Store {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 impl Store {
@@ -127,17 +134,30 @@ impl Store {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        let store = Self { conn };
-        store.conn.execute_batch(SCHEMA).map_err(sql)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.lock().execute_batch(SCHEMA).map_err(sql)?;
         Ok(store)
     }
 
-    /// Returns the underlying connection for crate-internal modules.
+    /// Locks the connection for one operation, recovering the inner
+    /// value if a previous holder panicked while holding the lock.
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns a guard on the underlying connection for crate-internal
+    /// modules. The guard serialises against every other store access
+    /// while held; callers must not hold it across calls that lock the
+    /// store again (the mutex is not re-entrant).
     ///
     /// Not part of the public API: the crate keeps `rusqlite` types out of its
     /// surface so the storage engine stays an implementation detail.
-    pub(crate) fn connection(&self) -> &Connection {
-        &self.conn
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.lock()
     }
 
     /// Stores `value` under `key`, replacing any existing value.
@@ -146,7 +166,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Sql`] when the write fails.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.conn
+        self.lock()
             .execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -162,7 +182,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Sql`] when the read fails.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        self.conn
+        self.lock()
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 params![key],
@@ -183,13 +203,13 @@ impl Store {
     /// when the system clock cannot be read.
     pub fn add_bookmark(&self, path: &str, label: &str) -> Result<i64, StoreError> {
         let created_at = unix_now()?;
-        self.conn
-            .execute(
-                "INSERT INTO bookmarks (path, label, created_at) VALUES (?1, ?2, ?3)",
-                params![path, label, created_at],
-            )
-            .map_err(sql)?;
-        Ok(self.conn.last_insert_rowid())
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO bookmarks (path, label, created_at) VALUES (?1, ?2, ?3)",
+            params![path, label, created_at],
+        )
+        .map_err(sql)?;
+        Ok(conn.last_insert_rowid())
     }
 
     /// Returns every bookmark in insertion order.
@@ -198,8 +218,8 @@ impl Store {
     ///
     /// Returns [`StoreError::Sql`] when the query fails.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, StoreError> {
-        let mut stmt = self
-            .conn
+        let conn = self.lock();
+        let mut stmt = conn
             .prepare("SELECT id, path, label, created_at FROM bookmarks ORDER BY id")
             .map_err(sql)?;
         let rows = stmt
@@ -222,8 +242,10 @@ impl Store {
 
     /// Appends an audit row and returns its identifier.
     ///
-    /// The row is chained to the current tail, so appending is only correct
-    /// while this store is the sole writer.
+    /// The row is chained to the current tail; reading the tail and
+    /// inserting happen under one lock acquisition, so concurrent
+    /// in-process appends cannot fork the chain. Across processes this
+    /// store must still be the sole writer (see the module docs).
     ///
     /// # Errors
     ///
@@ -231,17 +253,17 @@ impl Store {
     /// fails, and [`StoreError::Io`] when the system clock cannot be read.
     pub fn append_audit(&self, action: &str, detail: &str) -> Result<i64, StoreError> {
         let created_at = unix_now()?;
-        let prev_hash = self.last_audit_hash()?;
+        let conn = self.lock();
+        let prev_hash = last_audit_hash(&conn)?;
         let hash = audit_hash(&prev_hash, action, detail, created_at);
 
-        self.conn
-            .execute(
-                "INSERT INTO audit (prev_hash, hash, action, detail, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![prev_hash, hash, action, detail, created_at],
-            )
-            .map_err(sql)?;
-        Ok(self.conn.last_insert_rowid())
+        conn.execute(
+            "INSERT INTO audit (prev_hash, hash, action, detail, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![prev_hash, hash, action, detail, created_at],
+        )
+        .map_err(sql)?;
+        Ok(conn.last_insert_rowid())
     }
 
     /// Recomputes the audit chain and reports whether it is intact.
@@ -254,8 +276,8 @@ impl Store {
     }
 
     fn verify_audit_chain_inner(&self) -> Result<bool, StoreError> {
-        let mut stmt = self
-            .conn
+        let conn = self.lock();
+        let mut stmt = conn
             .prepare("SELECT prev_hash, hash, action, detail, created_at FROM audit ORDER BY id")
             .map_err(sql)?;
         let mut rows = stmt.query([]).map_err(sql)?;
@@ -278,19 +300,22 @@ impl Store {
         }
         Ok(true)
     }
+}
 
-    fn last_audit_hash(&self) -> Result<String, StoreError> {
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT hash FROM audit ORDER BY id DESC LIMIT 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        Ok(found.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned()))
-    }
+/// Returns the current audit tail hash on an already-locked connection,
+/// or the genesis hash when the chain is empty. Split out as a free
+/// helper so [`Store::append_audit`] can read the tail and insert under
+/// a single lock acquisition (the store mutex is not re-entrant).
+fn last_audit_hash(conn: &Connection) -> Result<String, StoreError> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM audit ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(found.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned()))
 }
 
 /// Computes the chained hash for one audit row.

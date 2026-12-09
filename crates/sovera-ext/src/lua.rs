@@ -179,11 +179,13 @@ fn fs_read_bytes(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    gateway.check(ext_id, &Capability::FsRead(path.to_owned()), path)?;
-    let vpath = VfsPath::parse(path).map_err(io_error)?;
+    // Owned so the 'static block_on future does not borrow caller data.
+    let path = path.to_owned();
+    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
+    let vpath = VfsPath::parse(&path).map_err(io_error)?;
     let backend = mounts.backend_for(&vpath).map_err(io_error)?;
     block_on(async move {
-        let mut reader = backend.open_read(&vpath).await.map_err(io_error)?;
+        let reader = backend.open_read(&vpath).await.map_err(io_error)?;
         let mut buf = Vec::new();
         reader
             .take(MAX_FS_BYTES + 1)
@@ -209,8 +211,9 @@ fn fs_list_names(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    gateway.check(ext_id, &Capability::FsRead(path.to_owned()), path)?;
-    let vpath = VfsPath::parse(path).map_err(io_error)?;
+    let path = path.to_owned();
+    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
+    let vpath = VfsPath::parse(&path).map_err(io_error)?;
     let backend = mounts.backend_for(&vpath).map_err(io_error)?;
     block_on(async move {
         let entries = backend.read_dir(&vpath).await.map_err(io_error)?;
@@ -234,8 +237,9 @@ fn fs_write_bytes(
             "{path}: write exceeds the {MAX_FS_BYTES} byte cap"
         )));
     }
-    gateway.check(ext_id, &Capability::FsWrite(path.to_owned()), path)?;
-    let vpath = VfsPath::parse(path).map_err(io_error)?;
+    let path = path.to_owned();
+    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
+    let vpath = VfsPath::parse(&path).map_err(io_error)?;
     let backend = mounts.backend_for(&vpath).map_err(io_error)?;
     block_on(async move {
         let mut writer = backend.open_write(&vpath).await.map_err(io_error)?;
@@ -256,8 +260,9 @@ fn fs_mkdir(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    gateway.check(ext_id, &Capability::FsWrite(path.to_owned()), path)?;
-    let vpath = VfsPath::parse(path).map_err(io_error)?;
+    let path = path.to_owned();
+    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
+    let vpath = VfsPath::parse(&path).map_err(io_error)?;
     let backend = mounts.backend_for(&vpath).map_err(io_error)?;
     block_on(async move {
         backend.create_dir(&vpath, true).await.map_err(io_error)?;
