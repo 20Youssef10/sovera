@@ -74,12 +74,12 @@ pub enum GuestError {
         source: io::Error,
     },
     /// The guest file could not be compiled.
-    #[error("cannot compile wasm module {path}: {source}")]
+    #[error("cannot compile wasm module {path}: {detail}")]
     CompileModule {
         /// Path exactly as supplied by the host.
         path: String,
         /// wasmtime error rendered at the boundary.
-        source: String,
+        detail: String,
     },
     /// The guest exceeded its epoch deadline.
     #[error("timeout")]
@@ -244,7 +244,7 @@ impl GuestRuntime {
         let module =
             Module::new(&self.engine, &bytes).map_err(|error| GuestError::CompileModule {
                 path: wasm_path.to_string(),
-                source: error.to_string(),
+                detail: error.to_string(),
             })?;
         self.modules.insert(key, module.clone());
         Ok(module)

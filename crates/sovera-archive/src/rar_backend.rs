@@ -182,16 +182,16 @@ mod tests {
             crc ^ 0xFFFF_FFFF
         }
 
-        fn block(block_type: u8, flags: u16, body: &[u8], add_size: Option<u32>) -> Vec<u8> {
-            // HEAD_SIZE counts CRC(2)+TYPE(1)+FLAGS(2)+SIZE(2)+ADD_SIZE?(4)+body.
-            let head_size = 7 + add_size.map_or(0, |_| 4) + body.len();
+        // One RAR4 block: HEAD_CRC(2 LE) = low16(CRC32(HEAD_TYPE..end of
+        // header)), then TYPE(1), FLAGS(2 LE), HEAD_SIZE(2 LE) — the total
+        // header size including the CRC field — then the body. There is no
+        // ADD_SIZE field in this fixture's blocks (flags 0x0000 throughout).
+        fn block(block_type: u8, flags: u16, body: &[u8]) -> Vec<u8> {
+            let head_size = 7 + body.len();
             let mut header: Vec<u8> = Vec::with_capacity(head_size);
             header.push(block_type);
             header.extend_from_slice(&flags.to_le_bytes());
             header.extend_from_slice(&(head_size as u16).to_le_bytes());
-            if let Some(add) = add_size {
-                header.extend_from_slice(&add.to_le_bytes());
-            }
             header.extend_from_slice(body);
             let crc = (crc32(&header) & 0xFFFF) as u16;
             let mut out = crc.to_le_bytes().to_vec();
@@ -200,27 +200,30 @@ mod tests {
         }
 
         let mut bytes = vec![0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
-        // MAIN_HEAD (0x73): high pack/unpack sizes, volume flag, reserved.
-        bytes.extend(block(0x73, 0x0000, &[0, 0, 0, 0, 0, 0, 0], None));
-        // FILE_HEAD (0x74) with 0x8000 (data follows): pack/unpack size, host
-        // OS 2 (Unix), file CRC32, DOS time 2024-01-01, version 20, method
-        // 0x30 (store), name size, unix mode attr, then the name.
-        let dos_date: u16 = ((2024 - 1980) << 9) | (1 << 5) | 1;
+        // MAIN_HEAD (0x73), HEAD_SIZE=13: 6 reserved body bytes
+        // (RESERVED1 u16 + RESERVED2 u32, both zero).
+        bytes.extend(block(0x73, 0x0000, &[0u8; 6]));
+        // FILE_HEAD (0x74), HEAD_FLAGS=0x0000, HEAD_SIZE = 7 + 25 + name_len:
+        // PACK_SIZE(4), UNP_SIZE(4), HOST_OS(1)=2 (Unix), FILE_CRC(4),
+        // FTIME(4)=0, UNP_VER(1)=0x1D, METHOD(1)=0x30 (store),
+        // NAME_SIZE(2), ATTR(4)=0, filename bytes (no NUL terminator).
         let mut body: Vec<u8> = Vec::new();
         body.extend_from_slice(&(data.len() as u32).to_le_bytes());
         body.extend_from_slice(&(data.len() as u32).to_le_bytes());
         body.push(2);
         body.extend_from_slice(&crc32(data).to_le_bytes());
-        body.extend_from_slice(&u32::from(dos_date).to_le_bytes());
-        body.push(20);
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(0x1D);
         body.push(0x30);
         body.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        body.extend_from_slice(&0o100_644u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
         body.extend_from_slice(name.as_bytes());
-        bytes.extend(block(0x74, 0x8000, &body, Some(data.len() as u32)));
+        debug_assert_eq!(body.len(), 25 + name.len());
+        bytes.extend(block(0x74, 0x0000, &body));
+        // Stored payload follows the file header immediately.
         bytes.extend_from_slice(data);
-        // END_ARCH_HEAD (0x7B), empty.
-        bytes.extend(block(0x7B, 0x0000, &[], None));
+        // END_ARCH_HEAD (0x7B), HEAD_SIZE=7, empty body.
+        bytes.extend(block(0x7B, 0x0000, &[]));
         bytes
     }
 

@@ -28,7 +28,7 @@ use jni::objects::{GlobalRef, JObject};
 use jni::sys::jclass;
 use sovera_a11y::A11yIntent;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Produces a full or incremental `TreeUpdate` from the current GUI snapshot.
 ///
@@ -40,18 +40,29 @@ pub type TreeSource = Arc<dyn Fn() -> Option<TreeUpdate> + Send + Sync>;
 /// Receives allow-listed `A11yIntent`s without any JNI type crossing the seam.
 pub type IntentSink = Arc<dyn Fn(A11yIntent) + Send + Sync>;
 
-static TREE_SOURCE: OnceLock<TreeSource> = OnceLock::new();
-static INTENT_SINK: OnceLock<IntentSink> = OnceLock::new();
+/// Replaceable seams: a recreated NativeActivity re-runs `android_main` and
+/// re-configures them with bridges bound to the new UI.
+static TREE_SOURCE: RwLock<Option<TreeSource>> = RwLock::new(None);
+static INTENT_SINK: RwLock<Option<IntentSink>> = RwLock::new(None);
 
 /// Replaceable host slot. `Mutex<Option<_>>` (not `OnceLock`) so a release
 /// clears the root View GlobalRef and a later attach can install a new host.
 static HOST: Mutex<Option<Arc<AndroidA11yHost>>> = Mutex::new(None);
 
-/// Installs the tree source and intent sink before injection happens.
+/// Installs (or replaces) the tree source and intent sink before injection.
+///
+/// Like `set_facade`, this intentionally replaces an earlier configuration so
+/// an in-process NativeActivity recreation can rewire the bridge.
 pub fn configure_a11y(tree: TreeSource, sink: IntentSink) -> Result<(), &'static str> {
-    if TREE_SOURCE.set(tree).is_err() || INTENT_SINK.set(sink).is_err() {
-        return Err("a11y seams are already configured");
-    }
+    let old_tree = TREE_SOURCE
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .replace(tree);
+    let old_sink = INTENT_SINK
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .replace(sink);
+    drop((old_tree, old_sink));
     Ok(())
 }
 
@@ -93,7 +104,11 @@ impl ActionHandler for SoveraActions {
         else {
             return;
         };
-        if let Some(sink) = INTENT_SINK.get() {
+        let sink = INTENT_SINK
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(sink) = sink {
             sink(intent);
             return;
         }
@@ -186,9 +201,10 @@ unsafe fn construct_injecting_adapter<'local>(
     view: &JObject<'local>,
 ) -> Result<InjectingAdapter, JniBridgeError> {
     let source: TreeSource = TREE_SOURCE
-        .get()
-        .ok_or(JniBridgeError::A11yNotConfigured)?
-        .clone();
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::A11yNotConfigured)?;
     let activation = SoveraActivation { source };
     Ok(InjectingAdapter::new(env, view, activation, SoveraActions))
 }

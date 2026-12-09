@@ -31,7 +31,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
@@ -112,6 +112,8 @@ pub enum JniBridgeError {
     Unavailable,
     #[error("JNI bridge is not attached to a JavaVM")]
     NotAttached,
+    /// Retained for callers that still match on it; `set_facade` and
+    /// `configure_a11y` no longer return it (re-install is intentional).
     #[error("a JniFacade is already installed")]
     AlreadyInstalled,
     #[error("JNI bridge operation failed: {0}")]
@@ -122,8 +124,12 @@ pub enum JniBridgeError {
     A11yAlreadyInjected,
 }
 
-/// Java → Rust facade. Implemented in `gui/android` and installed once with
+/// Java → Rust facade. Implemented in `gui/android` and installed with
 /// [`set_facade`] before the NativeActivity calls `SoveraBridge.init`.
+///
+/// Android may recreate NativeActivity **in the same process**: `android_main`
+/// runs again and re-installs the facade. [`set_facade`] therefore replaces any
+/// previous facade rather than failing, so a second launch is not fatal.
 ///
 /// Every method is called on the JNI callback thread. Implementations must do
 /// nothing but enqueue work (typically `slint::invoke_from_event_loop`) and
@@ -155,18 +161,31 @@ pub trait JniFacade: Send + Sync + 'static {
     fn on_bridge_attached(&self) {}
 }
 
-static FACADE: OnceLock<Arc<dyn JniFacade>> = OnceLock::new();
+static FACADE: RwLock<Option<Arc<dyn JniFacade>>> = RwLock::new(None);
 
-/// Installs the facade exactly once, before any native callback can fire.
+/// Installs (or replaces) the facade before any native callback can fire.
+///
+/// Replacement is intentional: a recreated NativeActivity calls `android_main`
+/// again in the same process and installs a fresh facade bound to the new UI.
+/// The old facade is dropped outside the lock so its cleanup cannot re-enter.
 pub fn set_facade(facade: Arc<dyn JniFacade>) -> Result<(), JniBridgeError> {
-    FACADE
-        .set(facade)
-        .map_err(|_| JniBridgeError::AlreadyInstalled)
+    let previous = FACADE
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .replace(facade);
+    drop(previous);
+    Ok(())
 }
 
-/// Returns the installed facade, if `gui/android` has installed one yet.
-pub fn facade() -> Option<&'static Arc<dyn JniFacade>> {
-    FACADE.get()
+/// Returns a clone of the installed facade, if one has been installed.
+///
+/// The returned `Arc` keeps the facade alive even if a concurrent re-install
+/// replaces the slot. `gui/android` only needs to call methods on it.
+pub fn facade() -> Option<Arc<dyn JniFacade>> {
+    FACADE
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
 }
 
 /// A newly picked SAF root, with the grant flags actually held by this app.
@@ -490,6 +509,21 @@ mod tests {
         let fallback = CountingA11yHost::default();
         fallback.update(Box::new(|| {}));
         assert_eq!(fallback.update_count(), 1);
+    }
+
+    #[test]
+    fn facade_replacement_wins_on_activity_recreation() {
+        let first = Arc::new(FakeJni::new());
+        let second = Arc::new(FakeJni::new());
+        set_facade(Arc::clone(&first) as Arc<dyn JniFacade>).expect("first install");
+        set_facade(Arc::clone(&second) as Arc<dyn JniFacade>).expect("replacement install");
+        let installed = facade().expect("installed facade");
+        installed.on_bridge_attached();
+        assert!(
+            first.events().is_empty(),
+            "stale facade must not receive callbacks"
+        );
+        assert_eq!(second.events(), vec![JniEvent::BridgeAttached]);
     }
 
     #[test]
