@@ -251,14 +251,32 @@ mod tests {
     fn tar_index_rejects_traversal_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("evil.tar");
-        let file = std::fs::File::create(&path).expect("create");
-        let mut builder = tar::Builder::new(file);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(4);
-        builder
-            .append_data(&mut header, "../evil.txt", &b"evil"[..])
-            .expect("append crafted entry");
-        builder.finish().expect("finish");
+        // tar::Builder refuses `..` paths at craft time, so build the
+        // malicious archive by hand: one 512-byte ustar header block for
+        // "../evil.txt" (checksum field counted as spaces, then stored as
+        // six octal digits + NUL + space), the 4 data bytes padded to a
+        // full block, and the two terminating zero blocks.
+        let mut header = [0u8; 512];
+        header[0..11].copy_from_slice(b"../evil.txt");
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(b"00000000004\0");
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u64 = header.iter().map(|&byte| u64::from(byte)).sum();
+        let chksum = format!("{sum:06o}");
+        header[148..154].copy_from_slice(chksum.as_bytes());
+        header[154] = 0;
+        header[155] = b' ';
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(b"evil");
+        bytes.resize(1024, 0);
+        bytes.extend_from_slice(&[0u8; 1024]);
+        std::fs::write(&path, bytes).expect("write crafted tar");
 
         let driver = TarDriver {
             codec: TarCodec::Plain,

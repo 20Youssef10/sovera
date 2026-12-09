@@ -231,7 +231,10 @@ impl FormatDriver for IsoDriver {
     fn read_entry(&self, source: &Path, entry: &ArchiveEntry) -> Result<Vec<u8>, ArchiveError> {
         let mut file = File::open(source)?;
         file.seek(SeekFrom::Start(entry.offset))?;
-        read_capped(file, entry.size)
+        // Bound the stream at the extent: reading the raw file would run
+        // past the entry into the next extent, and CountingReader's probe
+        // byte would (correctly) report overproduction.
+        read_capped(file.take(entry.size), entry.size)
     }
 }
 

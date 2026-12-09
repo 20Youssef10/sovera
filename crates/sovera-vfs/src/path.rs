@@ -115,12 +115,13 @@ impl VfsPath {
                 if let Some(inner) = inner {
                     validate_archive_inner(inner, input)?;
                 }
-                // Duplicate separators and a trailing slash are normalised
-                // away, exactly as for local paths; `.`/`..`/backslash inner
-                // components were rejected above and never reach storage.
-                return Ok(Self {
-                    inner: normalise(input),
-                });
+                // Rebuild via the constructor, which normalises only the
+                // inner part: normalise(input) would collapse the `//` in
+                // `sovera://` to a single slash. Duplicate separators and a
+                // trailing slash in the inner part are normalised away by
+                // the constructor, exactly as for local paths; `.`/`..`/
+                // backslash inner components were rejected above.
+                return Ok(Self::archive(oid, inner.unwrap_or("")));
             }
             if scheme != LOCAL_SCHEME {
                 return Err(VfsError::Unsupported(format!(
@@ -205,15 +206,17 @@ impl VfsPath {
     /// so an invalid id can never reach a backend. Callers handling untrusted
     /// input should validate with [`VfsPath::parse`] instead.
     pub fn archive(oid: &str, inner: &str) -> Self {
+        // Normalise only the inner part: running the whole URI through
+        // normalise() would collapse the `//` in `sovera://` to one slash
+        // and break the prefix (and archive_parts()).
+        let inner = normalise(inner);
         let inner = inner.trim_start_matches('/');
         let text = if inner.is_empty() {
             format!("{ARCHIVE_URI_PREFIX}{oid}")
         } else {
             format!("{ARCHIVE_URI_PREFIX}{oid}/{inner}")
         };
-        Self {
-            inner: normalise(&text),
-        }
+        Self { inner: text }
     }
 
     /// Splits an archive path into its mount id and inner path.
@@ -651,6 +654,11 @@ mod tests {
     #[test]
     fn archive_constructor_round_trips_through_parse() {
         let path = VfsPath::archive(ARCHIVE_OID, "a/b.txt");
+        assert!(
+            path.as_str().starts_with("sovera://archive/"),
+            "archive URI must keep the double slash: {}",
+            path.as_str()
+        );
         assert_eq!(path.scheme(), "archive");
         assert_eq!(
             path.as_str(),
