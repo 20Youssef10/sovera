@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SOVERA
+GenericName=File Manager
+Comment=Accessible, keyboard-first file manager
+Exec=sovera
+Icon=sovera
+Terminal=true
+Categories=Utility;FileManager;
+Keywords=file;manager;terminal;

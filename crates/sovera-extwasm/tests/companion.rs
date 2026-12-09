@@ -10,7 +10,10 @@
 //! content regardless of extension.
 
 use serde_json::json;
-use sovera_ext::protocol::{Request, Response, read_response_std, write_frame_std};
+use sovera_ext::protocol::{
+    CompanionFrame, HostCallFrame, HostCallResultFrame, Request, Response, decode_companion_frame,
+    read_frame_std, write_frame_std,
+};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -21,7 +24,9 @@ use std::time::{Duration, Instant};
 struct Companion {
     child: Child,
     stdin: ChildStdin,
-    responses: mpsc::Receiver<Response>,
+    /// Raw frame payloads from the companion, so protocol-v2 tests can
+    /// observe `HostCallFrame`s interleaved with final `Response`s.
+    frames: mpsc::Receiver<Vec<u8>>,
 }
 
 impl Companion {
@@ -34,11 +39,11 @@ impl Companion {
             .expect("spawn sovera-extwasm companion");
         let stdin = child.stdin.take().expect("companion stdin is piped");
         let stdout = child.stdout.take().expect("companion stdout is piped");
-        let (sender, responses) = mpsc::channel();
+        let (sender, frames) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
-            while let Ok(response) = read_response_std(&mut reader) {
-                if sender.send(response).is_err() {
+            while let Ok(payload) = read_frame_std(&mut reader) {
+                if sender.send(payload).is_err() {
                     break;
                 }
             }
@@ -46,7 +51,7 @@ impl Companion {
         Self {
             child,
             stdin,
-            responses,
+            frames,
         }
     }
 
@@ -57,10 +62,28 @@ impl Companion {
 
     /// Send one request frame and wait for its response within `timeout`.
     fn request_within(&mut self, request: &Request, timeout: Duration) -> Response {
+        self.send(request);
+        match decode_companion_frame(&self.recv_frame(timeout)).expect("decode frame") {
+            CompanionFrame::Response(response) => response,
+            other => panic!("expected a Response frame, got {other:?}"),
+        }
+    }
+
+    /// Send one request frame without waiting for anything back.
+    fn send(&mut self, request: &Request) {
         write_frame_std(&mut self.stdin, request).expect("write request frame");
-        self.responses
+    }
+
+    /// Receive the next raw frame payload within `timeout`.
+    fn recv_frame(&mut self, timeout: Duration) -> Vec<u8> {
+        self.frames
             .recv_timeout(timeout)
-            .expect("companion response within timeout")
+            .expect("companion frame within timeout")
+    }
+
+    /// Reply to a protocol-v2 host call with `frame`.
+    fn reply_host_call(&mut self, frame: &HostCallResultFrame) {
+        write_frame_std(&mut self.stdin, frame).expect("write host call result frame");
     }
 }
 
@@ -215,4 +238,135 @@ fn echo_guest_round_trips_payload() {
     assert!(response.ok);
     assert_eq!(response.error, None);
     assert_eq!(response.result, Some(payload));
+}
+
+/// Raw WASI guest that writes one `sovera_host_call` JSON line (110 bytes
+/// incl. the newline, data segment at offset 100) to stdout and exits with
+/// the `EXITCODE` token substituted by the test: `99` is a protocol-v2
+/// host-call round, `0` is the malformed exit-0-with-host-call case.
+const HOST_CALL_WAT: &str = r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit"
+    (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 100) "{\"sovera_host_call\":{\"seq\":1,\"method\":\"fs.read\",\"params\":{\"path\":\"/data/a.txt\"},\"resume_state\":{\"cursor\":7}}}\n")
+  (func (export "_start")
+    ;; iovec at 16: buffer 100, length 110 (JSON line + newline).
+    (i32.store (i32.const 16) (i32.const 100))
+    (i32.store (i32.const 20) (i32.const 110))
+    (drop (call $fd_write
+      (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))
+    (call $proc_exit (i32.const EXITCODE))
+  )
+)
+"#;
+
+fn invoke_request(id: u64, wasm_path: &std::path::Path) -> Request {
+    Request::new(
+        id,
+        "invoke",
+        json!({
+            "ext_id": "dev.example.callback",
+            "wasm_path": wasm_path.to_string_lossy().into_owned(),
+            "payload": { "q": 1 }
+        }),
+    )
+}
+
+#[test]
+fn host_call_is_forwarded_and_eight_round_limit_is_enforced() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let wasm_path = dir.path().join("hostcall.wasm");
+    std::fs::write(&wasm_path, HOST_CALL_WAT.replace("EXITCODE", "99"))
+        .expect("write host-call guest");
+    let mut companion = Companion::spawn();
+    companion.send(&invoke_request(21, &wasm_path));
+
+    // The same stateless guest asks again on every resume round; the
+    // companion forwards each call and, after 8 rounds, refuses the 9th
+    // with a protocol error instead of looping forever. (On the host
+    // side WasmClient additionally requires strictly increasing seq.)
+    for round in 1..=8u64 {
+        let raw = companion.recv_frame(Duration::from_secs(20));
+        let frame = match decode_companion_frame(&raw).expect("decode frame") {
+            CompanionFrame::HostCall(frame) => frame,
+            other => panic!("round {round}: expected HostCallFrame, got {other:?}"),
+        };
+        assert_eq!(frame.id, 21, "round {round}");
+        assert_eq!(frame.ext_id, "dev.example.callback", "round {round}");
+        assert_eq!(frame.seq, 1, "round {round}");
+        assert_eq!(frame.method, "fs.read", "round {round}");
+        assert_eq!(
+            frame.params,
+            json!({"path": "/data/a.txt"}),
+            "round {round}"
+        );
+        assert_eq!(
+            frame.resume_state,
+            Some(json!({"cursor": 7})),
+            "round {round}"
+        );
+        companion.reply_host_call(&HostCallResultFrame::success(
+            frame.id,
+            json!("hello-content"),
+        ));
+    }
+
+    let raw = companion.recv_frame(Duration::from_secs(20));
+    let response = match decode_companion_frame(&raw).expect("decode final frame") {
+        CompanionFrame::Response(response) => response,
+        other => panic!("expected final Response, got {other:?}"),
+    };
+    assert_eq!(response.id, 21);
+    assert!(!response.ok, "the 9th host call must fail: {response:?}");
+    let error = response.error.as_deref().expect("error message present");
+    assert!(error.contains("protocol:"), "unexpected error: {error}");
+}
+
+/// Guest that exits 99 with no stdout at all: malformed round.
+const MALFORMED_99_WAT: &str = r#"
+(module
+  (import "wasi_snapshot_preview1" "proc_exit"
+    (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start") (call $proc_exit (i32.const 99)))
+)
+"#;
+
+#[test]
+fn exit_99_without_host_call_line_is_a_protocol_error() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let wasm_path = dir.path().join("malformed.wasm");
+    std::fs::write(&wasm_path, MALFORMED_99_WAT).expect("write malformed guest");
+    let mut companion = Companion::spawn();
+
+    let response = companion.request(&invoke_request(31, &wasm_path));
+
+    assert_eq!(response.id, 31);
+    assert!(!response.ok);
+    let error = response.error.as_deref().expect("error message present");
+    assert!(error.contains("protocol:"), "unexpected error: {error}");
+    assert!(error.contains("exited 99"), "unexpected error: {error}");
+}
+
+#[test]
+fn exit_0_with_host_call_line_is_a_protocol_error() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let wasm_path = dir.path().join("hostcall-exit0.wasm");
+    std::fs::write(&wasm_path, HOST_CALL_WAT.replace("EXITCODE", "0"))
+        .expect("write exit-0 host-call guest");
+    let mut companion = Companion::spawn();
+
+    let response = companion.request(&invoke_request(41, &wasm_path));
+
+    assert_eq!(response.id, 41);
+    assert!(!response.ok);
+    let error = response.error.as_deref().expect("error message present");
+    assert!(error.contains("protocol:"), "unexpected error: {error}");
+    assert!(
+        error.contains("exited 0 with a sovera_host_call"),
+        "unexpected error: {error}"
+    );
 }

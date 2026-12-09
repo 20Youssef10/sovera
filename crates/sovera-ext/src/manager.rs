@@ -10,8 +10,8 @@
 //! its stores, so the manager is a thin, audited facade over them:
 //!
 //! - install copies a directory tree into the root and registers its
-//!   manifest (JS/native tiers register too; *loading* them is refused by
-//!   [`ExtensionManager::check_loadable`]);
+//!   manifest (the JS tier loads iff the `js` feature is compiled in;
+//!   native stays refused — see [`ExtensionManager::check_loadable`]);
 //! - disable is an instant revoke: the gateway flips its enabled set
 //!   first, and every later host call is denied. The enabled flag is
 //!   persisted in store meta (`ext.enabled.<id>` = `"1"`/`"0"`) and
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sovera_core::{OpHook, Store};
+use sovera_core::{OpHook, Store, scope_matches};
 
 use crate::gateway::{CapabilityGateway, capability_scope, core_capability};
 use crate::{Capability, ExtensionManifest, ExtensionTier, parse_manifest};
@@ -81,6 +81,13 @@ pub enum ExtError {
     /// A Lua script failed at runtime.
     #[error("extension script error: {0}")]
     Script(String),
+    /// A guest host call named a method outside the whitelist, or was denied
+    /// by the host-call handler (ADR-0018 D2).
+    #[error("extension host call denied: {0}")]
+    HostCallDenied(String),
+    /// A registry transport URL is not `https://` (cleartext refused).
+    #[error("registry url must use https: {0}")]
+    RegistryInsecureUrl(String),
     /// No extension with this id is registered or installed.
     #[error("unknown extension: {0}")]
     UnknownExtension(String),
@@ -117,8 +124,12 @@ pub struct ExtStatus {
     pub tier: ExtensionTier,
     /// Whether the gateway currently lets this extension act.
     pub enabled: bool,
-    /// Whether any declared capability scope lacks a user grant (fresh
-    /// install, or new/widened scopes after an update).
+    /// Whether any declared capability scope lacks an exact-subject user
+    /// grant (fresh install, or new/widened scopes after an update). Also
+    /// `true` when a scope is satisfied only by a wildcard-subject (`'*'`)
+    /// grant: such access works, but faces should copy it onto the
+    /// extension subject via
+    /// [`ExtensionManager::migrate_wildcard_grants`] once the user accepts.
     pub needs_regrant: bool,
     /// Capabilities declared by the current manifest.
     pub capabilities: Vec<Capability>,
@@ -309,10 +320,12 @@ impl ExtensionManager {
         }
         for capability in &manifest.capabilities {
             if let Some(core) = core_capability(capability) {
-                let _ = self
-                    .gateway
-                    .grants()
-                    .revoke(core, capability_scope(capability));
+                // Per-extension rows only: wildcard-subject rows are shared
+                // and must survive this extension's removal.
+                let _ =
+                    self.gateway
+                        .grants()
+                        .revoke_subject(id, core, capability_scope(capability));
             }
         }
         self.gateway.unregister_manifest(id);
@@ -324,26 +337,186 @@ impl ExtensionManager {
         Ok(())
     }
 
+    /// Grants `capability` on `scope` to extension `ext_id` specifically
+    /// (per-extension subject, ADR-0018 D1B), auditing `ext.grant`.
+    ///
+    /// Scopeless capabilities (`UiPalette`) have no core grant counterpart
+    /// and are a no-op. The grant only ever takes effect together with the
+    /// manifest declaration and the enabled flag in
+    /// [`CapabilityGateway::check`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::Io`] when the grant store write fails.
+    pub fn grant_extension(
+        &self,
+        ext_id: &str,
+        capability: &Capability,
+        scope: &str,
+    ) -> Result<(), ExtError> {
+        let Some(core) = core_capability(capability) else {
+            return Ok(());
+        };
+        self.gateway
+            .grants()
+            .grant_subject(ext_id, core, scope)
+            .map_err(|error| ExtError::Io(error.to_string()))?;
+        self.gateway
+            .audit("ext.grant", &format!("{ext_id} {core} {scope} allow"));
+        Ok(())
+    }
+
+    /// Revokes `capability` on exactly `scope` from extension `ext_id`,
+    /// auditing `ext.revoke` when a row was removed. Wildcard-subject rows
+    /// are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::Io`] when the grant store delete fails.
+    pub fn revoke_extension(
+        &self,
+        ext_id: &str,
+        capability: &Capability,
+        scope: &str,
+    ) -> Result<bool, ExtError> {
+        let Some(core) = core_capability(capability) else {
+            return Ok(false);
+        };
+        let removed = self
+            .gateway
+            .grants()
+            .revoke_subject(ext_id, core, scope)
+            .map_err(|error| ExtError::Io(error.to_string()))?;
+        if removed {
+            self.gateway
+                .audit("ext.revoke", &format!("{ext_id} {core} {scope} allow"));
+        }
+        Ok(removed)
+    }
+
+    /// Copies wildcard-subject (`'*'`) grants onto `ext_id` for every scope
+    /// its manifest declares exactly, returning how many rows were newly
+    /// copied. The wildcard rows themselves are never deleted, so other
+    /// subjects keep working (ADR-0018 D3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] when `ext_id` is not known,
+    /// and [`ExtError::Io`] when the grant store fails.
+    pub fn migrate_wildcard_grants(&self, ext_id: &str) -> Result<usize, ExtError> {
+        let manifest = self
+            .lookup_manifest(ext_id)
+            .ok_or_else(|| ExtError::UnknownExtension(ext_id.to_owned()))?;
+        let grants = self.gateway.grants();
+        let wildcard = grants
+            .list_subject(sovera_core::grants::WILDCARD_SUBJECT)
+            .map_err(|error| ExtError::Io(error.to_string()))?;
+        let existing = grants
+            .list_subject(ext_id)
+            .map_err(|error| ExtError::Io(error.to_string()))?;
+        let mut copied = 0;
+        for capability in &manifest.capabilities {
+            let Some(core) = core_capability(capability) else {
+                continue;
+            };
+            let scope = capability_scope(capability);
+            let wildcard_covers = wildcard
+                .iter()
+                .any(|row| row.capability == core && row.scope == scope);
+            let already_exact = existing
+                .iter()
+                .any(|row| row.capability == core && row.scope == scope);
+            if wildcard_covers && !already_exact {
+                grants
+                    .grant_subject(ext_id, core, scope)
+                    .map_err(|error| ExtError::Io(error.to_string()))?;
+                copied += 1;
+            }
+        }
+        if copied > 0 {
+            self.gateway.audit(
+                "ext.migrate-grants",
+                &format!("{ext_id} migrate {copied} allow"),
+            );
+        }
+        Ok(copied)
+    }
+
+    /// Installs package `id` fetched through the registry transport client
+    /// (ADR-0018 D2): fetch + pinned-verify the index, fetch the package
+    /// (size/hash checked against its entry), then run the existing
+    /// signed-index install path. Audits `ext.install`, plus
+    /// `ext.registry_cache_hit` when the index came from the verified cache.
+    ///
+    /// Grants are *not* touched: faces print the manifest capabilities and
+    /// grant per-extension ([`ExtensionManager::grant_extension`]) only on
+    /// accepted consent, mirroring the CLI `install` flow.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/verification errors from
+    /// [`crate::registry_transport::RegistryClient`] and
+    /// [`ExtError::UnknownExtension`] when `id` is not in the index.
+    pub fn install_from_registry(
+        &self,
+        client: &crate::registry_transport::RegistryClient,
+        id: &str,
+    ) -> Result<ExtensionManifest, ExtError> {
+        let (index, from_cache) = client.fetch_index()?;
+        let entry = index
+            .entries
+            .iter()
+            .find(|candidate| candidate.id == id)
+            .cloned()
+            .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
+        let bytes = client.fetch_package(&entry)?;
+
+        fs::create_dir_all(&self.root).map_err(io_error)?;
+        let tmp = self
+            .root
+            .join(format!(".registry-download-{}.zip", std::process::id()));
+        let installed = fs::write(&tmp, &bytes)
+            .map_err(io_error)
+            .and_then(|()| crate::registry::install_from_index(&tmp, &entry, &self.root));
+        let _ = fs::remove_file(&tmp);
+        let manifest = installed?;
+
+        self.gateway.register_manifest(manifest.clone());
+        self.audit("ext.install", &format!("{} install allow", manifest.id));
+        if from_cache {
+            self.gateway.audit(
+                "ext.registry_cache_hit",
+                &format!("{} registry-cache allow", manifest.id),
+            );
+        }
+        Ok(manifest)
+    }
+
     /// Checks that `id` can actually be loaded in this build.
     ///
-    /// Script (Lua) and Wasm tiers load; JS and native tiers are
-    /// registered-but-refused at M5.
+    /// Script (Lua) and Wasm tiers load; the JS tier loads iff the `js`
+    /// feature is compiled in; the native tier stays a refuse-load stub
+    /// for GA (ADR-0018 D1B).
     ///
     /// # Errors
     ///
     /// Returns [`ExtError::TierNotImplemented`] with the ADR message for
-    /// JS/native tiers, and [`ExtError::UnknownExtension`] for unknown ids.
+    /// the native tier (always) and the JS tier (without the feature), and
+    /// [`ExtError::UnknownExtension`] for unknown ids.
     pub fn check_loadable(&self, id: &str) -> Result<(), ExtError> {
         let manifest = self
             .lookup_manifest(id)
             .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
         match manifest.tier {
-            ExtensionTier::Js | ExtensionTier::Native => {
-                Err(ExtError::TierNotImplemented(format!(
-                    "extension tier '{}' is not available in this build",
-                    tier_name(manifest.tier)
-                )))
-            }
+            ExtensionTier::Native => Err(ExtError::TierNotImplemented(format!(
+                "extension tier '{}' is not available in this build",
+                tier_name(manifest.tier)
+            ))),
+            ExtensionTier::Js if cfg!(feature = "js") => Ok(()),
+            ExtensionTier::Js => Err(ExtError::TierNotImplemented(format!(
+                "extension tier '{}' is not available in this build",
+                tier_name(manifest.tier)
+            ))),
             ExtensionTier::Script | ExtensionTier::Wasm => Ok(()),
         }
     }
@@ -420,16 +593,23 @@ impl ExtensionManager {
     }
 
     fn status_for(&self, manifest: &ExtensionManifest) -> ExtStatus {
+        // Exact-subject rows only: a scope satisfied solely by a
+        // wildcard-subject grant still reports needs_regrant (the access
+        // works today, but has not been accepted onto this extension).
+        let exact_rows = self
+            .gateway
+            .grants()
+            .list_subject(&manifest.id)
+            .unwrap_or_default();
         let needs_regrant =
             manifest
                 .capabilities
                 .iter()
                 .any(|capability| match core_capability(capability) {
-                    Some(core) => !self
-                        .gateway
-                        .grants()
-                        .check(core, capability_scope(capability))
-                        .unwrap_or(false),
+                    Some(core) => !exact_rows.iter().any(|row| {
+                        row.capability == core
+                            && scope_matches(&row.scope, capability_scope(capability))
+                    }),
                     None => false,
                 });
         ExtStatus {
@@ -580,16 +760,19 @@ value = "{scope}"
             .check_loadable("dev.example.managed")
             .expect("script loads");
 
-        gateway
-            .grants()
-            .grant(CoreCapability::FsRead, "/data/**")
+        manager
+            .grant_extension(
+                "dev.example.managed",
+                &Capability::FsRead("/data/**".to_owned()),
+                "/data/**",
+            )
             .expect("grant");
         assert!(
             !manager
                 .status("dev.example.managed")
                 .expect("status")
                 .needs_regrant,
-            "grant covers the declared scope"
+            "per-extension grant covers the declared scope"
         );
 
         manager
@@ -637,32 +820,164 @@ value = "{scope}"
     }
 
     #[test]
-    fn js_and_native_tiers_register_but_refuse_to_load() {
+    fn native_tier_registers_but_refuses_to_load() {
         let base = tempfile::tempdir().expect("base");
         let root = base.path().join("root");
         let (manager, gateway, _store) = manager(&root);
 
-        for (tier, entry) in [("js", "main.js"), ("native", "plugin.so")] {
-            let dir = base.path().join(format!("pkg-{tier}"));
-            std::fs::create_dir_all(&dir).expect("dir");
-            let manifest = format!(
-                "id = \"dev.example.{tier}\"\nname = \"T\"\nversion = \"0.1.0\"\napi = \"0\"\ntier = \"{tier}\"\nentry = \"{entry}\"\n"
-            );
-            std::fs::write(dir.join("sovera.toml"), manifest).expect("manifest");
-            std::fs::write(dir.join(entry), b"x").expect("entry");
+        let dir = base.path().join("pkg-native");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("sovera.toml"),
+            "id = \"dev.example.native\"\nname = \"T\"\nversion = \"0.1.0\"\napi = \"0\"\ntier = \"native\"\nentry = \"plugin.so\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("plugin.so"), b"x").expect("entry");
 
-            manager.install_dir(&dir).expect("install registers");
-            assert!(gateway.manifest(&format!("dev.example.{tier}")).is_some());
-            match manager.check_loadable(&format!("dev.example.{tier}")) {
-                Err(ExtError::TierNotImplemented(message)) => {
-                    assert_eq!(
-                        message,
-                        format!("extension tier '{tier}' is not available in this build")
-                    );
-                }
-                other => panic!("expected TierNotImplemented, got {other:?}"),
+        manager.install_dir(&dir).expect("install registers");
+        assert!(gateway.manifest("dev.example.native").is_some());
+        match manager.check_loadable("dev.example.native") {
+            Err(ExtError::TierNotImplemented(message)) => {
+                assert_eq!(
+                    message,
+                    "extension tier 'native' is not available in this build"
+                );
             }
+            other => panic!("expected TierNotImplemented, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn js_tier_loadable_only_with_js_feature() {
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("root");
+        let (manager, gateway, _store) = manager(&root);
+
+        let dir = base.path().join("pkg-js");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("sovera.toml"),
+            "id = \"dev.example.js\"\nname = \"T\"\nversion = \"0.1.0\"\napi = \"0\"\ntier = \"js\"\nentry = \"main.js\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("main.js"), b"x").expect("entry");
+
+        manager.install_dir(&dir).expect("install registers");
+        assert!(gateway.manifest("dev.example.js").is_some());
+        match manager.check_loadable("dev.example.js") {
+            #[cfg(feature = "js")]
+            Ok(()) => {}
+            #[cfg(not(feature = "js"))]
+            Err(ExtError::TierNotImplemented(message)) => {
+                assert_eq!(
+                    message,
+                    "extension tier 'js' is not available in this build"
+                );
+            }
+            other => panic!("unexpected loadable result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wildcard_grants_satisfy_but_still_need_regrant_until_migrated() {
+        let base = tempfile::tempdir().expect("base");
+        let source = base.path().join("package");
+        write_extension(&source, "1.0.0", "/data/**");
+        let root = base.path().join("root");
+        let id = "dev.example.managed";
+        let (manager, gateway, store) = manager(&root);
+        manager.install_dir(&source).expect("install");
+        manager.set_enabled(id, true).expect("enable");
+
+        // Wildcard-subject row: the gateway lets calls through (exact-or-
+        // wildcard), yet the status still reports needs_regrant.
+        gateway
+            .grants()
+            .grant_subject("*", CoreCapability::FsRead, "/data/**")
+            .expect("wildcard grant");
+        assert!(
+            gateway
+                .check(
+                    id,
+                    &Capability::FsRead("/data/a.txt".to_owned()),
+                    "/data/a.txt",
+                )
+                .is_ok(),
+            "wildcard grant satisfies the gateway check"
+        );
+        assert!(
+            manager.status(id).expect("status").needs_regrant,
+            "wildcard-only satisfaction must report needs_regrant"
+        );
+
+        assert_eq!(
+            manager.migrate_wildcard_grants(id).expect("migrate"),
+            1,
+            "one wildcard row copied onto the extension subject"
+        );
+        assert!(
+            !manager.status(id).expect("status").needs_regrant,
+            "exact-subject grant clears needs_regrant"
+        );
+        assert_eq!(
+            gateway
+                .grants()
+                .list_subject("*")
+                .expect("wildcard rows")
+                .len(),
+            1,
+            "migration never deletes the wildcard row"
+        );
+        assert_eq!(
+            gateway.grants().list_subject(id).expect("exact rows").len(),
+            1
+        );
+        assert_eq!(
+            manager.migrate_wildcard_grants(id).expect("migrate again"),
+            0,
+            "already-migrated scopes are not copied twice"
+        );
+
+        // Revoking the exact row falls back to wildcard-only again.
+        assert_eq!(
+            manager
+                .revoke_extension(id, &Capability::FsRead("/data/**".to_owned()), "/data/**")
+                .expect("revoke"),
+            true
+        );
+        assert!(manager.status(id).expect("status").needs_regrant);
+        assert_eq!(
+            manager
+                .revoke_extension(id, &Capability::FsRead("/data/**".to_owned()), "/data/**")
+                .expect("revoke again"),
+            false
+        );
+
+        // Removal revokes per-extension rows but leaves wildcard rows alone;
+        // re-grant exact, migrate is a no-op, remove, then check the rows.
+        manager
+            .grant_extension(id, &Capability::FsRead("/data/**".to_owned()), "/data/**")
+            .expect("re-grant exact");
+        manager.remove(id).expect("remove");
+        assert_eq!(
+            gateway
+                .grants()
+                .list_subject(id)
+                .expect("rows after remove")
+                .len(),
+            0,
+            "remove revokes the extension's own rows"
+        );
+        assert_eq!(
+            gateway
+                .grants()
+                .list_subject("*")
+                .expect("wildcard rows")
+                .len(),
+            1,
+            "remove never deletes wildcard rows"
+        );
+        assert!(store.verify_audit_chain());
     }
 
     fn manager_on_db(

@@ -7,6 +7,14 @@
 //! stdin, responses leave on stdout, and nothing else may be written to
 //! stdout. All diagnostics go to stderr.
 //!
+//! Protocol v2 (ADR-0018 D2): a guest may exit `99` with one
+//! `sovera_host_call` stdout line instead of a result. The companion
+//! forwards it as a `HostCallFrame`, blocks reading the
+//! `HostCallResultFrame` reply (the host's 5 s timeout + kill is the
+//! backstop; there is no per-round timer here beyond the epoch deadline
+//! computed from the remaining overall budget), then re-invokes the
+//! guest with the resume payload. At most 8 host calls per invoke.
+//!
 //! Exit codes: `0` on `--help` or clean EOF on stdin (host closed the
 //! protocol channel); `7` on fatal start-up errors, unknown arguments
 //! and unrecoverable frame errors (the stable extension-error contract).
@@ -14,14 +22,23 @@
 
 mod guest;
 
-use guest::{GuestRuntime, InvokeParams};
+use guest::{GuestRuntime, InvokeOutcome, InvokeParams};
+use serde_json::{Value, json};
 use sovera_ext::ExtError;
-use sovera_ext::protocol::{Request, Response, read_request_std, write_frame_std};
+use sovera_ext::protocol::{
+    HostCallFrame, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES, Request, Response,
+    read_host_call_result_frame_std, read_request_std, write_frame_std,
+};
 use std::io::{self, Read as _};
+use std::time::{Duration, Instant};
 
 /// Exit code for extension errors, including an unavailable companion
 /// (docs/07-terminal-spec.md, section 1).
 const EXIT_EXTENSION_ERROR: i32 = 7;
+
+/// Overall per-invoke budget spanning all protocol-v2 rounds (ADR-0018
+/// D2). Each round's guest epoch deadline is the remaining slice.
+const INVOKE_BUDGET: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "\
 Usage: sovera-extwasm [--help]
@@ -31,7 +48,10 @@ WASM extension companion for SOVERA (ADR-0017).
 Reads length-prefixed JSON frames from stdin and writes responses to
 stdout. The only defined method is \"invoke\" with params
 { ext_id, wasm_path, payload }; the guest receives the payload as JSON
-on stdin and its stdout is returned as the result. Exits 0 at EOF.
+on stdin and its stdout is returned as the result. A guest may instead
+write one {\"sovera_host_call\":{...}} line and exit 99 to request a host
+call (protocol v2); the companion forwards it and resumes the guest
+with the reply. Exits 0 at EOF.
 
 Options:
   -h, --help  Print this help and exit 0";
@@ -77,7 +97,7 @@ fn entry() -> i32 {
                 return EXIT_EXTENSION_ERROR;
             }
         };
-        let response = handle(&mut runtime, &request);
+        let response = handle(&mut runtime, &mut reader, &mut writer, &request);
         if let Err(error) = write_frame_std(&mut writer, &response) {
             eprintln!("sovera-extwasm: cannot write frame: {error}");
             return EXIT_EXTENSION_ERROR;
@@ -111,9 +131,24 @@ fn read_next_request<R: io::Read>(reader: &mut R) -> Result<Option<Request>, Ext
     read_request_std(&mut chained).map(Some)
 }
 
-/// Dispatch one request. Unknown methods and malformed invoke params are
-/// per-request errors; the loop keeps serving afterwards.
-fn handle(runtime: &mut GuestRuntime, request: &Request) -> Response {
+/// Dispatch one request, driving protocol-v2 resume rounds inline.
+/// Unknown methods and malformed invoke params are per-request errors;
+/// the loop keeps serving afterwards.
+///
+/// Round loop (ADR-0018 D2): run the guest; on a host-call outcome,
+/// forward a [`HostCallFrame`], block for its `HostCallResultFrame`
+/// reply, then re-invoke with the merged resume payload — at most
+/// [`MAX_HOST_CALLS`] host calls, all inside one [`INVOKE_BUDGET`]
+/// window whose remaining ticks become each round's epoch deadline.
+/// The companion enforces the call count, the `seq` range and the
+/// `resume_state` size; strict `seq` monotonicity is the host client's
+/// check (it owns the timeout/kill).
+fn handle<R: io::Read, W: io::Write>(
+    runtime: &mut GuestRuntime,
+    reader: &mut R,
+    writer: &mut W,
+    request: &Request,
+) -> Response {
     if request.method != "invoke" {
         return Response::failure(request.id, "unknown method");
     }
@@ -128,9 +163,106 @@ fn handle(runtime: &mut GuestRuntime, request: &Request) -> Response {
         "sovera-extwasm: invoke id={} ext={}",
         request.id, params.ext_id
     );
-    match runtime.invoke(&params) {
-        Ok(result) => Response::success(request.id, result),
-        Err(error) => Response::failure(request.id, error.to_string()),
+
+    let original = params.payload.clone();
+    let mut payload = original.clone();
+    let started = Instant::now();
+    let mut host_calls: u64 = 0;
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= INVOKE_BUDGET {
+            return Response::failure(request.id, "timeout");
+        }
+        let remaining = INVOKE_BUDGET - elapsed;
+        // Epoch ticker cadence is 100 ms (guest.rs): ceil to ticks so a
+        // sub-tick remainder still grants the guest one tick.
+        let ticks = ((remaining.as_millis() + 99) / 100).max(1) as u64;
+
+        let mut round = params.clone();
+        round.payload = payload.clone();
+        match runtime.invoke_with_deadline(&round, ticks) {
+            Ok(InvokeOutcome::Result(result)) => {
+                return Response::success(request.id, result);
+            }
+            Ok(InvokeOutcome::HostCall {
+                seq,
+                method,
+                params: call_params,
+                resume_state,
+            }) => {
+                if seq == 0 || seq > MAX_HOST_CALLS || host_calls >= MAX_HOST_CALLS {
+                    return Response::failure(
+                        request.id,
+                        format!(
+                            "protocol: invalid host call seq {seq} (call {} of max {MAX_HOST_CALLS})",
+                            host_calls + 1
+                        ),
+                    );
+                }
+                if let Some(state) = &resume_state {
+                    let len = serde_json::to_vec(state)
+                        .map(|bytes| bytes.len())
+                        .unwrap_or(usize::MAX);
+                    if len > MAX_RESUME_STATE_BYTES {
+                        return Response::failure(
+                            request.id,
+                            format!(
+                                "protocol: resume_state of {len} bytes exceeds the {MAX_RESUME_STATE_BYTES} byte limit"
+                            ),
+                        );
+                    }
+                }
+                host_calls += 1;
+
+                let frame = HostCallFrame::new(
+                    request.id,
+                    params.ext_id.clone(),
+                    seq,
+                    method,
+                    call_params,
+                    resume_state.clone(),
+                );
+                if write_frame_std(&mut *writer, &frame).is_err() {
+                    return Response::failure(request.id, "protocol: cannot write host call frame");
+                }
+                let reply = match read_host_call_result_frame_std(&mut *reader) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        return Response::failure(
+                            request.id,
+                            format!("protocol: cannot read host call result: {error}"),
+                        );
+                    }
+                };
+                if reply.id != request.id {
+                    return Response::failure(
+                        request.id,
+                        format!(
+                            "protocol: host call result id {} != request id {}",
+                            reply.id, request.id
+                        ),
+                    );
+                }
+                let callback_result = if reply.ok {
+                    reply.result.unwrap_or(Value::Null)
+                } else {
+                    json!({
+                        "error": reply
+                            .error
+                            .unwrap_or_else(|| "host call denied".to_owned())
+                    })
+                };
+                payload = json!({
+                    "sovera": {
+                        "stage": "resume",
+                        "callback_result": callback_result,
+                    },
+                    "resume_state": resume_state.unwrap_or(Value::Null),
+                    "original": original,
+                });
+            }
+            Err(error) => return Response::failure(request.id, error.to_string()),
+        }
     }
 }
 

@@ -8,6 +8,13 @@
 //! they act; Layer 1 (the core facade) and Layer 3 (extension manifests) sit
 //! outside this module. A missing grant is a denial, never an implicit allow.
 //!
+//! Since M6 (ADR-0018 D1B/D3) every grant also carries a *subject*: an
+//! extension id for per-extension grants, [`CORE_SUBJECT`] for the core faces
+//! (the legacy `check`/`grant`/`revoke`/`list` APIs delegate there), or
+//! [`WILDCARD_SUBJECT`] (`"*"`) for a grant that applies to every subject.
+//! Legacy rows written before per-extension grants existed are migrated to
+//! the wildcard subject in one transaction, guarded by `PRAGMA user_version`.
+//!
 //! Grant changes are not audited here. Callers that need a hash-chained
 //! record can reach the backing store through [`GrantStore::store`] and append
 //! an entry with [`Store::append_audit`].
@@ -24,14 +31,32 @@ use crate::store::{Store, StoreError, sql, unix_now};
 
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS grants (
+    subject    TEXT NOT NULL,
     capability TEXT NOT NULL,
     scope      TEXT NOT NULL,
     granted_at INTEGER NOT NULL,
-    PRIMARY KEY (capability, scope)
+    PRIMARY KEY (subject, capability, scope)
 );";
 
 /// Scope that grants access to every path.
 const WILDCARD_ALL: &str = "*";
+
+/// Subject the legacy (pre-M6) grant APIs delegate to: the core faces
+/// themselves. Core checks use this subject (ADR-0018 D3).
+pub const CORE_SUBJECT: &str = "sovera:core";
+
+/// Subject that matches every requesting subject, like the `"*"` scope but
+/// on the subject axis. Rows migrated from the pre-M6 schema land here, so
+/// existing access keeps working until a face copies them onto an extension
+/// subject (`migrate_wildcard_grants` in `sovera-ext`).
+pub const WILDCARD_SUBJECT: &str = "*";
+
+/// `PRAGMA user_version` value stamped once the grants table has the
+/// per-subject shape. Guard for the one-transaction migration in
+/// [`GrantStore::from_store`]: a database at version 0 with a `subject`
+/// column already present (interrupted after the rebuild, before the
+/// stamp) is recognised and only re-stamped.
+const GRANTS_USER_VERSION: i32 = 1;
 
 /// A permission a face or extension may hold.
 ///
@@ -110,6 +135,9 @@ impl FromStr for Capability {
 /// A single stored, revocable permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
+    /// Who holds the grant: an extension id, [`CORE_SUBJECT`] for the core
+    /// faces, or [`WILDCARD_SUBJECT`] for every subject.
+    pub subject: String,
     /// Capability that was granted.
     pub capability: Capability,
     /// Scope it was granted on, as written by the user.
@@ -159,7 +187,7 @@ impl GrantStore {
     }
 
     fn from_store(store: Store) -> Result<Self, GrantError> {
-        store.connection().execute_batch(SCHEMA).map_err(sql)?;
+        ensure_schema(&store)?;
         Ok(Self { store })
     }
 
@@ -168,29 +196,47 @@ impl GrantStore {
         &self.store
     }
 
-    /// Grants `capability` on `scope`.
-    ///
-    /// Re-granting an existing pair is a no-op: the original `granted_at` is
-    /// preserved so the record continues to describe when access was first
-    /// given.
+    /// Grants `capability` on `scope` to the core subject ([`CORE_SUBJECT`]);
+    /// legacy delegate of [`GrantStore::grant_subject`].
     ///
     /// # Errors
     ///
     /// Returns [`GrantError::Store`] when the insert fails or the system clock
     /// cannot be read.
     pub fn grant(&self, capability: Capability, scope: &str) -> Result<(), GrantError> {
+        self.grant_subject(CORE_SUBJECT, capability, scope)
+    }
+
+    /// Grants `capability` on `scope` to `subject`.
+    ///
+    /// Re-granting an existing triple is a no-op: the original `granted_at`
+    /// is preserved so the record continues to describe when access was first
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::Store`] when the insert fails or the system clock
+    /// cannot be read.
+    pub fn grant_subject(
+        &self,
+        subject: &str,
+        capability: Capability,
+        scope: &str,
+    ) -> Result<(), GrantError> {
         self.store
             .connection()
             .execute(
-                "INSERT INTO grants (capability, scope, granted_at) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(capability, scope) DO NOTHING",
-                params![capability.as_str(), scope, unix_now()?],
+                "INSERT INTO grants (subject, capability, scope, granted_at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(subject, capability, scope) DO NOTHING",
+                params![subject, capability.as_str(), scope, unix_now()?],
             )
             .map_err(sql)?;
         Ok(())
     }
 
-    /// Revokes `capability` on exactly `scope`.
+    /// Revokes `capability` on exactly `scope` from the core subject;
+    /// legacy delegate of [`GrantStore::revoke_subject`].
     ///
     /// Returns `true` when a grant was removed and `false` when no such pair
     /// existed. Other scopes for the same capability are untouched.
@@ -199,18 +245,34 @@ impl GrantStore {
     ///
     /// Returns [`GrantError::Store`] when the delete fails.
     pub fn revoke(&self, capability: Capability, scope: &str) -> Result<bool, GrantError> {
-        let removed = self
-            .store
-            .connection()
-            .execute(
-                "DELETE FROM grants WHERE capability = ?1 AND scope = ?2",
-                params![capability.as_str(), scope],
-            )
-            .map_err(sql)?;
-        Ok(removed > 0)
+        self.revoke_subject(CORE_SUBJECT, capability, scope)
     }
 
-    /// Lists every grant, ordered by capability then scope.
+    /// Revokes `capability` on exactly `scope` from `subject` only; rows for
+    /// other subjects (including [`WILDCARD_SUBJECT`]) are untouched.
+    ///
+    /// Returns `true` when a grant was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::Store`] when the delete fails.
+    pub fn revoke_subject(
+        &self,
+        subject: &str,
+        capability: Capability,
+        scope: &str,
+    ) -> Result<bool, GrantError> {
+        let removed = self.store.connection().execute(
+            "DELETE FROM grants WHERE subject = ?1 AND capability = ?2 AND scope = ?3",
+            params![subject, capability.as_str(), scope],
+        );
+        Ok(removed.map_err(sql)? > 0)
+    }
+
+    /// Lists every grant held by the core subject ([`CORE_SUBJECT`]),
+    /// ordered by capability then scope; legacy delegate of
+    /// [`GrantStore::list_subject`]. Wildcard-subject rows are *not*
+    /// included — list [`WILDCARD_SUBJECT`] for those.
     ///
     /// # Errors
     ///
@@ -218,24 +280,41 @@ impl GrantStore {
     /// [`GrantError::UnknownCapability`] when a stored capability name is not
     /// recognised by this build.
     pub fn list(&self) -> Result<Vec<Grant>, GrantError> {
+        self.list_subject(CORE_SUBJECT)
+    }
+
+    /// Lists every grant held by exactly `subject` (no wildcard expansion),
+    /// ordered by capability then scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::Store`] when the query fails and
+    /// [`GrantError::UnknownCapability`] when a stored capability name is not
+    /// recognised by this build.
+    pub fn list_subject(&self, subject: &str) -> Result<Vec<Grant>, GrantError> {
         let conn = self.store.connection();
         let mut stmt = conn
-            .prepare("SELECT capability, scope, granted_at FROM grants ORDER BY capability, scope")
+            .prepare(
+                "SELECT subject, capability, scope, granted_at FROM grants \
+                 WHERE subject = ?1 ORDER BY capability, scope",
+            )
             .map_err(sql)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![subject], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             })
             .map_err(sql)?;
 
         let mut grants = Vec::new();
         for row in rows {
-            let (name, scope, granted_at) = row.map_err(sql)?;
+            let (subject, name, scope, granted_at) = row.map_err(sql)?;
             grants.push(Grant {
+                subject,
                 capability: Capability::from_str(&name)?,
                 scope,
                 granted_at,
@@ -244,23 +323,48 @@ impl GrantStore {
         Ok(grants)
     }
 
-    /// Reports whether `capability` is granted for `path`.
-    ///
-    /// Scopes are compared as written, with no normalisation: callers must
-    /// pass a normalised path (as produced by [`sovera_vfs::VfsPath`]) and a
-    /// scope in the same form. See [`scope_matches`] for the matching rule.
-    /// Deny by default: no matching grant means `false`.
+    /// Reports whether `capability` is granted for `path` to the core
+    /// subject; legacy delegate of [`GrantStore::check_subject`].
     ///
     /// # Errors
     ///
     /// Returns [`GrantError::Store`] when the query fails.
     pub fn check(&self, capability: Capability, path: &str) -> Result<bool, GrantError> {
+        self.check_subject(CORE_SUBJECT, capability, path)
+    }
+
+    /// Reports whether `capability` is granted for `path` to `subject`,
+    /// either directly (subject rows for exactly `subject`) or via a
+    /// [`WILDCARD_SUBJECT`] row.
+    ///
+    /// Scopes are compared as written, with no normalisation: callers must
+    /// pass a normalised path (as produced by [`sovera_vfs::VfsPath`]) and a
+    /// scope in the same form. See [`scope_matches`] for the matching rule.
+    /// Deny by default: no matching grant means `false`. Rows held by other
+    /// subjects — including [`CORE_SUBJECT`] rows when `subject` is an
+    /// extension id — never satisfy the check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::Store`] when the query fails.
+    pub fn check_subject(
+        &self,
+        subject: &str,
+        capability: Capability,
+        path: &str,
+    ) -> Result<bool, GrantError> {
         let conn = self.store.connection();
         let mut stmt = conn
-            .prepare("SELECT scope FROM grants WHERE capability = ?1")
+            .prepare(
+                "SELECT scope FROM grants WHERE capability = ?1 \
+                 AND (subject = ?2 OR subject = ?3)",
+            )
             .map_err(sql)?;
         let rows = stmt
-            .query_map(params![capability.as_str()], |row| row.get::<_, String>(0))
+            .query_map(
+                params![capability.as_str(), subject, WILDCARD_SUBJECT],
+                |row| row.get::<_, String>(0),
+            )
             .map_err(sql)?;
 
         let mut scopes = Vec::new();
@@ -269,6 +373,75 @@ impl GrantStore {
         }
         Ok(scopes.iter().any(|scope| scope_matches(scope, path)))
     }
+}
+
+/// Creates the grants table at the current shape, or migrates a pre-M6
+/// table in place (ADR-0018 D3).
+///
+/// Guarded by `PRAGMA user_version` plus a `PRAGMA table_info(grants)`
+/// inspection, so it is idempotent and resumable: a fresh database gets the
+/// current schema; an old-shaped table (no `subject` column) is rebuilt in
+/// one transaction — add the column defaulting existing rows to `'*'`, copy
+/// into a table whose primary key is `(subject, capability, scope)`, swap —
+/// and only then is `user_version` stamped. An interruption rolls the
+/// rebuild back; a re-run either finds the old shape again or finds the
+/// column present and merely stamps the version.
+fn ensure_schema(store: &Store) -> Result<(), GrantError> {
+    let mut conn = store.connection();
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql)?;
+    let table_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'grants')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+
+    if table_exists == 0 {
+        conn.execute_batch(SCHEMA).map_err(sql)?;
+    } else {
+        let has_subject = {
+            let mut stmt = conn.prepare("PRAGMA table_info(grants)").map_err(sql)?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(sql)?;
+            let mut found = false;
+            for name in names {
+                if name.map_err(sql)? == "subject" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_subject {
+            let tx = conn.transaction().map_err(sql)?;
+            tx.execute_batch(
+                "ALTER TABLE grants ADD COLUMN subject TEXT NOT NULL DEFAULT '*'; \
+                 CREATE TABLE grants_next ( \
+                     subject    TEXT NOT NULL, \
+                     capability TEXT NOT NULL, \
+                     scope      TEXT NOT NULL, \
+                     granted_at INTEGER NOT NULL, \
+                     PRIMARY KEY (subject, capability, scope) \
+                 ); \
+                 INSERT INTO grants_next (subject, capability, scope, granted_at) \
+                     SELECT subject, capability, scope, granted_at FROM grants; \
+                 DROP TABLE grants; \
+                 ALTER TABLE grants_next RENAME TO grants;",
+            )
+            .map_err(sql)?;
+            tx.commit().map_err(sql)?;
+        }
+    }
+
+    if version < GRANTS_USER_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {GRANTS_USER_VERSION};"))
+            .map_err(sql)?;
+    }
+    Ok(())
 }
 
 /// Matches a stored `scope` against a normalised `path`.
@@ -510,5 +683,192 @@ mod tests {
                 .expect("check persisted grant")
         );
         assert_eq!(reopened.list().expect("list persisted grants").len(), 1);
+    }
+
+    #[test]
+    fn subject_checks_match_exact_subject_or_wildcard_only() {
+        use super::WILDCARD_SUBJECT;
+
+        let store = GrantStore::open_in_memory().expect("open store");
+        store
+            .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
+            .expect("grant a");
+        assert!(
+            store
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("exact subject check")
+        );
+        assert!(
+            !store
+                .check_subject("dev.example.b", Capability::FsRead, "/data/x.txt")
+                .expect("other subject must not inherit a's grant")
+        );
+        // Core-subject legacy checks must not see extension-subject rows.
+        assert!(
+            !store
+                .check(Capability::FsRead, "/data/x.txt")
+                .expect("core must not see a's grant")
+        );
+
+        store
+            .grant_subject(WILDCARD_SUBJECT, Capability::FsRead, "/wild/**")
+            .expect("grant wildcard subject");
+        for subject in ["dev.example.a", "dev.example.b", super::CORE_SUBJECT] {
+            assert!(
+                store
+                    .check_subject(subject, Capability::FsRead, "/wild/x.txt")
+                    .expect("wildcard subject check"),
+                "wildcard row must satisfy {subject}"
+            );
+        }
+        assert!(
+            store
+                .check(Capability::FsRead, "/wild/x.txt")
+                .expect("legacy core check sees wildcard rows")
+        );
+
+        // Legacy grant delegates to the core subject.
+        store
+            .grant(Capability::FsWrite, "/core/**")
+            .expect("legacy grant");
+        let core_rows = store
+            .list_subject(super::CORE_SUBJECT)
+            .expect("list core rows");
+        assert_eq!(core_rows.len(), 1);
+        assert_eq!(core_rows[0].subject, super::CORE_SUBJECT);
+        assert_eq!(store.list().expect("legacy list"), core_rows);
+        assert!(
+            !store
+                .check_subject("dev.example.a", Capability::FsWrite, "/core/x.txt")
+                .expect("core rows must not authorise an extension")
+        );
+
+        // list_subject is exact-only: a's rows do not leak into b's list,
+        // and wildcard rows are listed under "*" itself.
+        assert_eq!(
+            store.list_subject("dev.example.a").expect("list a").len(),
+            1
+        );
+        assert_eq!(
+            store.list_subject("dev.example.b").expect("list b").len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_subject(WILDCARD_SUBJECT)
+                .expect("list wildcard")
+                .len(),
+            1
+        );
+
+        // Revoking one subject leaves the others untouched.
+        assert!(
+            store
+                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+                .expect("revoke a")
+        );
+        assert!(
+            !store
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("a revoked")
+        );
+        assert!(
+            store
+                .check_subject("dev.example.b", Capability::FsRead, "/wild/x.txt")
+                .expect("wildcard row survives a's revoke")
+        );
+        assert!(
+            !store
+                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+                .expect("second revoke is a no-op")
+        );
+    }
+
+    #[test]
+    fn pre_subject_schema_migrates_to_wildcard_subject() {
+        use crate::store::Store;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("legacy-state.db");
+
+        // Build the pre-M6 shape by hand through the store connection:
+        // (capability, scope) primary key, no subject column, rows present,
+        // user_version untouched (0).
+        {
+            let store = Store::open(&path).expect("open store");
+            let conn = store.connection();
+            conn.execute_batch(
+                "CREATE TABLE grants ( \
+                     capability TEXT NOT NULL, \
+                     scope      TEXT NOT NULL, \
+                     granted_at INTEGER NOT NULL, \
+                     PRIMARY KEY (capability, scope) \
+                 ); \
+                 INSERT INTO grants (capability, scope, granted_at) \
+                     VALUES ('fs.read', '/data/**', 41), ('net.fetch', '*', 42);",
+            )
+            .expect("build old-shape table");
+        }
+
+        let grants = GrantStore::open(&path).expect("open migrates the schema");
+        let migrated = grants
+            .list_subject(super::WILDCARD_SUBJECT)
+            .expect("list migrated rows");
+        assert_eq!(migrated.len(), 2);
+        assert!(
+            migrated.iter().all(|row| row.subject == "*"),
+            "legacy rows become wildcard-subject rows: {migrated:?}"
+        );
+        assert_eq!(migrated[0].capability, Capability::FsRead);
+        assert_eq!(migrated[0].granted_at, 41);
+        // Migrated rows still authorise checks (exact-or-wildcard), for the
+        // core subject too.
+        assert!(
+            grants
+                .check(Capability::FsRead, "/data/x.txt")
+                .expect("migrated grant checks")
+        );
+        assert!(
+            grants
+                .check_subject(
+                    "dev.example.any",
+                    Capability::NetFetch,
+                    "https://x.invalid/"
+                )
+                .expect("wildcard subject checks for any subject")
+        );
+        let version: i32 = grants
+            .store()
+            .connection()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version after migration");
+        assert_eq!(version, super::GRANTS_USER_VERSION);
+        drop(grants);
+
+        // Reopening is idempotent: the new shape is recognised, rows kept.
+        let reopened = GrantStore::open(&path).expect("reopen after migration");
+        assert_eq!(
+            reopened
+                .list_subject(super::WILDCARD_SUBJECT)
+                .expect("list after reopen")
+                .len(),
+            2
+        );
+        reopened
+            .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
+            .expect("per-subject grant after migration");
+        assert!(
+            reopened
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("per-subject check after migration")
+        );
+        // The new primary key keeps the wildcard and per-subject rows apart.
+        assert_eq!(
+            reopened
+                .list_subject(super::WILDCARD_SUBJECT)
+                .expect("wildcard rows survive")
+                .len(),
+            2
+        );
     }
 }

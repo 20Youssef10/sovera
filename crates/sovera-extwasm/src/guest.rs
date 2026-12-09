@@ -8,6 +8,18 @@
 //! captured, forwarded to the companion's stderr after the call, and its
 //! tail is included in failure messages.
 //!
+//! Protocol v2 callbacks (ADR-0018 D2): instead of a final result, a guest
+//! may write exactly one stdout line
+//! `{"sovera_host_call":{seq,method,params[,resume_state]}}` and exit with
+//! status `99`. [`GuestRuntime::invoke_with_deadline`] then returns
+//! [`InvokeOutcome::HostCall`] and `main.rs` drives the resume loop:
+//! re-invoking the guest fresh with
+//! `{"sovera":{"stage":"resume","callback_result":…},"resume_state":…,
+//! "original":…}` on stdin. Guests must therefore be stateless/resumable —
+//! continuation state travels only in `resume_state`. Malformed rounds
+//! (exit `99` without the line, exit `0` carrying a `sovera_host_call`
+//! payload, more than one stdout line) are `protocol:` failures.
+//!
 //! Module caching: compiled modules are cached in-process in a
 //! `HashMap` keyed by the SHA-256 of the wasm bytes (so a replaced guest
 //! file is never served stale under the same path), and the wasmtime
@@ -57,6 +69,36 @@ pub struct InvokeParams {
     /// Payload handed to the guest on stdin as JSON bytes.
     #[serde(default)]
     pub payload: Value,
+}
+
+/// Outcome of one guest invocation round (protocol v2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InvokeOutcome {
+    /// Guest exited `0` with its final result JSON.
+    Result(Value),
+    /// Guest wrote one `sovera_host_call` line and exited `99`, asking the
+    /// host to dispatch a call and resume it with the answer.
+    HostCall {
+        /// Per-invoke sequence number as written by the guest.
+        seq: u64,
+        /// Whitelisted host method name, for example `fs.read`.
+        method: String,
+        /// Method parameters as JSON.
+        params: Value,
+        /// Guest continuation state to echo into the resume payload.
+        resume_state: Option<Value>,
+    },
+}
+
+/// Shape of the guest's `sovera_host_call` stdout payload (exit-99 rounds).
+#[derive(Debug, serde::Deserialize)]
+struct HostCallPayload {
+    seq: u64,
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    resume_state: Option<Value>,
 }
 
 /// Failure of a single invocation (or of companion start-up). The host
@@ -156,9 +198,22 @@ impl GuestRuntime {
         })
     }
 
-    /// Run one invocation: payload JSON in on stdin, result JSON from
-    /// stdout, `_start` as the entry point.
-    pub fn invoke(&mut self, params: &InvokeParams) -> Result<Value, GuestError> {
+    /// Run one invocation with the default per-round epoch deadline
+    /// ([`EPOCH_DEADLINE_TICKS`]): payload JSON in on stdin, result JSON or
+    /// a protocol-v2 host call from stdout, `_start` as the entry point.
+    pub fn invoke(&mut self, params: &InvokeParams) -> Result<InvokeOutcome, GuestError> {
+        self.invoke_with_deadline(params, EPOCH_DEADLINE_TICKS)
+    }
+
+    /// Run one invocation round with an explicit epoch deadline in ticks.
+    /// `main.rs` passes the ticks remaining in the overall invoke budget
+    /// (one 5 s budget spans all protocol-v2 rounds), so a guest cannot
+    /// reset its clock by making host calls.
+    pub fn invoke_with_deadline(
+        &mut self,
+        params: &InvokeParams,
+        epoch_ticks: u64,
+    ) -> Result<InvokeOutcome, GuestError> {
         let module = self.load_module(&params.wasm_path)?;
         let payload = serde_json::to_vec(&params.payload).map_err(|error| {
             GuestError::Failed(format!("invoke payload is not JSON-serialisable: {error}"))
@@ -172,7 +227,7 @@ impl GuestRuntime {
             .stderr(stderr.clone())
             .build_p1();
         let mut store = Store::new(&self.engine, wasi);
-        store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+        store.set_epoch_deadline(epoch_ticks.max(1));
 
         let outcome = self.run_guest(&module, &mut store, &stdout, &stderr);
 
@@ -189,13 +244,16 @@ impl GuestRuntime {
     }
 
     /// Instantiate and call `_start`, classifying every failure mode.
+    /// Exit `0` (or a plain return) is the final-result path; exit `99`
+    /// with the single host-call line is a protocol-v2 round; anything
+    /// else is a trap/timeout as before.
     fn run_guest(
         &self,
         module: &Module,
         store: &mut Store<WasiP1Ctx>,
         stdout: &MemoryOutputPipe,
         stderr: &MemoryOutputPipe,
-    ) -> Result<Value, GuestError> {
+    ) -> Result<InvokeOutcome, GuestError> {
         let instance = self
             .linker
             .instantiate(&mut *store, module)
@@ -209,14 +267,14 @@ impl GuestRuntime {
                 ))
             })?;
         match start.call(&mut *store, ()) {
-            Ok(()) => parse_stdout(stdout, stderr),
+            Ok(()) => parse_final_stdout(stdout, stderr).map(InvokeOutcome::Result),
             Err(error) => {
                 // wasi libc surfaces a normal guest exit as proc_exit(0),
                 // which wasmtime-wasi reports as I32Exit(0).
-                if exit_status(&format!("{error:#}")) == Some(0) {
-                    parse_stdout(stdout, stderr)
-                } else {
-                    Err(classify_error(&error, &stderr_tail(stderr)))
+                match exit_status(&format!("{error:#}")) {
+                    Some(0) => parse_final_stdout(stdout, stderr).map(InvokeOutcome::Result),
+                    Some(99) => parse_host_call_stdout(stdout, stderr),
+                    _ => Err(classify_error(&error, &stderr_tail(stderr))),
                 }
             }
         }
@@ -264,14 +322,76 @@ fn cache_directory() -> PathBuf {
     std::env::temp_dir().join("sovera-extwasm-cache")
 }
 
-/// Parse the captured guest stdout as the result JSON value.
-fn parse_stdout(stdout: &MemoryOutputPipe, stderr: &MemoryOutputPipe) -> Result<Value, GuestError> {
+/// Parse the captured guest stdout as the final result JSON value
+/// (exit-`0` path). A result object carrying the reserved
+/// `sovera_host_call` key is a protocol violation, not a result.
+fn parse_final_stdout(
+    stdout: &MemoryOutputPipe,
+    stderr: &MemoryOutputPipe,
+) -> Result<Value, GuestError> {
     let bytes = stdout.contents();
-    serde_json::from_slice(&bytes).map_err(|error| {
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
         GuestError::Failed(with_tail(
             format!("guest stdout is not valid JSON: {error}"),
             &stderr_tail(stderr),
         ))
+    })?;
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("sovera_host_call"))
+    {
+        return Err(GuestError::Failed(with_tail(
+            "protocol: guest exited 0 with a sovera_host_call payload".to_owned(),
+            &stderr_tail(stderr),
+        )));
+    }
+    Ok(value)
+}
+
+/// Parse an exit-`99` round's stdout: exactly one non-empty line holding
+/// `{"sovera_host_call":{seq,method,params[,resume_state]}}`.
+fn parse_host_call_stdout(
+    stdout: &MemoryOutputPipe,
+    stderr: &MemoryOutputPipe,
+) -> Result<InvokeOutcome, GuestError> {
+    let protocol = |message: String| GuestError::Failed(with_tail(message, &stderr_tail(stderr)));
+    let bytes = stdout.contents();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err(protocol(format!(
+            "protocol: guest exited 99 with {} stdout lines, expected exactly one sovera_host_call line",
+            lines.len()
+        )));
+    }
+    let value: Value = serde_json::from_str(lines[0]).map_err(|error| {
+        protocol(format!(
+            "protocol: guest exited 99 with invalid JSON: {error}"
+        ))
+    })?;
+    let Some(call) = value.get("sovera_host_call") else {
+        return Err(protocol(
+            "protocol: guest exited 99 without a sovera_host_call line".to_owned(),
+        ));
+    };
+    let payload: HostCallPayload = serde_json::from_value(call.clone()).map_err(|error| {
+        protocol(format!(
+            "protocol: malformed sovera_host_call payload: {error}"
+        ))
+    })?;
+    if payload.method.is_empty() {
+        return Err(protocol(
+            "protocol: sovera_host_call method is empty".to_owned(),
+        ));
+    }
+    Ok(InvokeOutcome::HostCall {
+        seq: payload.seq,
+        method: payload.method,
+        params: payload.params,
+        resume_state: payload.resume_state,
     })
 }
 

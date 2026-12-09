@@ -7,8 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["lua"]
+default = ["lua", "js", "registry-http"]
 lua = ["dep:mlua"]
+js = ["dep:rquickjs"]
+registry-http = ["dep:ureq"]
 
 [dependencies]
 serde.workspace = true
@@ -20,6 +22,13 @@ tokio = { workspace = true, features = ["process", "time"] }
 toml.workspace = true
 sha2.workspace = true
 mlua = { version = "0.12", features = ["lua54", "vendored", "serde"], optional = true }
+# rquickjs 0.15.0 has no `serde` feature (verified on crates.io/docs.rs):
+# JSON conversion in js.rs therefore round-trips through a JS
+# JSON.parse/JSON.stringify shim instead of rquickjs serde types.
+rquickjs = { version = "0.15", optional = true }
+# ureq 3.x defaults already include rustls; naming it keeps the TLS backend
+# explicit when default features change upstream.
+ureq = { version = "3", features = ["rustls"], optional = true }
 ed25519-dalek = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

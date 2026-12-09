@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+#
+# cargo-deny gate (ADR-0018 D1A): advisories + licences + bans + sources.
+# The `security` CI job runs:
+#   cargo deny check advisories licenses bans sources
+# and blocks merge on failure.
+#
+# Licence allow-list basis (2026-12, M6 hardening): enumerated from the
+# workspace `Cargo.lock` graph against the locally vendored registry
+# metadata (`license` fields of the published crate manifests). Every id
+# below was observed in that graph; see docs/m6-security.md for the
+# first-run triage procedure. Ids observed only inside `OR` branches are
+# still listed when another branch of the same crate needs them under an
+# `AND`, or when the id is the sole term of some crate.
+#
+# First-run expectations: `unlicensed = "deny"` and the advisories gate are
+# blocking by design. Licences with no allow/deny/exception match fall to
+# `default = "warn"` so an unenumerated transitive crate surfaces as a
+# warning to triage instead of a spurious first-run failure; promote a
+# repeated warning to an allow entry (with justification) or an exception.
+# `unrar`/`unrar_sys` are the known non-SPDX case (bundled UnRAR sources):
+# their exceptions below are placeholders to pin to the exact crates.io
+# licence expression on the first green run — see docs/m6-security.md.
+
+[advisories]
+# Known-vulnerable crates block the merge. Unmaintained crates warn for
+# now: the graph is large (Slint/wasmtime transitive trees) and a hard
+# deny on first run would fail on crates we do not control; revisit once
+# the warning list is triaged.
+vulnerability = "deny"
+unmaintained = "warn"
+yanked = "warn"
+
+[licenses]
+unlicensed = "deny"
+# Unknown (unmatched) licences warn rather than block on first run.
+default = "warn"
+# Copyleft licences are allowed only when named in `allow` below (the
+# workspace itself is GPL-3.0-or-later and Slint's internal crates carry
+# a GPL-3.0-only OR branch); anything else copyleft warns for triage.
+copyleft = "warn"
+allow = [
+    # Observed as sole licence or required AND-term in the lock graph.
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "MIT-0",
+    "Unlicense",
+    "0BSD",
+    "NCSA",
+    "WTFPL",
+    # r-efi carries `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; the LGPL
+    # term is listed so the OR branch is explicit, not accidental.
+    "LGPL-2.1-or-later",
+    # Slint internal crates: `GPL-3.0-only OR LicenseRef-Slint-*`.
+    "GPL-3.0-only",
+    # The workspace crates themselves (GPL-3.0-or-later, root Cargo.toml).
+    "GPL-3.0-or-later",
+]
+
+# Non-SPDX placeholder exceptions for the bundled-UnRAR crates consumed
+# behind sovera-archive's opt-in `rar` feature. PLACEHOLDER: confirm the
+# exact licence expression published on crates.io for unrar 0.5.8 /
+# unrar_sys 0.5.8 on the first `security` job run and pin `allow` to it;
+# do not widen these exceptions to other crates.
+[[licenses.exceptions]]
+allow = ["LicenseRef-Unrar"]
+name = "unrar"
+version = "*"
+reason = "PLACEHOLDER (M6 first run): bundled UnRAR sources are non-SPDX; pin to the exact crates.io licence expression and record the commercial-use restriction assessment in docs/m6-security.md"
+
+[[licenses.exceptions]]
+allow = ["LicenseRef-Unrar"]
+name = "unrar_sys"
+version = "*"
+reason = "PLACEHOLDER (M6 first run): bundled UnRAR sources are non-SPDX; pin to the exact crates.io licence expression and record the commercial-use restriction assessment in docs/m6-security.md"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# `build-scripts` intentionally left at the cargo-deny default (warn):
+# several legitimate dependencies (rusqlite, wasmtime) run build scripts.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -21,3 +21,7 @@ toml.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
+# M6 budget tests only (P-L2 MemoryVfs listing, P-S1 content search):
+# test-only consumers, never linked into the core library itself.
+sovera-search = { path = "../sovera-search" }
+sovera-testkit = { path = "../sovera-testkit" }

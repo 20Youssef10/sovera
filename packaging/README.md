@@ -1,45 +1,50 @@
 # Packaging
 
-**Status: M4 helpers implemented; publication is deliberately not implemented.**
+**Status: M6 prepare-only packaging implemented; publication stays manual.**
+The release workflow (`.github/workflows/release.yml`, ADR-0018 D1D/D4)
+prepares every artefact below and uploads them as CI artefacts. Nothing
+publishes anywhere by itself: a GitHub Release is created only when the
+manual `publish` workflow_dispatch input is explicitly `true` (default
+`false`, owner decision), and store submissions (winget, Homebrew tap,
+Flathub, AUR, IzzyOnDroid) are gated on their PAT secrets being present
+in CI — absent secrets mean "skip + summary note", never a failure to
+prepare. No secret value is ever printed by the workflow.
 
-SOVERA ships through store-free channels only (see ADR-0010, *Store-free
-distribution*). The helpers below prepare and verify artefacts in GitHub
-Actions; no channel publishes anything yet. Every store/mirror channel is
-planned work tracked in [docs/roadmap.md](../docs/roadmap.md).
+## Channel matrix
 
-## M4 helpers
-
-- `mobile/budget_report.py` — recomputes P-G2 (< 600 ms) and P-M3 (< 300 MB)
-  from device-farm JSON (`p95` or nearest-rank from `values`); a stale `pass`
-  flag is ignored. Unit tests: `python3 -m unittest discover -s packaging/mobile -p 'test_*.py' -v`.
-  `mobile/sample-device-farm.json` is a **simulated** CI smoke fixture, not
-  hardware evidence (docs/m4-acceptance.md §3).
-- `android/collect_apks.sh` — collects the three per-ABI Gradle APKs, signs and
-  verifies them with `apksigner` only when all four signing variables are set,
-  and writes SHA-256SUMS. Passwords reach apksigner via `env:` so they never
-  appear in arguments or logs.
-- `release/make_archive.sh` — tar.gz (zip on Windows) archive plus `.sha256`
-  sidecar for a plain `cargo build --release` binary. ADR-0016 D7 keeps
-  `dist-workspace.toml` intent-only at M4; `cargo dist init` absorbs this at M7.
-
-## Planned channels
-
-| Channel | Platforms | Notes |
+| Channel | Prepared by | Gate to actually publish/submit |
 | --- | --- | --- |
-| GitHub Releases | Windows, macOS, Linux, Android | Canonical source of every artefact; all other channels mirror it. |
-| winget | Windows | Manifest per release, submitted upstream. |
-| Homebrew tap | macOS, Linux | Project-owned tap until a formula is accepted upstream. |
-| apt / dnf repositories | Linux | Signed repository metadata and packages; keys published and rotated on a schedule. |
-| AUR | Arch Linux | Source and binary PKGBUILDs maintained in-repo. |
-| Flathub | Linux | Flatpak manifest with sandbox permissions limited to the capability model. |
-| IzzyOnDroid | Android | APK from GitHub Releases; no Play Store dependency. |
-| iOS (optional) | iOS | Sideload and EU web distribution only; never a release gate. |
+| GitHub Release bundle | `prepare-release` job (promotes desktop/Android artefacts unchanged + Ed25519 `<file>.sig` per artefact and signed `SHA256SUMS` when `REGISTRY_ED25519_PEM` is set) | `publish` input = `true` (single gated step, `contents: write` on that job only) |
+| Windows installer | `installer` job: NSIS per-user `Sovera-Setup.exe` (`windows/sovera.nsi`), optional Azure signing | Azure `AZURE_*` secrets (signing only) |
+| winget | `installer` job renders manifests via `winget/generate.py`; `winget validate` best-effort | `WINGET_PAT` secret (wingetcreate submit) + published Release URL |
+| Homebrew | `homebrew-tap` job renders the CLI formula (`homebrew/render.py`); cask render supported when `.dmg` digests are supplied | `HOMEBREW_TAP_PAT` + `HOMEBREW_TAP_REPO` secrets (tap push) |
+| Debian `.deb` | `linux-packages` job (`debian/build_deb.sh`, amd64 only) | — (artefact only) |
+| RPM `.rpm` | `linux-packages` job (`rpm/build_rpm.sh`, x86_64 only) | — (artefact only) |
+| apt repository | `apt-repo` job: reprepro tree signed with the pinned GPG key (`apt/releaserc`, fingerprint `1C23EA45…F73` verified before use) | `GPG_SIGNING_KEY` secret; hosting/deploy is a manual M7 step |
+| RPM repository | `rpm-repo` job: `rpmsign` + `createrepo_c` + detached signature over `repomd.xml` | `GPG_SIGNING_KEY` secret; hosting is a manual M7 step |
+| Flatpak | `flatpak/` manifest + AppStream metadata + `vendor.sh` (offline vendored build); linted by the `packaging` CI job | Manual Flathub submission (M7); GUI not yet sandboxed |
+| AUR | `aur/generate.py` renders `PKGBUILD` + `.SRCINFO` | Manual AUR submission (M7) |
+| IzzyOnDroid | `android/fastlane/` metadata + `android/izzyonandroid.yml` | Manual submission (M7); needs published Release APK URLs |
+| Android APKs | `android-apks` job (alpha/GA keystores unchanged since M4) | Android signing secrets (all five) |
+| macOS signing | `desktop-archives` stubs: codesign + notarytool when secrets present | `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`, `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` |
+
+## Helpers
+
+- `release/make_archive.sh` — archive (tar.gz/zip) + `.sha256` sidecar;
+  extra binaries (e.g. `sovera-extwasm`) bundle beside the main binary.
+- `mobile/budget_report.py` — P-G2/P-M3 budget recomputation over
+  device-farm JSON; `mobile/sample-device-farm.json` is a **simulated**
+  CI fixture, not hardware evidence.
+- `android/collect_apks.sh` — collects, optionally signs/verifies the
+  three per-ABI APKs, writes SHA256SUMS.
+- `windows/sovera.nsi`, `winget/generate.py`, `homebrew/render.py`,
+  `debian/build_deb.sh`, `rpm/build_rpm.sh`, `flatpak/vendor.sh`,
+  `aur/generate.py` — per-channel renderers/builders above; all are
+  stdlib/bash only and run on bare CI runners.
 
 ## Principles
 
 - The artefact built by CI is the artefact promoted; nothing is rebuilt per channel.
 - Every published artefact is traceable to a commit, a CI run and a signed checksum.
 - Channel credentials live in CI secrets, never in this repository.
-
-Packaging is scheduled after the M0 workspace skeleton. Until then, treat this
-file as intent, not contract.
+- Secret-gated steps print only presence booleans, never values.

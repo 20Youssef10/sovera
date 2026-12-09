@@ -17,7 +17,14 @@ on:
         type: string
         required: false
         default: '0.1.0-alpha.1'
+      publish:
+        description: 'Publish a GitHub Release at the end (default false = prepare only, owner decision M4/M6)'
+        type: boolean
+        required: false
+        default: false
 
+# Default token is read-only everywhere; only prepare-release (whose final,
+# publish-gated step may create the GitHub Release) elevates to contents: write.
 permissions:
   contents: read
 
@@ -64,8 +71,94 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release -p sovera-term --locked --target ${{ matrix.target }}
+      - name: Build release binaries (CLI + extension companion)
+        run: cargo build --release -p sovera-term -p sovera-extwasm --locked --target ${{ matrix.target }}
+
+      # Desktop code-signing stubs (ADR-0018 D1D): gated on every secret
+      # being present; values are env-scoped and never printed. Absent
+      # secrets = prepare-only unsigned artefacts, noted in the summary.
+      - name: Detect macOS signing secrets
+        if: matrix.target == 'x86_64-apple-darwin'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
+             && [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_CERT_PASSWORD" ]; then
+            echo "HAVE_APPLE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "macOS signing secrets present: codesign/notarytool will run (best effort)."
+          else
+            echo "HAVE_APPLE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "macOS signing secrets absent: skipping codesign/notarytool (unsigned prepare artefacts)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Codesign macOS binary (gated, best effort)
+        if: matrix.target == 'x86_64-apple-darwin' && env.HAVE_APPLE_SIGNING == 'true'
+        continue-on-error: true
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -uo pipefail
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "$MACOS_CERT_PASSWORD" "$kc" || true
+          security default-keychain -s "$kc" || true
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -A || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$MACOS_CERT_PASSWORD" "$kc" || true
+          codesign --force --options runtime --timestamp \
+            --sign "Developer ID Application" \
+            "target/${{ matrix.target }}/release/sovera" || echo "WARN: codesign failed (stub)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Detect Azure signing secrets (Windows)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if [ -n "$AZURE_ARTIFACT_SIGNING_ENDPOINT" ] && [ -n "$AZURE_TENANT_ID" ] \
+             && [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_CLIENT_SECRET" ]; then
+            echo "HAVE_AZURE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "Azure signing secrets present: signtool will run (best effort)."
+          else
+            echo "HAVE_AZURE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "Azure signing secrets absent: skipping signtool (unsigned prepare artefacts)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Azure-sign Windows binaries (gated, best effort)
+        if: matrix.target == 'x86_64-pc-windows-msvc' && env.HAVE_AZURE_SIGNING == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_DLIB: ${{ secrets.AZURE_DLIB_PATH }}
+        run: |
+          set -uo pipefail
+          if ! command -v signtool.exe >/dev/null 2>&1; then
+            echo "WARN: signtool not found; skipping Azure signing." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "${AZURE_DLIB:-}" ] || [ ! -f "$AZURE_DLIB" ]; then
+            echo "WARN: Azure Code Signing dlib not configured/found; skipping." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          meta="$RUNNER_TEMP/azure-signing.json"
+          printf '{"Endpoint":"%s","CodeSigningAccountName":"","CertificateProfileName":"","CorrelationId":"%s"}\n' \
+            "$AZURE_ARTIFACT_SIGNING_ENDPOINT" "$GITHUB_RUN_ID" > "$meta"
+          signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 \
+            /dlib "$AZURE_DLIB" /dmdf "$meta" \
+            "target/${{ matrix.target }}/release/sovera.exe" \
+            "target/${{ matrix.target }}/release/sovera-extwasm.exe" \
+            || echo "WARN: Azure signtool failed (stub)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Archive binary and write SHA-256 sidecar
         shell: bash
@@ -77,7 +170,25 @@ jobs:
           esac
           bash packaging/release/make_archive.sh \
             "target/${{ matrix.target }}/release/sovera${exe}" \
-            "${{ matrix.target }}" "${{ inputs.version }}" release-out
+            "${{ matrix.target }}" "${{ inputs.version }}" release-out \
+            "target/${{ matrix.target }}/release/sovera-extwasm${exe}"
+
+      - name: Notarise macOS archive (gated, best effort stub)
+        if: matrix.target == 'x86_64-apple-darwin' && env.HAVE_APPLE_SIGNING == 'true'
+        continue-on-error: true
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -uo pipefail
+          # notarytool accepts zip/dmg/pkg (not .tar.gz): stage a zip of the
+          # signed binary for submission; stapling applies to prev. signed
+          # bundles and is attempted best-effort only.
+          ditto -c -k --keepParent "target/${{ matrix.target }}/release/sovera" "$RUNNER_TEMP/sovera-notary.zip" || true
+          xcrun notarytool submit "$RUNNER_TEMP/sovera-notary.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait \
+            || echo "WARN: notarytool submit failed (stub)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload desktop archive
         uses: actions/upload-artifact@v4
@@ -215,13 +326,443 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Windows per-user NSIS installer + winget manifests (ADR-0018 D1D).
+  # Prepare-only: the winget URL only resolves once a Release is published
+  # (publish input); submission needs WINGET_PAT and is skipped otherwise.
+  installer:
+    name: windows installer (NSIS) + winget manifests
+    runs-on: windows-latest
+    needs: desktop-archives
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Windows desktop archive
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-x86_64-pc-windows-msvc
+          path: desktop-win
+
+      - name: Stage binaries from the desktop archive
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem desktop-win -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw "no windows zip in desktop artefact" }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath staging -Force
+          if (-not (Test-Path staging/sovera.exe)) { throw "sovera.exe missing after extract" }
+          if (-not (Test-Path staging/sovera-extwasm.exe)) { throw "sovera-extwasm.exe missing after extract" }
+
+      - name: Ensure NSIS (makensis)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # windows-latest usually carry makensis; fall back to Chocolatey.
+          if (Get-Command makensis -ErrorAction SilentlyContinue) { makensis -VERSION; exit 0 }
+          choco install nsis -y --no-progress
+          $env:Path += ";C:\Program Files (x86)\NSIS"
+
+      - name: Verify makensis and derive numeric version
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            # Chocolatey shims may need a fresh shell path.
+            $env:Path = "$env:Path;C:\Program Files (x86)\NSIS;C:\ProgramData\chocolatey\bin"
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw "makensis not found (preinstalled check + choco fallback both failed)" }
+          makensis -VERSION
+          $v = "${{ inputs.version }}"
+          if ($v -match '^(\d+)\.(\d+)\.(\d+)') { $numeric = "$($Matches[1]).$($Matches[2]).$($Matches[3])" } else { $numeric = "0.1.0" }
+          echo "NUMERIC_VERSION=$numeric" >> $env:GITHUB_ENV
+          echo "VI_VERSION=$numeric.0" >> $env:GITHUB_ENV
+
+      - name: Build Sovera-Setup.exe
+        shell: pwsh
+        run: |
+          $staging = (Resolve-Path staging).Path
+          makensis "-DSTAGING_DIR=$staging" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
+          New-Item -ItemType Directory -Force installer-out | Out-Null
+          Move-Item -Force Sovera-Setup.exe installer-out/
+          Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  Sovera-Setup.exe" } |
+            Set-Content -Encoding ascii installer-out/Sovera-Setup.exe.sha256
+
+      - name: Detect Azure signing secrets (installer)
+        shell: bash
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if [ -n "$AZURE_ARTIFACT_SIGNING_ENDPOINT" ] && [ -n "$AZURE_TENANT_ID" ] \
+             && [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_CLIENT_SECRET" ]; then
+            echo "HAVE_AZURE_SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "HAVE_AZURE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "Azure signing secrets absent: installer left unsigned." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Azure-sign installer (gated, best effort)
+        if: env.HAVE_AZURE_SIGNING == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_DLIB: ${{ secrets.AZURE_DLIB_PATH }}
+        run: |
+          set -uo pipefail
+          if ! command -v signtool.exe >/dev/null 2>&1 || [ -z "${AZURE_DLIB:-}" ] || [ ! -f "$AZURE_DLIB" ]; then
+            echo "WARN: signtool/dlib unavailable; installer left unsigned." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          meta="$RUNNER_TEMP/azure-signing.json"
+          printf '{"Endpoint":"%s","CorrelationId":"%s"}\n' "$AZURE_ARTIFACT_SIGNING_ENDPOINT" "$GITHUB_RUN_ID" > "$meta"
+          signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 \
+            /dlib "$AZURE_DLIB" /dmdf "$meta" installer-out/Sovera-Setup.exe \
+            || echo "WARN: Azure signtool failed (stub)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render winget manifests and validate (best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $hash = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
+          $url = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
+          python packaging/winget/generate.py --version $env:NUMERIC_VERSION `
+            --url-x64 $url --sha256-x64 $hash --out winget-out
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest winget-out
+          } else {
+            echo "WARN: winget CLI not available on this runner; validation skipped." >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Detect winget submission secret
+        shell: bash
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          # Presence boolean only; the token value is never printed.
+          if [ -n "$WINGET_PAT" ]; then
+            echo "HAVE_WINGET_PAT=true" >> "$GITHUB_ENV"
+          else
+            echo "HAVE_WINGET_PAT=false" >> "$GITHUB_ENV"
+            echo "WINGET_PAT absent: winget submission skipped (manifests uploaded as artefact)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Submit to winget-pkgs (gated on WINGET_PAT)
+        if: env.HAVE_WINGET_PAT == 'true'
+        shell: pwsh
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          pip install wingetcreate
+          $hash = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
+          $url = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
+          wingetcreate update SOVERA.Sovera --version $env:NUMERIC_VERSION --url $url --sha256 $hash --submit
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: installer-out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload winget manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: winget-out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Debian + RPM packages from the Linux desktop archive (ADR-0018 D1D).
+  # amd64 only: desktop-archives currently builds x86_64 targets only.
+  linux-packages:
+    name: linux packages (deb + rpm, amd64)
+    runs-on: ubuntu-latest
+    needs: desktop-archives
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Linux desktop archive
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-x86_64-unknown-linux-gnu
+          path: desktop-linux
+
+      - name: Stage binaries and derive numeric version
+        run: |
+          set -euo pipefail
+          mkdir -p bindir
+          tar -xzf desktop-linux/sovera-*-x86_64-unknown-linux-gnu.tar.gz -C bindir
+          test -x bindir/sovera && test -x bindir/sovera-extwasm
+          ver="${{ inputs.version }}"
+          numeric=$(printf '%s' "$ver" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          case "$numeric" in *.*.*) ;; *) numeric="0.1.0" ;; esac
+          echo "NUMERIC_VERSION=$numeric" >> "$GITHUB_ENV"
+
+      - name: Install rpmbuild
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+
+      - name: Build .deb and .rpm
+        run: |
+          set -euo pipefail
+          mkdir -p linux-out
+          bash packaging/debian/build_deb.sh "$NUMERIC_VERSION" amd64 bindir linux-out
+          bash packaging/rpm/build_rpm.sh "$NUMERIC_VERSION" bindir linux-out
+          (cd linux-out && sha256sum *.deb *.rpm > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Verify package metadata (best effort)
+        continue-on-error: true
+        run: |
+          dpkg-deb --info linux-out/*.deb
+          rpm -qip linux-out/*.rpm || echo "WARN: rpm -qip unavailable/failed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: linux-out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Signed apt repository tree (reprepro). Prepare-only: publishes nothing
+  # (no GitHub Pages deploy); the exported tree is an artefact for the
+  # manual M7 step. Runs its steps only when GPG_SIGNING_KEY is present.
+  apt-repo:
+    name: apt repository (gated on GPG_SIGNING_KEY)
+    runs-on: ubuntu-latest
+    needs: linux-packages
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: apt-input
+
+      - name: Detect GPG signing secret
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Presence booleans only; key material is never printed.
+          if [ -n "$GPG_SIGNING_KEY" ]; then
+            echo "HAVE_GPG=true" >> "$GITHUB_ENV"
+            echo "GPG_SIGNING_KEY present: apt repo will be signed (fingerprint must match the pinned value)."
+          else
+            echo "HAVE_GPG=false" >> "$GITHUB_ENV"
+            echo "GPG_SIGNING_KEY absent: apt-repo signing skipped (no repository artefact)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Import signing key and verify fingerprint
+        if: env.HAVE_GPG == 'true'
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          keyfile="$RUNNER_TEMP/apt-signing.asc"
+          printf '%s' "$GPG_SIGNING_KEY" > "$keyfile"
+          chmod 600 "$keyfile"
+          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+          printf 'allow-loopback-pinentry\n' > ~/.gnupg/gpg-agent.conf
+          gpg --batch --pinentry-mode loopback --import "$keyfile"
+          fp=$(gpg --list-secret-keys --with-colons --with-fingerprint | awk -F: '/^fpr/{print $10; exit}')
+          expected="1C23EA459E6BE0EDD6E862D221340396B1D04F73"
+          if [ "$fp" != "$expected" ]; then
+            echo "ERROR: imported key fingerprint does not match the pinned signing fingerprint." >&2
+            exit 1
+          fi
+          echo "Imported signing key fingerprint verified against the pinned value."
+
+      - name: Build signed apt repository with reprepro
+        if: env.HAVE_GPG == 'true'
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq reprepro
+          mkdir -p apt-repo/conf
+          cp packaging/apt/releaserc apt-repo/conf/distributions
+          # Passphrase (if any) is consumed by gpg-agent loopback, never printed.
+          reprepro -b apt-repo --gnupgoptions="--batch --pinentry-mode loopback --passphrase-fd 3" \
+            includedeb bookworm apt-input/*.deb 3<<<"$GPG_PASSPHRASE" || \
+          reprepro -b apt-repo includedeb bookworm apt-input/*.deb
+          echo "apt repository tree built (prepare-only; no Pages publish)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload apt repository tree
+        if: env.HAVE_GPG == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apt-repo
+          path: apt-repo/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Signed RPM repository (createrepo_c + rpmsign + detached repomd.xml).
+  # Prepare-only; gated exactly like apt-repo.
+  rpm-repo:
+    name: rpm repository (gated on GPG_SIGNING_KEY)
+    runs-on: ubuntu-latest
+    needs: linux-packages
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: rpm-input
+
+      - name: Detect GPG signing secret
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          if [ -n "$GPG_SIGNING_KEY" ]; then
+            echo "HAVE_GPG=true" >> "$GITHUB_ENV"
+          else
+            echo "HAVE_GPG=false" >> "$GITHUB_ENV"
+            echo "GPG_SIGNING_KEY absent: rpm-repo signing skipped (no repository artefact)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Import signing key and verify fingerprint
+        if: env.HAVE_GPG == 'true'
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          keyfile="$RUNNER_TEMP/rpm-signing.asc"
+          printf '%s' "$GPG_SIGNING_KEY" > "$keyfile"
+          chmod 600 "$keyfile"
+          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+          printf 'allow-loopback-pinentry\n' > ~/.gnupg/gpg-agent.conf
+          gpg --batch --pinentry-mode loopback --import "$keyfile"
+          fp=$(gpg --list-secret-keys --with-colons --with-fingerprint | awk -F: '/^fpr/{print $10; exit}')
+          expected="1C23EA459E6BE0EDD6E862D221340396B1D04F73"
+          if [ "$fp" != "$expected" ]; then
+            echo "ERROR: imported key fingerprint does not match the pinned signing fingerprint." >&2
+            exit 1
+          fi
+          echo "Imported signing key fingerprint verified against the pinned value."
+
+      - name: Sign RPMs and build repository metadata
+        if: env.HAVE_GPG == 'true'
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm createrepo-c
+          mkdir -p rpm-repo
+          cp rpm-input/*.rpm rpm-repo/
+          printf '%%_gpg_name %s\n' "1C23EA459E6BE0EDD6E862D221340396B1D04F73" > ~/.rpmsignrc
+          rpmsign --addsign rpm-repo/*.rpm || \
+            rpmsign --addsign --key-id "1C23EA459E6BE0EDD6E862D221340396B1D04F73" rpm-repo/*.rpm
+          createrepo_c rpm-repo
+          gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --detach-sign --armor -o rpm-repo/repodata/repomd.xml.asc rpm-repo/repodata/repomd.xml
+          echo "rpm repository built and signed (prepare-only)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rpm repository tree
+        if: env.HAVE_GPG == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpm-repo
+          path: rpm-repo/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Homebrew tap push: renders the CLI formula (source tarball from this
+  # ref) and pushes it to the tap repo ONLY when both tap secrets exist.
+  # Otherwise the rendered formula is uploaded as an artefact + noted.
+  homebrew-tap:
+    name: homebrew tap (gated on tap secrets)
+    runs-on: ubuntu-latest
+    needs: prepare-release
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Detect Homebrew tap secrets
+        env:
+          HOMEBREW_TAP_PAT: ${{ secrets.HOMEBREW_TAP_PAT }}
+          HOMEBREW_TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+        run: |
+          # Presence booleans only; neither secret value is printed.
+          if [ -n "$HOMEBREW_TAP_PAT" ] && [ -n "$HOMEBREW_TAP_REPO" ]; then
+            echo "HAVE_TAP=true" >> "$GITHUB_ENV"
+          else
+            echo "HAVE_TAP=false" >> "$GITHUB_ENV"
+            echo "Homebrew tap secrets absent: tap push skipped (rendered formula uploaded as artefact)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Render formula from source tarball
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz -o sovera-src.tar.gz HEAD
+          sha=$(sha256sum sovera-src.tar.gz | cut -d' ' -f1)
+          python3 packaging/homebrew/render.py \
+            --version "${{ inputs.version }}" \
+            --formula-url "https://github.com/20Youssef10/sovera/archive/refs/tags/v${{ inputs.version }}.tar.gz" \
+            --formula-sha256 "$sha" --out homebrew-out
+
+      - name: Upload rendered formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: homebrew-out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check out tap repository
+        if: env.HAVE_TAP == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_PAT }}
+          path: tap
+
+      - name: Push formula to tap
+        if: env.HAVE_TAP == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp homebrew-out/sovera.rb tap/Formula/sovera.rb
+          cd tap
+          git add Formula/sovera.rb
+          if git diff --cached --quiet; then
+            echo "tap formula unchanged; nothing to push."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "sovera ${{ inputs.version }}"
+            git push
+          fi
+
   # Final bundle: artefacts are promoted unchanged from the jobs above (no
   # rebuild per environment). Exactly one artefact is uploaded to this run:
   # sovera-<version>-prepared. NO publication step exists by design.
   prepare-release:
-    name: prepare-release bundle (NO PUBLICATION)
+    name: prepare-release bundle (NO PUBLICATION unless publish input)
     runs-on: ubuntu-latest
-    needs: [desktop-archives, android-apks]
+    needs: [desktop-archives, android-apks, installer, linux-packages]
+    # Sole job elevated: the final publish step (gated on inputs.publish)
+    # may create the GitHub Release. Every other job stays contents: read.
+    permissions:
+      contents: write
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -235,13 +776,15 @@ jobs:
       - name: Write RELEASE_NOTES.md and MANIFEST.json
         env:
           VERSION: ${{ inputs.version }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           {
             echo "# SOVERA ${VERSION} (PREPARED — NOT PUBLISHED)"
             echo
+            echo "Publish input: ${PUBLISH_INPUT} (a Release is created only when it is explicitly true)."
             echo "Artefacts were built in GitHub Actions and promoted unchanged."
-            echo "Publication requires explicit owner approval; this workflow creates no tag."
+            echo "Publication requires explicit owner approval; this workflow creates no tag unless publish is true."
             echo "Built from commit ${GITHUB_SHA} in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
             echo
             echo "## Benchmarks (M4 mobile budgets)"
@@ -280,16 +823,17 @@ jobs:
           python3 - <<'PY'
           import json, os
 
+          publish = os.environ.get("PUBLISH_INPUT", "false") == "true"
           manifest = {
               "name": "sovera",
               "version": os.environ["VERSION"],
-              "status": "prepared-not-published",
-              "published": False,
+              "status": "published" if publish else "prepared-not-published",
+              "published": publish,
               "commit": os.environ["GITHUB_SHA"],
               "run": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
                       f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"),
               "platforms": ["windows", "macos", "linux", "android"],
-              "published_by_this_workflow": False,
+              "published_by_this_workflow": publish,
               "benchmarks": {
                   "P-G2": {"target_ms": 600, "evidence": "device farm pending", "status": "OPEN"},
                   "P-M3": {"target_mb": 300, "evidence": "device farm pending", "status": "OPEN"},
@@ -322,6 +866,45 @@ jobs:
             | xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
 
+      # Ed25519 artefact signatures (ADR-0018 D1D): only when the
+      # REGISTRY_ED25519_PEM secret (base64 PEM) is present. The key is
+      # decoded into RUNNER_TEMP (0600), never printed; each artefact
+      # gets "<file>.sig", SHA256SUMS is signed last, and every signature
+      # self-verifies against the pubkey extracted from the same PEM.
+      - name: Detect registry signing secret
+        env:
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+        run: |
+          if [ -n "$REGISTRY_ED25519_PEM" ]; then
+            echo "HAVE_REGISTRY_KEY=true" >> "$GITHUB_ENV"
+            echo "REGISTRY_ED25519_PEM present: artefacts will be Ed25519-signed."
+          else
+            echo "HAVE_REGISTRY_KEY=false" >> "$GITHUB_ENV"
+            echo "REGISTRY_ED25519_PEM absent: skipping artefact signatures." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Sign artefacts and SHA256SUMS (Ed25519, gated)
+        if: env.HAVE_REGISTRY_KEY == 'true'
+        env:
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+        run: |
+          set -euo pipefail
+          pem="$RUNNER_TEMP/registry-ed25519.pem"
+          printf '%s' "$REGISTRY_ED25519_PEM" | base64 --decode > "$pem"
+          chmod 600 "$pem"
+          pub="$RUNNER_TEMP/registry-pubkey.pem"
+          openssl pkey -in "$pem" -pubout -out "$pub" >/dev/null 2>&1
+          count=0
+          while IFS= read -r -d '' f; do
+            openssl pkeyutl -sign -rawin -inkey "$pem" -in "$f" -out "$f.sig"
+            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$f" -sigfile "$f.sig" >/dev/null
+            count=$((count + 1))
+          done < <(find release-staging -type f ! -name 'SHA256SUMS' ! -name '*.sig' ! -name '*.sha256' -print0 | sort -z)
+          openssl pkeyutl -sign -rawin -inkey "$pem" -in release-staging/SHA256SUMS -out release-staging/SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
+          rm -f "$pem" "$pub"
+          echo "Ed25519-signed $count artefacts + SHA256SUMS (self-verified)." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload the single prepared bundle
         uses: actions/upload-artifact@v4
         with:
@@ -329,3 +912,16 @@ jobs:
           path: release-staging/
           if-no-files-found: error
           retention-days: 90
+
+      # The ONLY publication step in this workflow (owner decision M4/M6):
+      # skipped unless the manual publish input is explicitly true.
+      - name: Publish GitHub Release (publish input only)
+        if: ${{ inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "v${{ inputs.version }}" release-staging/* \
+            --title "SOVERA ${{ inputs.version }}" \
+            --notes-file release-staging/RELEASE_NOTES.md \
+            --target "$GITHUB_SHA"

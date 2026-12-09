@@ -30,20 +30,19 @@
 //! 16 MiB. Redirects, chunked framing and IPv6 literals are out of
 //! scope for v0.
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use mlua::{Error as LuaError, HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
 use sovera_core::MountTable;
-use sovera_vfs::VfsPath;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::Capability;
-use crate::gateway::CapabilityGateway;
-use crate::manager::{ExtError, io_error};
+use crate::gateway::{
+    CapabilityGateway, host_fs_list_names, host_fs_mkdir, host_fs_read_bytes, host_fs_write_bytes,
+    host_net_fetch,
+};
+use crate::manager::ExtError;
 
 /// Per-read / per-write / per-response byte cap (16 MiB).
 pub const MAX_FS_BYTES: u64 = 16 * 1024 * 1024;
@@ -56,8 +55,6 @@ const INSTRUCTION_BUDGET: i64 = 10_000_000;
 const HOOK_EVERY: u32 = 1000;
 /// Wall-clock budget per script run (backstop under the instruction cap).
 const WALL_BUDGET: Duration = Duration::from_secs(5);
-/// `net.fetch` socket timeout.
-const NET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs sandboxed Lua scripts against a gateway + mount table.
 ///
@@ -145,22 +142,6 @@ fn script_error(error: LuaError) -> ExtError {
     ExtError::Script(error.to_string())
 }
 
-/// Runs a backend future to completion on a throwaway current-thread
-/// runtime. Host functions execute on the Lua blocking thread, which has
-/// no reactor of its own; a fresh runtime per call keeps this simple and
-/// correct for local and in-memory backends alike.
-fn block_on<F, T>(future: F) -> Result<T, ExtError>
-where
-    F: std::future::Future<Output = Result<T, ExtError>> + Send + 'static,
-    T: Send + 'static,
-{
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| ExtError::Io(format!("tokio runtime: {error}")))?;
-    runtime.block_on(future)
-}
-
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), LuaError> {
     if cancelled.load(Ordering::SeqCst) {
         Err(LuaError::runtime("cancelled by host"))
@@ -169,6 +150,11 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), LuaError> {
     }
 }
 
+// Thin wrappers over the shared host-call helpers in `gateway` (extracted
+// in M6 so the Lua, WASM-callback and JS tiers run identical authority and
+// backend code). The cancellation check stays here: Lua closures call
+// `check_cancelled` first, and the wrappers re-check exactly like the
+// pre-extraction helpers did.
 fn fs_read_bytes(
     gateway: &CapabilityGateway,
     mounts: &MountTable,
@@ -179,26 +165,7 @@ fn fs_read_bytes(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    // Owned so the 'static block_on future does not borrow caller data.
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
-    block_on(async move {
-        let reader = backend.open_read(&vpath).await.map_err(io_error)?;
-        let mut buf = Vec::new();
-        reader
-            .take(MAX_FS_BYTES + 1)
-            .read_to_end(&mut buf)
-            .await
-            .map_err(io_error)?;
-        if buf.len() as u64 > MAX_FS_BYTES {
-            return Err(ExtError::Io(format!(
-                "{path}: read exceeds the {MAX_FS_BYTES} byte cap"
-            )));
-        }
-        Ok(buf)
-    })
+    host_fs_read_bytes(gateway, mounts, ext_id, path)
 }
 
 fn fs_list_names(
@@ -211,14 +178,7 @@ fn fs_list_names(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
-    block_on(async move {
-        let entries = backend.read_dir(&vpath).await.map_err(io_error)?;
-        Ok(entries.into_iter().map(|entry| entry.name).collect())
-    })
+    host_fs_list_names(gateway, mounts, ext_id, path)
 }
 
 fn fs_write_bytes(
@@ -232,22 +192,7 @@ fn fs_write_bytes(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    if content.len() as u64 > MAX_FS_BYTES {
-        return Err(ExtError::Io(format!(
-            "{path}: write exceeds the {MAX_FS_BYTES} byte cap"
-        )));
-    }
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
-    block_on(async move {
-        let mut writer = backend.open_write(&vpath).await.map_err(io_error)?;
-        writer.write_all(&content).await.map_err(io_error)?;
-        writer.flush().await.map_err(io_error)?;
-        writer.shutdown().await.map_err(io_error)?;
-        Ok(())
-    })
+    host_fs_write_bytes(gateway, mounts, ext_id, path, content)
 }
 
 fn fs_mkdir(
@@ -260,87 +205,11 @@ fn fs_mkdir(
     if cancelled.load(Ordering::SeqCst) {
         return Err(ExtError::Script("cancelled by host".to_owned()));
     }
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
-    block_on(async move {
-        backend.create_dir(&vpath, true).await.map_err(io_error)?;
-        Ok(())
-    })
+    host_fs_mkdir(gateway, mounts, ext_id, path)
 }
 
-/// Minimal HTTP/1.0 GET (see the module docs for the v0 limits).
 fn net_fetch(url: &str) -> Result<String, ExtError> {
-    if url.starts_with("https://") {
-        return Err(io_error(
-            "https net.fetch is not supported by the host http client",
-        ));
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| io_error(format!("only http:// URLs are supported: {url}")))?;
-    if url.chars().any(|c| c.is_control() || c == ' ') {
-        return Err(io_error(format!("malformed URL: {url}")));
-    }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, tail)) => (authority, format!("/{tail}")),
-        None => (rest, "/".to_owned()),
-    };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.contains('[') {
-        return Err(io_error("IPv6 literal URLs are not supported"));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => {
-            let port: u16 = port
-                .parse()
-                .map_err(|_| io_error(format!("invalid port in URL: {url}")))?;
-            (host.to_owned(), port)
-        }
-        None => (authority.to_owned(), 80),
-    };
-    if host.is_empty() {
-        return Err(io_error(format!("missing host in URL: {url}")));
-    }
-
-    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(io_error)?;
-    stream
-        .set_read_timeout(Some(NET_TIMEOUT))
-        .map_err(io_error)?;
-    stream
-        .set_write_timeout(Some(NET_TIMEOUT))
-        .map_err(io_error)?;
-    let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: sovera-ext (lua host)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes()).map_err(io_error)?;
-
-    let mut raw = Vec::new();
-    stream
-        .take(MAX_FS_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(io_error)?;
-    if raw.len() as u64 > MAX_FS_BYTES {
-        return Err(io_error(format!(
-            "response exceeds the {MAX_FS_BYTES} byte cap"
-        )));
-    }
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| ExtError::Protocol("malformed http response".to_owned()))?;
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let status_line = head.lines().next().unwrap_or("");
-    let status: u32 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|token| token.parse().ok())
-        .ok_or_else(|| ExtError::Protocol("malformed http status line".to_owned()))?;
-    if !(200..300).contains(&status) {
-        return Err(io_error(format!("http status {status}")));
-    }
-    Ok(String::from_utf8_lossy(&raw[header_end + 4..]).into_owned())
+    host_net_fetch(url)
 }
 
 fn register_host_functions(
@@ -672,7 +541,9 @@ mod tests {
     ) -> (LuaHost, Arc<Store>, Arc<MemoryVfs>) {
         let grant_store = Arc::new(GrantStore::open_in_memory().expect("grants"));
         for (capability, scope) in grants {
-            grant_store.grant(*capability, scope).expect("grant");
+            grant_store
+                .grant_subject(EXT, *capability, scope)
+                .expect("grant");
         }
         let store = Arc::new(Store::open_in_memory().expect("store"));
         let gateway = Arc::new(CapabilityGateway::new(grant_store, Arc::clone(&store)));
@@ -832,13 +703,13 @@ mod tests {
         for capability in &manifest.capabilities {
             match capability {
                 Capability::FsRead(scope) => grant_store
-                    .grant(CoreCapability::FsRead, scope)
+                    .grant_subject(&manifest.id, CoreCapability::FsRead, scope)
                     .expect("grant read"),
                 Capability::FsWrite(scope) => grant_store
-                    .grant(CoreCapability::FsWrite, scope)
+                    .grant_subject(&manifest.id, CoreCapability::FsWrite, scope)
                     .expect("grant write"),
                 Capability::NetFetch(scope) => grant_store
-                    .grant(CoreCapability::NetFetch, scope)
+                    .grant_subject(&manifest.id, CoreCapability::NetFetch, scope)
                     .expect("grant net"),
                 Capability::UiPalette => {}
             }

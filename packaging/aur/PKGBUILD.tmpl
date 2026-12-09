@@ -1,0 +1,25 @@
+# Maintainer: SOVERA contributors
+pkgname=sovera
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Accessible, keyboard-first file manager (CLI, TUI and desktop faces)"
+arch=('x86_64')
+url="https://github.com/20Youssef10/sovera"
+license=('GPL-3.0-or-later')
+makedepends=('cargo' 'rust')
+depends=('gcc-libs')
+source=("https://github.com/20Youssef10/sovera/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('@SHA256@')
+
+build() {
+  cd "sovera-${pkgver}"
+  cargo fetch --locked
+  cargo build --frozen --release -p sovera-term -p sovera-extwasm
+}
+
+package() {
+  cd "sovera-${pkgver}"
+  install -Dm755 target/release/sovera "$pkgdir/usr/bin/sovera"
+  install -Dm755 target/release/sovera-extwasm "$pkgdir/usr/bin/sovera-extwasm"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

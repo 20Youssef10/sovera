@@ -11,6 +11,40 @@
 //! (16 MiB); a larger or truncated frame is a protocol error, never a
 //! partial read. Blocking `std::io` helpers serve the companion;
 //! Tokio-async helpers serve [`crate::WasmClient`].
+//!
+//! # Protocol v2: resumable guest → host callbacks (ADR-0018 D2)
+//!
+//! A wasmtime invocation cannot be paused mid-flight and WASI stdout is
+//! the result channel, so guest→host calls are two-phase and resumable:
+//!
+//! 1. The guest either exits `0` with its final result JSON on stdout
+//!    (the v1 path, unchanged), **or** writes exactly one stdout line
+//!    `{"sovera_host_call":{seq,method,params[,resume_state]}}` and exits
+//!    with status `99`.
+//! 2. The companion turns that into a [`HostCallFrame`] to the host
+//!    (same framing, correlation `id` of the invoke request).
+//! 3. [`crate::WasmClient`] validates the frame (strictly increasing
+//!    `seq` ≤ [`MAX_HOST_CALLS`], `resume_state` ≤
+//!    [`MAX_RESUME_STATE_BYTES`] serialised), dispatches it through the
+//!    configured [`crate::wasm_client::HostCallHandler`] (the capability
+//!    gateway in production) and replies with a [`HostCallResultFrame`].
+//! 4. The companion re-invokes the guest fresh with the merged payload
+//!    `{"sovera":{"stage":"resume","callback_result":…},
+//!    "resume_state":…, "original":…}` and the loop repeats, at most
+//!    [`MAX_HOST_CALLS`] host calls per invoke, inside one overall 5 s
+//!    budget spanning all rounds.
+//!
+//! Guest authoring rules: guests must be stateless/resumable — all
+//! continuation state travels in `resume_state`, echoed back next round.
+//! A malformed round (exit `99` without the single host-call line,
+//! exit `0` carrying a `sovera_host_call` payload, more than one stdout
+//! line) fails the invoke with a `protocol:` error. Denied or unknown
+//! methods come back inside the resume payload as
+//! `{"error": …}` under `callback_result`, not as invoke failures.
+//!
+//! Frames on the companion→host stream are discriminated by shape:
+//! [`HostCallFrame`] carries `ext_id`/`seq`/`method`, [`Response`]
+//! carries `ok` — see [`decode_companion_frame`].
 
 use std::io::{Read, Write};
 
@@ -22,6 +56,13 @@ use crate::manager::ExtError;
 
 /// Maximum frame payload, in bytes (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum guest→host calls per invoke (protocol v2, ADR-0018 D2).
+pub const MAX_HOST_CALLS: u64 = 8;
+
+/// Maximum serialised `resume_state` payload per host call, in bytes
+/// (256 KiB, protocol v2).
+pub const MAX_RESUME_STATE_BYTES: usize = 256 * 1024;
 
 /// One host → companion request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +120,126 @@ impl Response {
             result: None,
             error: Some(error.into()),
         }
+    }
+}
+
+/// One companion → host guest-requested host call (protocol v2).
+///
+/// Emitted by the companion when a guest writes its single
+/// `{"sovera_host_call":{…}}` stdout line and exits `99`; `id` correlates
+/// with the outstanding invoke [`Request`], `ext_id` is taken from that
+/// request's params (never from guest output), and `seq` increases
+/// strictly from 1 per invoke.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostCallFrame {
+    /// Correlation id of the invoke request this call belongs to.
+    pub id: u64,
+    /// Extension on whose behalf the call is made.
+    pub ext_id: String,
+    /// Per-invoke sequence number: strictly increasing, ≤ [`MAX_HOST_CALLS`].
+    pub seq: u64,
+    /// Whitelisted host method, for example `fs.read`.
+    pub method: String,
+    /// Method parameters as JSON.
+    pub params: Value,
+    /// Guest continuation state, echoed back in the resume payload
+    /// (absent when the guest supplied none). Serialised size is capped at
+    /// [`MAX_RESUME_STATE_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state: Option<Value>,
+}
+
+impl HostCallFrame {
+    /// Builds a host-call frame.
+    pub fn new(
+        id: u64,
+        ext_id: impl Into<String>,
+        seq: u64,
+        method: impl Into<String>,
+        params: Value,
+        resume_state: Option<Value>,
+    ) -> Self {
+        Self {
+            id,
+            ext_id: ext_id.into(),
+            seq,
+            method: method.into(),
+            params,
+            resume_state,
+        }
+    }
+}
+
+/// One host → companion answer to a [`HostCallFrame`] (protocol v2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostCallResultFrame {
+    /// Correlation id of the matching [`HostCallFrame`].
+    pub id: u64,
+    /// Whether the host call succeeded.
+    pub ok: bool,
+    /// Result payload when `ok` (absent otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// Error message when not `ok` (absent otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl HostCallResultFrame {
+    /// Builds a successful result carrying `result`.
+    pub fn success(id: u64, result: Value) -> Self {
+        Self {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Builds a failed result carrying `error`.
+    pub fn failure(id: u64, error: impl Into<String>) -> Self {
+        Self {
+            id,
+            ok: false,
+            result: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// One companion → host frame, discriminated by shape: a payload carrying
+/// `seq` + `method` is a [`HostCallFrame`], anything else is tried as a
+/// [`Response`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompanionFrame {
+    /// Final invoke response.
+    Response(Response),
+    /// Guest-requested host call (protocol v2).
+    HostCall(HostCallFrame),
+}
+
+/// Decodes one companion→host frame payload into a [`CompanionFrame`].
+///
+/// # Errors
+///
+/// Returns [`ExtError::Protocol`] when the payload is neither a valid
+/// [`HostCallFrame`] nor a valid [`Response`].
+pub fn decode_companion_frame(payload: &[u8]) -> Result<CompanionFrame, ExtError> {
+    let value: Value = serde_json::from_slice(payload).map_err(|error| {
+        ExtError::Protocol(format!("companion frame is not valid JSON: {error}"))
+    })?;
+    let is_host_call = value
+        .as_object()
+        .is_some_and(|object| object.contains_key("seq") && object.contains_key("method"));
+    if is_host_call {
+        let frame: HostCallFrame = serde_json::from_value(value).map_err(|error| {
+            ExtError::Protocol(format!("host call frame decode failed: {error}"))
+        })?;
+        Ok(CompanionFrame::HostCall(frame))
+    } else {
+        let response: Response = serde_json::from_value(value)
+            .map_err(|error| ExtError::Protocol(format!("response decode failed: {error}")))?;
+        Ok(CompanionFrame::Response(response))
     }
 }
 
@@ -144,6 +305,16 @@ pub fn read_response_std<R: Read>(reader: &mut R) -> Result<Response, ExtError> 
     let payload = read_frame_std(reader)?;
     serde_json::from_slice(&payload)
         .map_err(|error| ExtError::Protocol(format!("response decode failed: {error}")))
+}
+
+/// Reads one length-framed [`HostCallResultFrame`] from a blocking reader
+/// (the companion side of protocol v2).
+pub fn read_host_call_result_frame_std<R: Read>(
+    reader: &mut R,
+) -> Result<HostCallResultFrame, ExtError> {
+    let payload = read_frame_std(reader)?;
+    serde_json::from_slice(&payload)
+        .map_err(|error| ExtError::Protocol(format!("host call result decode failed: {error}")))
 }
 
 /// Writes one length-framed JSON value to an async writer and flushes.
@@ -258,5 +429,51 @@ mod tests {
         );
         let decoded: Response = serde_json::from_str(&payload).expect("decode");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn host_call_frames_round_trip_and_decode_by_shape() {
+        use super::{
+            CompanionFrame, HostCallFrame, HostCallResultFrame, decode_companion_frame,
+            read_host_call_result_frame_std,
+        };
+
+        let call = HostCallFrame::new(
+            11,
+            "dev.example.x",
+            1,
+            "fs.read",
+            json!({"path": "/data/a.txt"}),
+            Some(json!({"cursor": 3})),
+        );
+        let payload = serde_json::to_vec(&call).expect("encode host call");
+        match decode_companion_frame(&payload).expect("decode host call") {
+            CompanionFrame::HostCall(decoded) => assert_eq!(decoded, call),
+            other => panic!("expected HostCall, got {other:?}"),
+        }
+
+        let response = Response::success(11, json!({"done": true}));
+        let payload = serde_json::to_vec(&response).expect("encode response");
+        match decode_companion_frame(&payload).expect("decode response") {
+            CompanionFrame::Response(decoded) => assert_eq!(decoded, response),
+            other => panic!("expected Response, got {other:?}"),
+        }
+
+        // Optional resume_state is omitted on the wire when absent.
+        let bare = HostCallFrame::new(12, "dev.example.x", 2, "log", json!("hi"), None);
+        let text = serde_json::to_string(&bare).expect("encode bare host call");
+        assert!(!text.contains("resume_state"), "wire form: {text}");
+
+        let mut buf: Vec<u8> = Vec::new();
+        write_frame_std(
+            &mut buf,
+            &HostCallResultFrame::failure(11, "no host call handler"),
+        )
+        .expect("write result frame");
+        let decoded =
+            read_host_call_result_frame_std(&mut Cursor::new(buf)).expect("read result frame");
+        assert_eq!(decoded.id, 11);
+        assert!(!decoded.ok);
+        assert_eq!(decoded.error.as_deref(), Some("no host call handler"));
     }
 }

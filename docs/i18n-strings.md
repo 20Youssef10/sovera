@@ -1,0 +1,127 @@
+# GUI i18n string inventory (M6-C)
+
+Source of truth for GUI localisation (ADR-0018 D1C): gettext `.po` catalogues under
+`gui/app/locales/<lang>/LC_MESSAGES/sovera-gui.po`. Every msgid below appears in
+`gui/app/ui/app.slint` as `@tr("…")` (context-free: the build disables Slint's default
+component-name translation context, so catalogues key on msgid alone). English
+catalogue msgid == msgstr == source, so English rendering and existing a11y-tree
+label values are unchanged.
+
+## FREEZE log
+
+- **2026-12-09 — inventory frozen (M6-C initial).** 72 msgids inventoried from
+  `gui/app/ui/app.slint` before conversion (table below), plus frozen Rust-face
+  literal counts (appendix). No new user-visible literal may be added to the GUI
+  Slint tree or the Rust faces without a break-glass entry.
+- **2026-12-09 — Rust-face baseline counts recorded** (appendix), taken after the
+  M6-C Rust edits (`src/i18n.rs` included in the `gui/app/src` count) using
+  `check_string_freeze.py --print-counts`.
+- **Break-glass format** (append-only, newest last):
+
+  ```text
+  ### YYYY-MM-DD — <short title>
+  - File(s): <paths>
+  - String(s): <literal(s) added/changed>
+  - Justification: <why a new hardcoded literal was unavoidable now>
+  - Follow-up: <tracking item to externalise it>
+  ```
+
+## Msgid inventory (frozen 2026-12-09, pre-conversion locations)
+
+| # | msgid | context | location(s) in app.slint |
+|---|---|---|---|
+| 1 | `Toggle Pro mode` | accessible-label, Pro toggle button | 142 |
+| 2 | `Pro on` | Pro toggle state text (active branch) | 152 |
+| 3 | `Pro off` | Pro toggle state text (inactive branch) | 152 |
+| 4 | `Palette` | accessible-label, palette button/dialog/mobile | 178, 647, 1218 |
+| 5 | `Commands  ⌘K` | palette button text (desktop) | 181 |
+| 6 | `Sidebar` | accessible-label, sidebar container | 204 |
+| 7 | `SOVERA` | brand heading + window title (proper noun; translations identical) | 211, 876 |
+| 8 | `QUICK ACCESS` | sidebar section heading | 217 |
+| 9 | `Desktop` | NavButton caption (section id argument stays untranslated) | 221 |
+| 10 | `Downloads` | NavButton caption | 222 |
+| 11 | `Documents` | NavButton caption | 223 |
+| 12 | `Recent` | NavButton caption | 224 |
+| 13 | `BOOKMARKS` | sidebar section heading | 227 |
+| 14 | `Projects` | NavButton caption | 231 |
+| 15 | `Archive` | NavButton caption | 232 |
+| 16 | `MOUNTS` | sidebar section heading | 235 |
+| 17 | `Local disk · connected` | NavButton caption | 239 |
+| 18 | `TAGS` | sidebar section heading | 242 |
+| 19 | `work` | tag NavButton caption (tag proper name; translations identical) | 246 |
+| 20 | `important` | tag NavButton caption (tag proper name; translations identical) | 247 |
+| 21 | `DEVICES` | sidebar section heading | 250 |
+| 22 | `Camera · connected` | NavButton caption | 254 |
+| 23 | `Back` | IconButton hint + mobile accessible-label | 279, 1196 |
+| 24 | `Forward` | IconButton hint | 280 |
+| 25 | `Breadcrumb` | accessible-label, breadcrumb bar | 288, 1236 |
+| 26 | `Search` | accessible-label + mobile placeholder-text | 302, 1356, 1358 |
+| 27 | `Search  ⌘K` | desktop placeholder-text | 304 |
+| 28 | `Help` | IconButton hint + help dialog accessible-label | 312, 1015 |
+| 29 | `Name` | file-list column header | 322, 331 |
+| 30 | `Modified` | file-list column header | 323, 330 |
+| 31 | `Size` | file-list column header | 324, 329 |
+| 32 | `Kind` | file-list column header | 325, 328 |
+| 33 | `File list` | accessible-label, file list | 409, 1280 |
+| 34 | `↑ Parent` | inspector mirrored-mode label (English branch; Arabic branch kept, see Excluded) | 437 |
+| 35 | `Preview` | inspector a11y-label default + mirrored English branch + mobile accessible-label | 459, 481, 1313 |
+| 36 | `Information` | inspector section heading | 509 |
+| 37 | `Tags` | inspector section heading | 522 |
+| 38 | `Status bar` | accessible-label, status bar | 540, 1369 |
+| 39 | `SOVERA — command palette` | palette dialog heading | 653 |
+| 40 | `Type a command…` | palette placeholder-text | 659 |
+| 41 | `↑↓ navigate  ↵ run  Esc close` | palette key hint line | 676 |
+| 42 | `Extensions` | extensions panel accessible-label + heading | 707, 717 |
+| 43 | `Close extensions` | accessible-label, close button | 732 |
+| 44 | `Close` | extensions close button text | 734 |
+| 45 | `No extensions installed` | extensions panel empty state | 749 |
+| 46 | `Extension {}` | accessible-label concatenation (was "Extension " + ext.name) | 761 |
+| 47 | `Enabled` | extension state text (enabled branch) | 789 |
+| 48 | `Disabled` | extension state text (disabled branch) | 789 |
+| 49 | `Needs regrant` | extension regrant marker text | 796 |
+| 50 | `Disable {}` | accessible-label concatenation (was "Disable " + ext.name) | 811 |
+| 51 | `Disable` | extension disable button text | 813 |
+| 52 | `Enable {}` | accessible-label concatenation (was "Enable " + ext.name) | 833 |
+| 53 | `Enable` | extension enable button text | 835 |
+| 54 | `Remove {}` | accessible-label concatenation (was "Remove " + ext.name) | 855 |
+| 55 | `Remove` | extension remove button text | 857 |
+| 56 | `Ready` | initial status property default (desktop + mobile) | 893, 1137 |
+| 57 | `Select a file to preview` | initial preview-detail property default (desktop + mobile) | 899, 1142 |
+| 58 | `0 items` | initial item-count property default (desktop + mobile) | 900, 1143 |
+| 59 | `Selected: 0 B` | initial selection-size property default (desktop) | 901 |
+| 60 | `Free space: —` | initial free-space property default (desktop + mobile) | 902, 1144 |
+| 61 | `List` | initial view-name property default (desktop) | 903 |
+| 62 | `Inspector RTL` | inspector a11y-label property default | 974 |
+| 63 | `SOVERA — keyboard` | help dialog heading | 1019 |
+| 64 | `h parent   j next row   k previous row   l / ↵ open` | help dialog shortcut line | 1020 |
+| 65 | `F8 Pro mode   F7 cycle pane   ⌘K / Ctrl-P palette   Esc close` | help dialog shortcut line | 1021 |
+| 66 | `Click to dismiss` | help dialog hint | 1022 |
+| 67 | `File {}` | accessible-label concatenation (was "File " + root.item.name) | 1068 |
+| 68 | `Mobile header` | accessible-label, mobile header | 1185 |
+| 69 | `Commands` | mobile palette button text | 1220 |
+| 70 | `Tabs` | accessible-label, mobile tab bar | 1252 |
+| 71 | `Tab {}` | accessible-label concatenation (was "Tab " + tab) | 1257 |
+| 72 | `Open inspector` | accessible-label, mobile inspector button | 1343 |
+
+## Excluded (not msgids, with reasons)
+
+- Theme identifiers `sovera.light` / `sovera.dark` / `sovera.high-contrast` — data identifiers compared in expressions.
+- Font family names `Inter`, `JetBrains Mono`; import path `std-widgets.slint` — resource/proper names.
+- Glyph-only icon strings (`⌘`, `▣`, `↓`, `▤`, `◷`, `★`, `◆`, `●`, `#`, `◎`, `←`, `→`, `i`) — symbols, not prose.
+- Format-only separators: `"✓ "` marked prefix, `" · "` / `"  ·  "` join separators — punctuation around data values.
+- Data defaults: `/` paths, pane `"1"`, empty strings — identifiers, not prose.
+- Callback/action identifiers passed to Rust (`ext-enable:`, `toggle-pro`, `palette:`, `toggle-mark:`, key comparisons `k/p/h/j/l`, …) — protocol strings, never translated.
+- `section("…")` callback arguments — data identifiers; the matching NavButton `caption:` literals *are* msgids above.
+- Arabic mirrored-mode branches `"↑ الأصل"`, `"معاينة"` — pre-existing Arabic renderings kept verbatim; their English branches are the msgids `↑ Parent` / `Preview`. Replace with an `ar` catalogue when that locale lands.
+
+## Appendix: frozen Rust-face literal counts
+
+Baseline for `packaging/i18n/check_string_freeze.py` (count = string-literal occurrences
+in `.rs` files under each directory, same counting rule as the script). The script
+fails if a count *increases* without a break-glass entry above.
+
+| directory | frozen literal count |
+|---|---|
+| crates/sovera-term/src | 813 |
+| crates/sovera-tui/src | 222 |
+| gui/app/src | 279 |

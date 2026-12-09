@@ -1,0 +1,5 @@
+Codename: bookworm
+Architectures: amd64 arm64
+Components: main
+Description: SOVERA apt repository
+SignWith: 1C23EA459E6BE0EDD6E862D221340396B1D04F73

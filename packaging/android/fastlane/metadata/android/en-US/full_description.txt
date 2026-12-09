@@ -1,0 +1,11 @@
+SOVERA is an accessible, keyboard-first file manager with terminal,
+TUI and desktop faces, built on a shared virtual-filesystem core.
+
+On Android it browses Storage Access Framework (SAF) locations with
+full TalkBack labelling, insets and gesture support. Files stay on
+your device: there is no account, no tracking, and no Play Services
+dependency. Extensions are capability-gated (per-extension grants,
+audit-logged) and run in a sandboxed Lua runtime or an isolated
+WebAssembly companion process.
+
+Free software under the GPL-3.0-or-later.

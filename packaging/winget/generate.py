@@ -46,7 +46,9 @@ SHORT_DESCRIPTION = (
 )
 HOMEPAGE = "https://github.com/20Youssef10/sovera"
 INSTALLER_TYPE = "nsis"
-SCOPE = "machine"
+# The NSIS installer is per-user (RequestExecutionLevel user, $LOCALAPPDATA),
+# so the winget scope must be "user", not the default machine scope.
+SCOPE = "user"
 
 SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 NUMERIC_VERSION_RE = re.compile(r"\A\d+(\.\d+)+\Z")

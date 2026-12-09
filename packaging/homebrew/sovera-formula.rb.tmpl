@@ -1,0 +1,33 @@
+# frozen_string_literal: true
+
+# SOVERA — Homebrew formula TEMPLATE (source build). Not loadable as-is.
+#
+# Rendered by packaging/homebrew/render.py into the project tap
+# (`sovera/tap`) alongside the GUI cask (sovera.rb.tmpl). Placeholders:
+#
+#   __VERSION__   release version without the leading "v"  (e.g. 0.1.0)
+#   __SHA256__    SHA-256 of the source tarball below, 64 hex chars
+#   __URL__       https:// GitHub Releases URL of that source tarball
+#
+# The digest is a release output, never recomputed locally.
+
+class Sovera < Formula
+  desc "Accessible, keyboard-first file manager with CLI, TUI and desktop faces"
+  homepage "https://github.com/20Youssef10/sovera"
+  version "__VERSION__"
+  url "__URL__"
+  sha256 "__SHA256__"
+  license "GPL-3.0-or-later"
+
+  depends_on "rust" => :build
+
+  def install
+    system "cargo", "build", "--release", "--locked", "--offline", "-p", "sovera-term", "-p", "sovera-extwasm"
+    bin.install "target/release/sovera"
+    bin.install "target/release/sovera-extwasm"
+  end
+
+  test do
+    assert_match "sovera", shell_output("#{bin}/sovera --help")
+  end
+end

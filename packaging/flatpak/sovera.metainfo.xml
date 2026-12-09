@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>com.exapps.sovera</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>SOVERA</name>
+  <summary>Accessible, keyboard-first file manager</summary>
+  <description>
+    <p>
+      SOVERA is a file manager with terminal CLI, TUI and desktop faces,
+      built on a shared virtual-filesystem core with a sandboxed
+      extension host (Lua and WebAssembly extensions, capability-gated
+      and audit-logged).
+    </p>
+  </description>
+  <launchable type="desktop-id">sovera.desktop</launchable>
+  <provides>
+    <binary>sovera</binary>
+    <binary>sovera-extwasm</binary>
+  </provides>
+  <url type="homepage">https://github.com/20Youssef10/sovera</url>
+  <url type="bugtracker">https://github.com/20Youssef10/sovera/issues</url>
+  <developer>
+    <name>SOVERA contributors</name>
+  </developer>
+  <releases>
+    <!-- Filled at release-prepare time (version + date + notes URL). -->
+    <release version="__VERSION__" date="__DATE__">
+      <url type="details">https://github.com/20Youssef10/sovera/releases/tag/v__VERSION__</url>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

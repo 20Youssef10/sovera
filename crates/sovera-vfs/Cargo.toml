@@ -26,3 +26,7 @@ trash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# M6 P-L1 budget test: `MemoryVfs` lives in sovera-testkit, which depends on
+# this crate normally; the dev-dependency cycle is the standard Cargo
+# pattern for testing a crate with its own test fixtures.
+sovera-testkit = { path = "../sovera-testkit" }

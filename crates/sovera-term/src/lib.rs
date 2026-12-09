@@ -29,8 +29,8 @@ pub use archive::{run_archive_extract, run_archive_list};
 pub use ext::{
     DoctorReport, doctor_report, open_default_manager, open_manager_at, run_doctor,
     run_ext_disable, run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry,
-    run_ext_list, run_ext_registry_verify, run_ext_registry_verify_with_pubkey, run_ext_remove,
-    run_ext_update, tui_snapshot,
+    run_ext_list, run_ext_registry_install, run_ext_registry_verify,
+    run_ext_registry_verify_with_pubkey, run_ext_remove, run_ext_update, tui_snapshot,
 };
 pub use sovera_ext::{ExtStatus, ExtensionHooks, ExtensionManager};
 

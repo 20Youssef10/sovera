@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+mod i18n;
 mod preview;
 mod state;
 
@@ -21,6 +22,7 @@ use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_I
 use sovera_theme::ThemeTokens;
 use thiserror::Error;
 
+pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale};
 pub use preview::theme_tokens;
 pub use state::{ExtCommand, ExtView, GuiApp};
 
@@ -282,6 +284,13 @@ pub fn apply_snapshot(ui: &AppWindow, snap: &GuiSnapshot) -> Result<(), GuiError
 /// terminal takeover: this is a native window, not a TUI.
 pub fn run_gui() -> Result<(), GuiError> {
     let ui = create_ui()?;
+    // Localisation (ADR-0018 D1C): select the bundled catalogue for the
+    // resolved locale now that the first component exists (Slint requires
+    // this ordering in bundled mode). Failure is logged, never fatal:
+    // English msgids remain in effect.
+    if let Err(error) = i18n::apply_locale(&i18n::resolve_locale()) {
+        eprintln!("sovera-gui: locale selection failed ({error}); continuing in English");
+    }
     let controller = Arc::new(Mutex::new(GuiApp::new()?));
     // Desktop-only (ADR-0017 D5): seed the extensions mirror from the
     // manager before the first frame. `None` (store unavailable) simply

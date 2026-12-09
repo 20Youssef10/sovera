@@ -26,8 +26,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use sovera_term::{
     CliError, run_archive_extract, run_archive_list, run_cp, run_doctor, run_du, run_ext_disable,
     run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry, run_ext_list,
-    run_ext_registry_verify, run_ext_remove, run_ext_update, run_find, run_grep, run_hash, run_ls,
-    run_mkdir, run_mv, run_rename, run_rm, run_stat, run_tree, run_verify,
+    run_ext_registry_install, run_ext_registry_verify, run_ext_remove, run_ext_update, run_find,
+    run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename, run_rm, run_stat, run_tree,
+    run_verify,
 };
 use sovera_tui::{TuiError, TuiOutcome};
 use sovera_vfs::VfsPath;
@@ -448,6 +449,31 @@ enum RegistryAction {
         #[arg(long)]
         json: bool,
     },
+
+    /// Fetch a signed index and install one entry from it.
+    ///
+    /// The index is fetched over https (cleartext http is refused),
+    /// verified against the pinned pubkey and cached. Without
+    /// `--yes-grant-all` it only prints the entry's capabilities and
+    /// installs nothing; with it, the package is installed, its scoped
+    /// capabilities are granted, and it is enabled — mirroring
+    /// `ext install`. For a local signed-index file, use
+    /// `ext install-registry` instead.
+    Install {
+        /// Registry index URL (https://…).
+        index_url: String,
+
+        /// Registry entry id to install.
+        id: String,
+
+        /// Grant the manifest capabilities and enable the extension.
+        #[arg(long)]
+        yes_grant_all: bool,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Archive subcommands (`sovera archive ...`).
@@ -582,6 +608,17 @@ async fn main() -> ExitCode {
             } => emit(run_ext_update(&path, dry_run, yes_grant_all, json)),
             ExtAction::Registry { action } => match action {
                 RegistryAction::Verify { file, json } => emit(run_ext_registry_verify(&file, json)),
+                RegistryAction::Install {
+                    index_url,
+                    id,
+                    yes_grant_all,
+                    json,
+                } => emit(run_ext_registry_install(
+                    &index_url,
+                    &id,
+                    yes_grant_all,
+                    json,
+                )),
             },
             ExtAction::InstallRegistry {
                 index,

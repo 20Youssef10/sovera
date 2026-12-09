@@ -1,0 +1,13 @@
+# IzzyOnDroid submission metadata (minimal valid shape).
+# Submission itself is a manual M7 step: it needs published GitHub
+# Release APK URLs (prepare-only until then) — see packaging/README.md.
+AuthorName: SOVERA contributors
+AuthorEmail: ""
+AuthorWebSite: https://github.com/20Youssef10/sovera
+SourceCode: https://github.com/20Youssef10/sovera
+IssueTracker: https://github.com/20Youssef10/sovera/issues
+License: GPL-3.0-or-later
+AntiFeatures: []
+Categories:
+  - System
+  - Theming

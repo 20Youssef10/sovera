@@ -1,0 +1,42 @@
+# SOVERA Flatpak manifest (prepare-only; submission is a manual M7 step).
+# App ID matches the Android applicationId (com.exapps.sovera).
+# v1 ships the CLI + extension companion; the Slint GUI needs display/portal
+# work and is intentionally not in the sandbox yet (see finish-args notes).
+app-id: com.exapps.sovera
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: sovera
+rename-desktop-file: sovera.desktop
+rename-icon: sovera
+rename-appdata-file: sovera.metainfo.xml
+
+finish-args:
+  # User files are the product: a file manager needs home access.
+  - --filesystem=home
+  # Extensions may fetch registry metadata (ADR-0017, https-enforced).
+  - --share=network
+  # Clipboard/terminal integration for the CLI face.
+  - --socket=session-bus
+
+modules:
+  - name: sovera
+    buildsystem: simple
+    build-commands:
+      - mkdir -p .cargo && printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml
+      - cargo build --release --offline --locked -p sovera-term -p sovera-extwasm
+      - install -Dm755 target/release/sovera /app/bin/sovera
+      - install -Dm755 target/release/sovera-extwasm /app/bin/sovera-extwasm
+      - install -Dm644 packaging/flatpak/sovera.desktop /app/share/applications/sovera.desktop
+      - install -Dm644 packaging/flatpak/sovera.metainfo.xml /app/share/metainfo/sovera.metainfo.xml
+    sources:
+      # Source tarball of the release tag + vendored crates (vendor.sh
+      # output). URL/SHA-256 are filled in at release-prepare time;
+      # placeholders below are never valid for a submission build.
+      - type: archive
+        url: https://github.com/20Youssef10/sovera/archive/refs/tags/v__VERSION__.tar.gz
+        sha256: __SOURCE_SHA256__
+      # vendor.sh output: cargo vendor tree under a top-level vendor/ dir.
+      - type: archive
+        url: https://github.com/20Youssef10/sovera/releases/download/v__VERSION__/sovera-vendor-__VERSION__.tar.gz
+        sha256: __VENDOR_SHA256__

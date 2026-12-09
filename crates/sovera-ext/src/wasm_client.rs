@@ -21,11 +21,24 @@
 //!
 //! Calls are serialised through one mutex: the pipe protocol is
 //! strictly request/response.
+//!
+//! Protocol v2 (ADR-0018 D2): while awaiting an invoke response the
+//! client also reads [`HostCallFrame`](crate::protocol::HostCallFrame)s
+//! from the companion. Each is validated (strictly increasing `seq` ≤ 8,
+//! `resume_state` ≤ 256 KiB, `ext_id` matching the invoke), dispatched
+//! through the [`HostCallHandler`] given to
+//! [`WasmClient::with_handler`] — the capability gateway in production —
+//! and answered with a
+//! [`HostCallResultFrame`](crate::protocol::HostCallResultFrame) before
+//! the loop resumes waiting for the final [`Response`](crate::protocol::Response).
+//! Clients built with [`WasmClient::new`] have no handler and deny every
+//! host call (`"no host call handler"`). One overall
+//! [`CALL_TIMEOUT`] spans all rounds; expiry kills the child as before.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -33,7 +46,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::manager::ExtError;
-use crate::protocol::{Request, Response};
+use crate::protocol::{
+    CompanionFrame, HostCallResultFrame, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES, Request,
+    decode_companion_frame,
+};
 
 /// Hard deadline for one companion call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,30 +71,73 @@ enum ExchangeOutcome {
     TimedOut,
 }
 
+/// Authority for guest→host callbacks (protocol v2, ADR-0018 D2).
+///
+/// Implementations receive a validated host call from a guest running in
+/// the companion and answer with a JSON result or an [`ExtError`] (which
+/// the client returns to the guest inside its resume payload, never as an
+/// invoke failure). The production implementation is
+/// [`CapabilityGateway`](crate::gateway::CapabilityGateway); it enforces
+/// enabled → manifest scope → per-extension grant before touching any
+/// backend.
+pub trait HostCallHandler: Send + Sync {
+    /// Handles one host call (`fs.list`, `net.fetch`, …) on behalf of
+    /// extension `ext_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::HostCallDenied`] for methods outside the
+    /// whitelist and [`ExtError::NotGranted`] when authority is missing;
+    /// other errors surface to the guest as its callback error.
+    fn dispatch(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, ExtError>;
+}
+
 /// Lazy, single-instance client for the `sovera-extwasm` companion.
 ///
 /// Share behind an `Arc` and call concurrently; calls serialise
 /// internally on the companion pipe.
 pub struct WasmClient {
     companion_path: PathBuf,
+    handler: Option<Arc<dyn HostCallHandler>>,
     session: Mutex<Option<CompanionSession>>,
     next_id: AtomicU64,
     last_used: StdMutex<Instant>,
 }
 
 impl WasmClient {
-    /// Creates a client using [`default_companion_path`].
+    /// Creates a client using [`default_companion_path`], with no host-call
+    /// handler: every protocol-v2 guest→host call is denied
+    /// (`"no host call handler"`), exactly like a v1-only host.
     pub fn new() -> Self {
         Self::with_companion_path(default_companion_path())
     }
 
-    /// Creates a client talking to the companion binary at `path`.
+    /// Creates a client talking to the companion binary at `path`, with no
+    /// host-call handler (deny-all, see [`WasmClient::new`]).
     pub fn with_companion_path(companion_path: PathBuf) -> Self {
         Self {
             companion_path,
+            handler: None,
             session: Mutex::new(None),
             next_id: AtomicU64::new(1),
             last_used: StdMutex::new(Instant::now()),
+        }
+    }
+
+    /// Creates a client talking to the companion binary at `path` whose
+    /// guest→host callbacks are dispatched through `handler` (protocol
+    /// v2). Production faces pass their
+    /// [`CapabilityGateway`](crate::gateway::CapabilityGateway) here (after
+    /// `set_mounts`); tests may pass a fake.
+    pub fn with_handler(companion_path: PathBuf, handler: Arc<dyn HostCallHandler>) -> Self {
+        Self {
+            handler: Some(handler),
+            ..Self::with_companion_path(companion_path)
         }
     }
 
@@ -141,26 +200,103 @@ impl WasmClient {
             *slot = Some(self.spawn_session()?);
         }
 
+        let expected_ext = params
+            .get("ext_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let request = Request::new(id, method.to_owned(), params);
         let outcome = {
             let session = slot.as_mut().expect("session just ensured");
             let exchange = async {
                 crate::protocol::write_frame(&mut session.stdin, &request).await?;
-                let response: Response =
-                    crate::protocol::read_response(&mut session.stdout).await?;
-                if response.id != id {
-                    return Err(ExtError::Protocol(format!(
-                        "companion response id {} != request id {id}",
-                        response.id
-                    )));
-                }
-                if response.ok {
-                    Ok(response.result.unwrap_or(Value::Null))
-                } else {
-                    Err(ExtError::Protocol(format!(
-                        "companion error: {}",
-                        response.error.unwrap_or_else(|| "unknown error".to_owned())
-                    )))
+                // Protocol v2 loop: read frames until the final Response,
+                // answering HostCallFrames in between. One overall
+                // CALL_TIMEOUT (applied by the caller) spans all rounds.
+                let mut last_seq: u64 = 0;
+                loop {
+                    let payload = crate::protocol::read_frame(&mut session.stdout).await?;
+                    match decode_companion_frame(&payload)? {
+                        CompanionFrame::Response(response) => {
+                            if response.id != id {
+                                return Err(ExtError::Protocol(format!(
+                                    "companion response id {} != request id {id}",
+                                    response.id
+                                )));
+                            }
+                            if response.ok {
+                                return Ok(response.result.unwrap_or(Value::Null));
+                            }
+                            return Err(ExtError::Protocol(format!(
+                                "companion error: {}",
+                                response.error.unwrap_or_else(|| "unknown error".to_owned())
+                            )));
+                        }
+                        CompanionFrame::HostCall(call) => {
+                            if call.id != id {
+                                return Err(ExtError::Protocol(format!(
+                                    "companion host call id {} != request id {id}",
+                                    call.id
+                                )));
+                            }
+                            if let Some(expected) = &expected_ext
+                                && call.ext_id != *expected
+                            {
+                                return Err(ExtError::Protocol(format!(
+                                    "protocol: host call ext_id '{}' != invoke ext_id '{expected}'",
+                                    call.ext_id
+                                )));
+                            }
+                            if call.seq == 0 || call.seq > MAX_HOST_CALLS || call.seq <= last_seq {
+                                return Err(ExtError::Protocol(format!(
+                                    "protocol: invalid host call seq {} (previous {last_seq}, max {MAX_HOST_CALLS})",
+                                    call.seq
+                                )));
+                            }
+                            last_seq = call.seq;
+                            if let Some(state) = &call.resume_state {
+                                let len = serde_json::to_vec(state)
+                                    .map(|bytes| bytes.len())
+                                    .unwrap_or(usize::MAX);
+                                if len > MAX_RESUME_STATE_BYTES {
+                                    return Err(ExtError::Protocol(format!(
+                                        "protocol: resume_state of {len} bytes exceeds the {MAX_RESUME_STATE_BYTES} byte limit"
+                                    )));
+                                }
+                            }
+                            // Dispatch on a blocking thread: handlers do
+                            // filesystem/network work and must not stall
+                            // the reactor (and their internal block_on
+                            // must not run inside a runtime context).
+                            let reply = match &self.handler {
+                                None => {
+                                    HostCallResultFrame::failure(call.id, "no host call handler")
+                                }
+                                Some(handler) => {
+                                    let handler = Arc::clone(handler);
+                                    let ext_id = call.ext_id.clone();
+                                    let method = call.method.clone();
+                                    let params = call.params.clone();
+                                    let dispatched = tokio::task::spawn_blocking(move || {
+                                        handler.dispatch(&ext_id, &method, &params)
+                                    })
+                                    .await;
+                                    match dispatched {
+                                        Ok(Ok(value)) => {
+                                            HostCallResultFrame::success(call.id, value)
+                                        }
+                                        Ok(Err(error)) => {
+                                            HostCallResultFrame::failure(call.id, error.to_string())
+                                        }
+                                        Err(join) => HostCallResultFrame::failure(
+                                            call.id,
+                                            format!("host call handler failed: {join}"),
+                                        ),
+                                    }
+                                }
+                            };
+                            crate::protocol::write_frame(&mut session.stdin, &reply).await?;
+                        }
+                    }
                 }
             };
             match tokio::time::timeout(CALL_TIMEOUT, exchange).await {
@@ -304,6 +440,37 @@ mod tests {
             }
             other => panic!("expected CompanionUnavailable, got {other:?}"),
         }
+    }
+
+    /// Handler double: records calls and always denies, like a gateway
+    /// with no grants would for an undeclared method.
+    struct DenyAllHandler(std::sync::Mutex<Vec<String>>);
+
+    impl crate::wasm_client::HostCallHandler for DenyAllHandler {
+        fn dispatch(
+            &self,
+            ext_id: &str,
+            method: &str,
+            _params: &serde_json::Value,
+        ) -> Result<serde_json::Value, ExtError> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("{ext_id} {method}"));
+            Err(ExtError::HostCallDenied(format!(
+                "unknown host call method '{method}'"
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn with_handler_keeps_path_and_missing_companion_is_unavailable() {
+        let missing = std::env::temp_dir().join("sovera-definitely-absent-extwasm-handler");
+        let handler = std::sync::Arc::new(DenyAllHandler(std::sync::Mutex::new(Vec::new())));
+        let client = WasmClient::with_handler(missing.clone(), handler);
+        assert_eq!(client.companion_path(), missing.as_path());
+        let result = client.call(json!({"ext_id": "dev.example.x"})).await;
+        assert!(matches!(result, Err(ExtError::CompanionUnavailable(_))));
     }
 
     #[test]

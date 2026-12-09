@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+#
+# SOVERA GUI strings (es), msgid == English source (ADR-0018 D1C).
+msgid ""
+msgstr ""
+"Project-Id-Version: sovera-gui 0.0.0\n"
+"Language: es\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Toggle Pro mode"
+msgstr "Alternar modo Pro"
+
+msgid "Pro on"
+msgstr "Pro activado"
+
+msgid "Pro off"
+msgstr "Pro desactivado"
+
+msgid "Palette"
+msgstr "Paleta"
+
+msgid "Commands  ⌘K"
+msgstr "Comandos  ⌘K"
+
+msgid "Sidebar"
+msgstr "Barra lateral"
+
+msgid "SOVERA"
+msgstr "SOVERA"
+
+msgid "QUICK ACCESS"
+msgstr "ACCESO RÁPIDO"
+
+msgid "Desktop"
+msgstr "Escritorio"
+
+msgid "Downloads"
+msgstr "Descargas"
+
+msgid "Documents"
+msgstr "Documentos"
+
+msgid "Recent"
+msgstr "Recientes"
+
+msgid "BOOKMARKS"
+msgstr "MARCADORES"
+
+msgid "Projects"
+msgstr "Proyectos"
+
+msgid "Archive"
+msgstr "Archivo"
+
+msgid "MOUNTS"
+msgstr "MONTAJES"
+
+msgid "Local disk · connected"
+msgstr "Disco local · conectado"
+
+msgid "TAGS"
+msgstr "ETIQUETAS"
+
+msgid "work"
+msgstr "work"
+
+msgid "important"
+msgstr "important"
+
+msgid "DEVICES"
+msgstr "DISPOSITIVOS"
+
+msgid "Camera · connected"
+msgstr "Cámara · conectada"
+
+msgid "Back"
+msgstr "Atrás"
+
+msgid "Forward"
+msgstr "Adelante"
+
+msgid "Breadcrumb"
+msgstr "Ruta de navegación"
+
+msgid "Search"
+msgstr "Buscar"
+
+msgid "Search  ⌘K"
+msgstr "Buscar  ⌘K"
+
+msgid "Help"
+msgstr "Ayuda"
+
+msgid "Name"
+msgstr "Nombre"
+
+msgid "Modified"
+msgstr "Modificado"
+
+msgid "Size"
+msgstr "Tamaño"
+
+msgid "Kind"
+msgstr "Tipo"
+
+msgid "File list"
+msgstr "Lista de archivos"
+
+msgid "↑ Parent"
+msgstr "↑ Superior"
+
+msgid "Preview"
+msgstr "Vista previa"
+
+msgid "Information"
+msgstr "Información"
+
+msgid "Tags"
+msgstr "Etiquetas"
+
+msgid "Status bar"
+msgstr "Barra de estado"
+
+msgid "SOVERA — command palette"
+msgstr "SOVERA — paleta de comandos"
+
+msgid "Type a command…"
+msgstr "Escribe un comando…"
+
+msgid "↑↓ navigate  ↵ run  Esc close"
+msgstr "↑↓ navegar  ↵ ejecutar  Esc cerrar"
+
+msgid "Extensions"
+msgstr "Extensiones"
+
+msgid "Close extensions"
+msgstr "Cerrar extensiones"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "No extensions installed"
+msgstr "No hay extensiones instaladas"
+
+msgid "Extension {}"
+msgstr "Extensión {}"
+
+msgid "Enabled"
+msgstr "Activada"
+
+msgid "Disabled"
+msgstr "Desactivada"
+
+msgid "Needs regrant"
+msgstr "Requiere nueva autorización"
+
+msgid "Disable {}"
+msgstr "Desactivar {}"
+
+msgid "Disable"
+msgstr "Desactivar"
+
+msgid "Enable {}"
+msgstr "Activar {}"
+
+msgid "Enable"
+msgstr "Activar"
+
+msgid "Remove {}"
+msgstr "Eliminar {}"
+
+msgid "Remove"
+msgstr "Eliminar"
+
+msgid "Ready"
+msgstr "Listo"
+
+msgid "Select a file to preview"
+msgstr "Selecciona un archivo para previsualizar"
+
+msgid "0 items"
+msgstr "0 elementos"
+
+msgid "Selected: 0 B"
+msgstr "Seleccionado: 0 B"
+
+msgid "Free space: —"
+msgstr "Espacio libre: —"
+
+msgid "List"
+msgstr "Lista"
+
+msgid "Inspector RTL"
+msgstr "Inspector RTL"
+
+msgid "SOVERA — keyboard"
+msgstr "SOVERA — teclado"
+
+msgid "h parent   j next row   k previous row   l / ↵ open"
+msgstr "h superior   j fila siguiente   k fila anterior   l / ↵ abrir"
+
+msgid "F8 Pro mode   F7 cycle pane   ⌘K / Ctrl-P palette   Esc close"
+msgstr "F8 modo Pro   F7 cambiar panel   ⌘K / Ctrl-P paleta   Esc cerrar"
+
+msgid "Click to dismiss"
+msgstr "Haz clic para cerrar"
+
+msgid "File {}"
+msgstr "Archivo {}"
+
+msgid "Mobile header"
+msgstr "Encabezado móvil"
+
+msgid "Commands"
+msgstr "Comandos"
+
+msgid "Tabs"
+msgstr "Pestañas"
+
+msgid "Tab {}"
+msgstr "Pestaña {}"
+
+msgid "Open inspector"
+msgstr "Abrir el inspector"

@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 SOVERA contributors
+#
+# SOVERA GUI strings (zh-CN), msgid == English source (ADR-0018 D1C).
+msgid ""
+msgstr ""
+"Project-Id-Version: sovera-gui 0.0.0\n"
+"Language: zh-CN\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Toggle Pro mode"
+msgstr "切换专业模式"
+
+msgid "Pro on"
+msgstr "专业模式开"
+
+msgid "Pro off"
+msgstr "专业模式关"
+
+msgid "Palette"
+msgstr "命令面板"
+
+msgid "Commands  ⌘K"
+msgstr "命令  ⌘K"
+
+msgid "Sidebar"
+msgstr "侧边栏"
+
+msgid "SOVERA"
+msgstr "SOVERA"
+
+msgid "QUICK ACCESS"
+msgstr "快速访问"
+
+msgid "Desktop"
+msgstr "桌面"
+
+msgid "Downloads"
+msgstr "下载"
+
+msgid "Documents"
+msgstr "文档"
+
+msgid "Recent"
+msgstr "最近"
+
+msgid "BOOKMARKS"
+msgstr "书签"
+
+msgid "Projects"
+msgstr "项目"
+
+msgid "Archive"
+msgstr "归档"
+
+msgid "MOUNTS"
+msgstr "挂载"
+
+msgid "Local disk · connected"
+msgstr "本地磁盘 · 已连接"
+
+msgid "TAGS"
+msgstr "标签"
+
+msgid "work"
+msgstr "work"
+
+msgid "important"
+msgstr "important"
+
+msgid "DEVICES"
+msgstr "设备"
+
+msgid "Camera · connected"
+msgstr "相机 · 已连接"
+
+msgid "Back"
+msgstr "返回"
+
+msgid "Forward"
+msgstr "前进"
+
+msgid "Breadcrumb"
+msgstr "面包屑导航"
+
+msgid "Search"
+msgstr "搜索"
+
+msgid "Search  ⌘K"
+msgstr "搜索  ⌘K"
+
+msgid "Help"
+msgstr "帮助"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Modified"
+msgstr "修改时间"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Kind"
+msgstr "类型"
+
+msgid "File list"
+msgstr "文件列表"
+
+msgid "↑ Parent"
+msgstr "↑ 上级"
+
+msgid "Preview"
+msgstr "预览"
+
+msgid "Information"
+msgstr "信息"
+
+msgid "Tags"
+msgstr "标签"
+
+msgid "Status bar"
+msgstr "状态栏"
+
+msgid "SOVERA — command palette"
+msgstr "SOVERA — 命令面板"
+
+msgid "Type a command…"
+msgstr "输入命令…"
+
+msgid "↑↓ navigate  ↵ run  Esc close"
+msgstr "↑↓ 导航  ↵ 运行  Esc 关闭"
+
+msgid "Extensions"
+msgstr "扩展"
+
+msgid "Close extensions"
+msgstr "关闭扩展"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "No extensions installed"
+msgstr "未安装扩展"
+
+msgid "Extension {}"
+msgstr "扩展 {}"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Needs regrant"
+msgstr "需要重新授权"
+
+msgid "Disable {}"
+msgstr "禁用 {}"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Enable {}"
+msgstr "启用 {}"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Remove {}"
+msgstr "移除 {}"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Select a file to preview"
+msgstr "选择一个文件进行预览"
+
+msgid "0 items"
+msgstr "0 个项目"
+
+msgid "Selected: 0 B"
+msgstr "已选：0 B"
+
+msgid "Free space: —"
+msgstr "剩余空间：—"
+
+msgid "List"
+msgstr "列表"
+
+msgid "Inspector RTL"
+msgstr "检查器 RTL"
+
+msgid "SOVERA — keyboard"
+msgstr "SOVERA — 键盘"
+
+msgid "h parent   j next row   k previous row   l / ↵ open"
+msgstr "h 上级   j 下一行   k 上一行   l / ↵ 打开"
+
+msgid "F8 Pro mode   F7 cycle pane   ⌘K / Ctrl-P palette   Esc close"
+msgstr "F8 专业模式   F7 切换窗格   ⌘K / Ctrl-P 面板   Esc 关闭"
+
+msgid "Click to dismiss"
+msgstr "点击关闭"
+
+msgid "File {}"
+msgstr "文件 {}"
+
+msgid "Mobile header"
+msgstr "移动端标题栏"
+
+msgid "Commands"
+msgstr "命令"
+
+msgid "Tabs"
+msgstr "标签页"
+
+msgid "Tab {}"
+msgstr "标签页 {}"
+
+msgid "Open inspector"
+msgstr "打开检查器"

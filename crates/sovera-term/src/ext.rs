@@ -18,10 +18,16 @@
 //!   (the grant prompt for this non-interactive face; `--yes-grant-all` is
 //!   the scripted consent flag) and enables the extension. `--dry-run`
 //!   copies and grants nothing.
-//! - `install`/`update`/`enable` refuse the not-yet-loadable `js`/`native`
-//!   tiers with B's `TierNotImplemented` message before any state changes
-//!   (B registers such tiers; loading them is refused — see
+//! - `install`/`update`/`enable` refuse the native tier with B's
+//!   `TierNotImplemented` message before any state changes (the JS tier
+//!   loads in this build via sovera-ext's default `js` feature — see
 //!   [`ExtensionManager::check_loadable`]).
+//! - Install-time grants are per-extension subjects (M6): every scoped
+//!   manifest capability is granted via
+//!   [`ExtensionManager::grant_extension`] under the extension's id.
+//! - `ext registry install <index_url> <id>` fetches through
+//!   sovera-ext's registry transport (pinned verification + verified
+//!   cache); see [`run_ext_registry_install`].
 //! - The enabled set itself is session-scoped in B's gateway, so a fresh
 //!   CLI process lists disk-installed extensions as disabled until enabled
 //!   in that process; install/update enable within their own invocation.
@@ -34,11 +40,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_core::{Capability as CoreCapability, GrantStore, Store};
+use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
 use sovera_ext::{
     Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
-    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryEntry, RegistryIndex,
-    install_from_index, parse_manifest, verify_index,
+    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryClient, RegistryEntry,
+    RegistryIndex, UreqTransport, install_from_index, parse_manifest, verify_index,
 };
 
 use crate::{CliError, SCHEMA_VERSION, render_command_json};
@@ -98,27 +104,34 @@ fn core_capability(capability: &ExtCapability) -> Option<(CoreCapability, &str)>
     }
 }
 
-/// Whether any scoped capability in `capabilities` lacks a stored grant.
-fn needs_regrant_for(grants: &GrantStore, capabilities: &[ExtCapability]) -> bool {
+/// Whether any scoped capability in `capabilities` lacks an exact-subject
+/// grant for `ext_id` (a wildcard-only satisfaction still counts as
+/// needing a regrant, mirroring `ExtStatus::needs_regrant`).
+fn needs_regrant_for(grants: &GrantStore, ext_id: &str, capabilities: &[ExtCapability]) -> bool {
+    let exact_rows = grants.list_subject(ext_id).unwrap_or_default();
     capabilities
         .iter()
         .filter_map(core_capability)
-        .any(|(capability, scope)| !grants.check(capability, scope).unwrap_or(false))
+        .any(|(capability, scope)| {
+            !exact_rows
+                .iter()
+                .any(|row| row.capability == capability && scope_matches(&row.scope, scope))
+        })
 }
 
-/// Grants every scoped capability in `manifest`; returns how many grants
-/// were written.
+/// Grants every scoped capability in `manifest` to the extension's own
+/// subject (M6 per-extension grants); returns how many grants were
+/// written. Core-subject rows are never written for extension installs.
 fn grant_manifest(
     manager: &ExtensionManager,
     manifest: &ExtensionManifest,
 ) -> Result<usize, CliError> {
-    let grants = manager.gateway().grants();
     let mut granted = 0;
     for capability in &manifest.capabilities {
-        if let Some((core, scope)) = core_capability(capability) {
-            grants
-                .grant(core, scope)
-                .map_err(|error| CliError::Io(error.to_string()))?;
+        if let Some((_core, scope)) = core_capability(capability) {
+            manager
+                .grant_extension(&manifest.id, capability, scope)
+                .map_err(|error| ext_to_cli(&error))?;
             granted += 1;
         }
     }
@@ -128,9 +141,11 @@ fn grant_manifest(
 /// Maps B's [`ExtError`] onto the stable CLI exit-code table (ADR-0017 D5).
 fn ext_to_cli(error: &ExtError) -> CliError {
     match error {
-        ExtError::NotGranted(_) | ExtError::InvalidSignature(_) | ExtError::HashMismatch(_) => {
-            CliError::PermissionDenied(error.to_string())
-        }
+        ExtError::NotGranted(_)
+        | ExtError::InvalidSignature(_)
+        | ExtError::HashMismatch(_)
+        | ExtError::RegistryInsecureUrl(_)
+        | ExtError::HostCallDenied(_) => CliError::PermissionDenied(error.to_string()),
         ExtError::RegistryUnconfigured => CliError::Backend(error.to_string()),
         ExtError::TierNotImplemented(_)
         | ExtError::Timeout
@@ -260,18 +275,16 @@ fn entry_of(manager: &ExtensionManager, id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Refuses not-yet-loadable tiers with B's stable message, before any state
-/// change. B registers js/native; this face simply will not install or
-/// update to a tier it cannot load.
+/// Refuses the native tier with B's stable message, before any state
+/// change. The JS tier loads in this build (sovera-ext default `js`
+/// feature); native stays a refuse-load stub for GA.
 fn refuse_unavailable_tier(manifest: &ExtensionManifest) -> Result<(), CliError> {
     match manifest.tier {
-        ExtensionTier::Js | ExtensionTier::Native => {
-            Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
-                "extension tier '{}' is not available in this build",
-                tier_label(manifest.tier)
-            ))))
-        }
-        ExtensionTier::Wasm | ExtensionTier::Script => Ok(()),
+        ExtensionTier::Native => Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
+            "extension tier '{}' is not available in this build",
+            tier_label(manifest.tier)
+        )))),
+        ExtensionTier::Wasm | ExtensionTier::Script | ExtensionTier::Js => Ok(()),
     }
 }
 
@@ -492,7 +505,7 @@ fn toggle_with(
 ) -> Result<String, CliError> {
     manager.info(id).map_err(|error| ext_to_cli(&error))?;
     if enable {
-        // Loading-adjacent: refuse js/native tiers here too (exit 5).
+        // Loading-adjacent: refuse unloadable tiers here too (exit 5).
         manager
             .check_loadable(id)
             .map_err(|error| ext_to_cli(&error))?;
@@ -572,7 +585,11 @@ fn update_with(
         let result = ExtUpdateResult {
             id: manifest.id.clone(),
             updated: false,
-            needs_regrant: needs_regrant_for(manager.gateway().grants(), &manifest.capabilities),
+            needs_regrant: needs_regrant_for(
+                manager.gateway().grants(),
+                &manifest.id,
+                &manifest.capabilities,
+            ),
             capabilities,
         };
         return render_update(&result, true, json);
@@ -785,14 +802,11 @@ fn install_registry_with_pubkey(
         .find(|candidate| candidate.id == id)
         .cloned()
         .ok_or_else(|| CliError::NotFound(format!("registry entry '{id}'")))?;
-    match entry.tier {
-        ExtensionTier::Js | ExtensionTier::Native => {
-            return Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
-                "extension tier '{}' is not available in this build",
-                tier_label(entry.tier)
-            ))));
-        }
-        ExtensionTier::Wasm | ExtensionTier::Script => {}
+    if entry.tier == ExtensionTier::Native {
+        return Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
+            "extension tier '{}' is not available in this build",
+            tier_label(entry.tier)
+        ))));
     }
     let capabilities: Vec<String> = entry.capabilities.iter().map(capability_label).collect();
     let root = manager.root().join(&entry.id);
@@ -858,6 +872,91 @@ fn render_registry_install(
         }
         Ok(output)
     }
+}
+
+/// `sovera ext registry install <index_url> <id> [--yes-grant-all]`.
+///
+/// Fetches the signed index through sovera-ext's registry transport
+/// (`ureq`/rustls, pinned verification before parse, verified cache in
+/// `<config-dir>/registry-cache/`), then — mirroring
+/// `ext install-registry` — prints the entry capabilities and installs
+/// nothing without `--yes-grant-all`. With the flag it installs via
+/// [`ExtensionManager::install_from_registry`], grants every scoped
+/// capability to the extension's own subject, and enables it. Cleartext
+/// `http://` index/package URLs are refused (exit 4).
+///
+/// The clap wiring (`RegistryAction::Install`) lives in `main.rs` and is
+/// outside this face module's file surface; this is the command core it
+/// dispatches to.
+pub fn run_ext_registry_install(
+    index_url: &str,
+    id: &str,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    with_default(|manager| {
+        let client = RegistryClient::new(
+            Arc::new(UreqTransport::new()),
+            index_url.to_owned(),
+            config_dir().join("registry-cache"),
+        );
+        registry_install_network_with(manager, &client, id, grant_all, json)
+    })
+}
+
+fn registry_install_network_with(
+    manager: &ExtensionManager,
+    client: &RegistryClient,
+    id: &str,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let (index, _from_cache) = client.fetch_index().map_err(|error| ext_to_cli(&error))?;
+    let entry = index
+        .entries
+        .iter()
+        .find(|candidate| candidate.id == id)
+        .cloned()
+        .ok_or_else(|| CliError::NotFound(format!("registry entry '{id}'")))?;
+    if entry.tier == ExtensionTier::Native {
+        return Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
+            "extension tier '{}' is not available in this build",
+            tier_label(entry.tier)
+        ))));
+    }
+    let capabilities: Vec<String> = entry.capabilities.iter().map(capability_label).collect();
+    let root = manager.root().join(&entry.id);
+    if !grant_all {
+        let result = RegistryInstallResult {
+            id: entry.id.clone(),
+            installed: false,
+            granted: false,
+            enabled: false,
+            root: root.display().to_string(),
+            capabilities,
+        };
+        return render_registry_install(&result, true, json);
+    }
+    let manifest = manager
+        .install_from_registry(client, id)
+        .map_err(|error| ext_to_cli(&error))?;
+    let granted = grant_manifest(manager, &manifest)? > 0;
+    manager
+        .set_enabled(&manifest.id, true)
+        .map_err(|error| ext_to_cli(&error))?;
+    let enabled = manager
+        .info(&manifest.id)
+        .map(|status| status.enabled)
+        .unwrap_or(false);
+    let result = RegistryInstallResult {
+        id: manifest.id.clone(),
+        installed: true,
+        granted,
+        enabled,
+        root: root.display().to_string(),
+        capabilities,
+    };
+    render_registry_install(&result, false, json)
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,8 +1138,19 @@ mod tests {
             manager
                 .gateway()
                 .grants()
+                .check_subject(
+                    "dev.example.tagger",
+                    CoreCapability::FsRead,
+                    &format!("{scope}/a.txt")
+                )
+                .expect("per-extension grant check")
+        );
+        assert!(
+            !manager
+                .gateway()
+                .grants()
                 .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
-                .expect("grant check")
+                .expect("core grant check")
         );
 
         let listed = list_with(&manager, true).expect("list json");
@@ -1118,6 +1228,7 @@ mod tests {
         assert!(status.enabled, "update preserves the enabled state");
         assert!(needs_regrant_for(
             manager.gateway().grants(),
+            "dev.example.tagger",
             &status.capabilities
         ));
 
@@ -1142,7 +1253,7 @@ mod tests {
         assert!(matches!(unsafe_id, CliError::NotFound(_)));
         assert_eq!(unsafe_id.exit_code(), 6);
 
-        for tier in ["native", "js"] {
+        for tier in ["native"] {
             let src = write_source_ext(
                 dir.path(),
                 &format!("src-{tier}"),
@@ -1158,6 +1269,23 @@ mod tests {
             assert_eq!(error.exit_code(), 5);
         }
         assert!(manager.list().is_empty(), "refused tiers are not installed");
+
+        // The JS tier loads in this build (sovera-ext default `js`
+        // feature): installing it succeeds and reports tier `js`.
+        let src_js = write_source_ext(
+            dir.path(),
+            "src-js-ok",
+            "dev.example.js",
+            "0.1.0",
+            "js",
+            "main.js",
+            "",
+        );
+        install_with(&manager, &src_js, false, false, true).expect("js tier installs");
+        let status = manager.info("dev.example.js").expect("js info");
+        assert_eq!(status.tier, ExtensionTier::Js);
+        manager.remove("dev.example.js").expect("remove js");
+        assert!(manager.list().is_empty());
     }
 
     fn registry_key() -> ed25519_dalek::SigningKey {
@@ -1347,6 +1475,116 @@ mod tests {
         .expect_err("http registry url must be refused");
         assert!(matches!(error, CliError::Backend(_)), "{error:?}");
         assert_eq!(error.exit_code(), 5);
+    }
+
+    /// In-memory registry transport serving fixture bytes by URL.
+    struct FakeTransport(std::collections::HashMap<String, Vec<u8>>);
+
+    impl sovera_ext::registry_transport::IndexTransport for FakeTransport {
+        fn get(&self, url: &str, cap: usize) -> Result<Vec<u8>, sovera_ext::ExtError> {
+            self.0
+                .get(url)
+                .filter(|bytes| bytes.len() <= cap)
+                .cloned()
+                .ok_or_else(|| {
+                    sovera_ext::ExtError::Io(format!("fake transport: no fixture for {url}"))
+                })
+        }
+    }
+
+    #[test]
+    fn registry_network_install_via_fake_transport_grants_and_enables() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let (package, sha256) = registry_package_zip(dir.path(), &scope);
+        let package_bytes = std::fs::read(&package).expect("read package zip");
+        let mut entry = registry_entry(&package, &sha256, &scope);
+        entry.url = "https://registry.invalid/pkg.zip".to_owned();
+        let index = RegistryIndex {
+            schema: 1,
+            entries: vec![entry],
+        };
+        let signed_path = signed_registry_file(dir.path(), "index.signed", &index);
+        let signed_bytes = std::fs::read(&signed_path).expect("read signed index");
+        let pubkey = registry_key().verifying_key().to_bytes();
+
+        let mut fixtures = std::collections::HashMap::new();
+        fixtures.insert(
+            "https://registry.invalid/index.signed".to_owned(),
+            signed_bytes,
+        );
+        fixtures.insert("https://registry.invalid/pkg.zip".to_owned(), package_bytes);
+        let client = sovera_ext::registry_transport::RegistryClient::with_pubkey(
+            Arc::new(FakeTransport(fixtures)),
+            "https://registry.invalid/index.signed",
+            dir.path().join("registry-cache"),
+            pubkey,
+        );
+        let manager = test_manager(&dir.path().join("extensions"));
+
+        // Unknown id: not found (exit 6) before any grant question.
+        let missing = super::registry_install_network_with(
+            &manager,
+            &client,
+            "dev.example.absent",
+            true,
+            true,
+        )
+        .expect_err("unknown registry entry");
+        assert!(matches!(missing, CliError::NotFound(_)), "{missing:?}");
+        assert_eq!(missing.exit_code(), 6);
+
+        // Without the flag: capabilities printed, nothing installed.
+        let preview = super::registry_install_network_with(
+            &manager,
+            &client,
+            "dev.example.regged",
+            false,
+            true,
+        )
+        .expect("dry network registry install");
+        let document: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
+        assert_eq!(document["dry_run"], true);
+        assert_eq!(document["result"]["installed"], false);
+        assert!(
+            manager.list().is_empty(),
+            "nothing installed without the flag"
+        );
+
+        // With the flag: fetched, hash-verified, installed, granted, enabled.
+        let installed = super::registry_install_network_with(
+            &manager,
+            &client,
+            "dev.example.regged",
+            true,
+            true,
+        )
+        .expect("network registry install");
+        let document: serde_json::Value = serde_json::from_str(&installed).expect("valid JSON");
+        assert_eq!(document["result"]["installed"], true);
+        assert_eq!(document["result"]["granted"], true);
+        assert_eq!(document["result"]["enabled"], true);
+        let status = manager.info("dev.example.regged").expect("status");
+        assert!(status.enabled && !status.needs_regrant);
+
+        // Cleartext index URL: refused by the client's https gate
+        // (RegistryInsecureUrl -> exit 4 in ext_to_cli).
+        let insecure = sovera_ext::registry_transport::RegistryClient::with_pubkey(
+            Arc::new(FakeTransport(std::collections::HashMap::new())),
+            "http://registry.invalid/index.signed",
+            dir.path().join("registry-cache"),
+            pubkey,
+        );
+        let error = super::registry_install_network_with(
+            &manager,
+            &insecure,
+            "dev.example.regged",
+            true,
+            true,
+        )
+        .expect_err("http index url must be refused");
+        assert!(matches!(error, CliError::PermissionDenied(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 4);
     }
 
     #[cfg(unix)]

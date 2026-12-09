@@ -1,0 +1,3 @@
+Placeholder changelog for versionCode 1. At release-prepare time the
+release workflow harvests fastlane metadata from the tag and writes
+changelogs/<versionCode>.txt per APK; this file is replaced then.

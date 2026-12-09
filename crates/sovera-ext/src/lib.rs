@@ -9,38 +9,61 @@
 //! with the default `lua` feature) runs sandboxed Lua scripts through
 //! it, [`WasmClient`] talks to the out-of-process `sovera-extwasm`
 //! companion over the length-framed [`protocol`], and
-//! [`ExtensionManager`] owns the installed-extension lifecycle. JS and
-//! native tiers parse and register but refuse to load in this build
+//! [`ExtensionManager`] owns the installed-extension lifecycle. The JS
+//! tier loads in-process behind the `js` feature (M6); the native tier
+//! still parses and registers but refuses to load in this build
 //! (see [`ExtensionManager::check_loadable`]).
 //!
 //! # Features
 //!
 //! - `lua` (**default-on**): the sandboxed Lua host (`LuaHost` module).
-//!   Faces (CLI/TUI/GUI) should use the default features.
-//! - `--no-default-features`: everything except the Lua host, and no
-//!   `mlua` dependency at all. The `sovera-extwasm` companion uses
-//!   `default-features = false` so Lua never links into the companion
-//!   binary (ADR-0012); the GUI also builds it that way today.
+//! - `js` (**default-on**): the in-process QuickJS host (`JsHost`
+//!   module, `rquickjs`).
+//! - `registry-http` (**default-on**): the live registry transport
+//!   (`UreqTransport`, `ureq` with rustls) behind
+//!   [`registry_transport::RegistryClient`].
+//!
+//! Faces (CLI/TUI) should use the default features. With
+//! `--no-default-features` none of `mlua`/`rquickjs`/`ureq` link at all:
+//! the `sovera-extwasm` companion uses `default-features = false` so no
+//! script host ever links into the companion binary (ADR-0012), and the
+//! GUI builds it that way too — the JS tier then returns the stable
+//! `TierNotImplemented` from `check_loadable`.
+//!
+//! M6 also adds per-extension grant subjects (the gateway checks
+//! `subject = ext_id`, then `'*'`) and protocol-v2 guest→host callbacks
+//! (see [`protocol`] and [`WasmClient::with_handler`]).
 
 #![forbid(unsafe_code)]
 
 pub mod gateway;
+#[cfg(feature = "js")]
+pub mod js;
 #[cfg(feature = "lua")]
 pub mod lua;
 pub mod manager;
 pub mod protocol;
 pub mod registry;
+pub mod registry_transport;
 pub mod wasm_client;
 
 pub use gateway::CapabilityGateway;
+#[cfg(feature = "js")]
+pub use js::JsHost;
 #[cfg(feature = "lua")]
 pub use lua::LuaHost;
 pub use manager::{ExtError, ExtStatus, ExtensionHooks, ExtensionManager};
-pub use protocol::{MAX_FRAME_BYTES, Request, Response};
+pub use protocol::{
+    HostCallFrame, HostCallResultFrame, MAX_FRAME_BYTES, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES,
+    Request, Response,
+};
 pub use registry::{
     PRODUCTION_REGISTRY_PUBKEY, RegistryEntry, RegistryIndex, install_from_index, verify_index,
 };
-pub use wasm_client::WasmClient;
+#[cfg(feature = "registry-http")]
+pub use registry_transport::UreqTransport;
+pub use registry_transport::{IndexTransport, RegistryClient};
+pub use wasm_client::{HostCallHandler, WasmClient};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,9 +80,9 @@ pub enum ExtensionTier {
     Script,
     /// Platform dylib loaded in-process behind the native trust gate.
     Native,
-    /// JavaScript. Parsed and registered at M5, but loading is refused
-    /// (`ExtError::TierNotImplemented`); JS reaches the host only as
-    /// prebuilt WASM (for example via Javy) post-M5.
+    /// JavaScript, executed in-process by the [`JsHost`] when the `js`
+    /// feature is compiled in; without it, loading is refused
+    /// (`ExtError::TierNotImplemented`).
     Js,
 }
 
