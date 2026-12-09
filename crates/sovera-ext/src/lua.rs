@@ -809,4 +809,166 @@ mod tests {
         assert_eq!(logged, "logged");
         assert!(store.verify_audit_chain());
     }
+
+    // --- Shipped example scripts (examples/extensions/*/main.lua) ---
+
+    fn example_dir(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/extensions")
+            .join(name)
+    }
+
+    fn example_script(name: &str) -> String {
+        std::fs::read_to_string(example_dir(name).join("main.lua")).expect("read example script")
+    }
+
+    /// Builds a host over the example's own manifest (parsed from its
+    /// `sovera.toml`), granting exactly the manifest's declared scopes.
+    fn example_host(example: &str, mounts: MountTable) -> (LuaHost, String, Arc<Store>) {
+        let manifest_text = std::fs::read_to_string(example_dir(example).join("sovera.toml"))
+            .expect("read example manifest");
+        let manifest = crate::parse_manifest(&manifest_text).expect("parse example manifest");
+        let grant_store = Arc::new(GrantStore::open_in_memory().expect("grants"));
+        for capability in &manifest.capabilities {
+            match capability {
+                Capability::FsRead(scope) => grant_store
+                    .grant(CoreCapability::FsRead, scope)
+                    .expect("grant read"),
+                Capability::FsWrite(scope) => grant_store
+                    .grant(CoreCapability::FsWrite, scope)
+                    .expect("grant write"),
+                Capability::NetFetch(scope) => grant_store
+                    .grant(CoreCapability::NetFetch, scope)
+                    .expect("grant net"),
+                Capability::UiPalette => {}
+            }
+        }
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let gateway = Arc::new(CapabilityGateway::new(grant_store, Arc::clone(&store)));
+        let id = manifest.id.clone();
+        gateway.register_manifest(manifest);
+        gateway.set_enabled(&id, true);
+        (LuaHost::new(gateway, mounts), id, store)
+    }
+
+    async fn memory_read(backend: &Arc<MemoryVfs>, path: &str) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+
+        let vpath = sovera_vfs::VfsPath::parse(path).expect("path");
+        let mut reader = backend.open_read(&vpath).await.ok()?;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await.ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    #[tokio::test]
+    async fn example_bulk_tagger_writes_sidecars() {
+        let mut vfs = MemoryVfs::new();
+        vfs.insert_file("/alpha.txt", b"alpha");
+        vfs.insert_file("/beta.rs", b"code");
+        let backend = Arc::new(vfs);
+        let mounts = MountTable::with_default_backend(backend.clone() as Arc<dyn VfsBackend>);
+        let (host, id, store) = example_host("lua-bulk-tagger", mounts);
+
+        let result = host
+            .run_script(&id, &example_script("lua-bulk-tagger"))
+            .await
+            .expect("bulk tagger runs");
+        assert_eq!(result, "", "script logs its count and returns nothing");
+
+        assert_eq!(
+            memory_read(&backend, "/alpha.txt.tag").await.as_deref(),
+            Some("tagged\n"),
+            "sidecar written next to the .txt file"
+        );
+        assert_eq!(
+            memory_read(&backend, "/beta.rs.tag").await,
+            None,
+            "non-.txt files get no sidecar"
+        );
+        assert!(store.verify_audit_chain());
+    }
+
+    #[tokio::test]
+    async fn example_rename_planner_is_read_only() {
+        let mut vfs = MemoryVfs::new();
+        vfs.insert_file("/notes (2).txt", b"notes");
+        vfs.insert_file("/plain.txt", b"plain");
+        let backend = Arc::new(vfs);
+        let mounts = MountTable::with_default_backend(backend.clone() as Arc<dyn VfsBackend>);
+        let (host, id, store) = example_host("lua-rename-planner", mounts);
+
+        host.run_script(&id, &example_script("lua-rename-planner"))
+            .await
+            .expect("rename planner runs (dry run)");
+
+        // Dry run: originals untouched, nothing created.
+        assert_eq!(
+            memory_read(&backend, "/notes (2).txt").await.as_deref(),
+            Some("notes")
+        );
+        assert_eq!(memory_read(&backend, "/notes.txt").await, None);
+        assert!(store.verify_audit_chain(), "plan was audited via ext.log");
+
+        // And a write attempt is denied outright: the example manifest
+        // declares no fs.write capability.
+        let write = host
+            .run_script(&id, "sovera.fs.write('sovera://local/notes.txt', 'x')")
+            .await;
+        match write {
+            Err(ExtError::Script(message)) => {
+                assert!(message.contains("not granted"), "unexpected: {message}");
+            }
+            other => panic!("expected a denial Script error, got {other:?}"),
+        }
+        assert_eq!(memory_read(&backend, "/notes.txt").await, None);
+    }
+
+    #[tokio::test]
+    async fn example_archive_lister_lists_mounted_zip() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_path = dir.path().join("pack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("alpha.txt", options)
+                .expect("alpha entry");
+            writer.write_all(b"alpha").expect("write alpha");
+            writer.start_file("beta.txt", options).expect("beta entry");
+            writer.write_all(b"beta").expect("write beta");
+            writer.finish().expect("finish zip");
+        }
+
+        let registry = sovera_archive::ArchiveRegistry::new();
+        let mount = registry
+            .mount(&zip_path.to_string_lossy())
+            .await
+            .expect("mount zip");
+        let oid = mount.oid().to_owned();
+        let mut mounts = MountTable::new();
+        mounts.mount_archive(oid.clone(), mount.backend() as Arc<dyn VfsBackend>);
+
+        let (host, id, store) = example_host("lua-archive-lister", mounts);
+        // The shipped script carries a <oid> placeholder (archive paths
+        // are per-mount); substitute the mounted id as a face would.
+        let source = example_script("lua-archive-lister").replace("<oid>", &oid);
+        let listed = host
+            .run_script(&id, &source)
+            .await
+            .expect("archive lister runs");
+        assert!(
+            listed.contains("alpha.txt"),
+            "missing alpha.txt in {listed:?}"
+        );
+        assert!(
+            listed.contains("beta.txt"),
+            "missing beta.txt in {listed:?}"
+        );
+        assert!(store.verify_audit_chain());
+    }
 }

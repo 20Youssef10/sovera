@@ -10,7 +10,7 @@
 //! - the companion is spawned lazily on first use. Its path is
 //!   `$SOVERA_EXTWASM` when set, else the `sovera-extwasm` sibling of the
 //!   current executable. A missing/unstartable binary is
-//!   [`ExtError::CompanionUnavailable`] (the companion scaffold's exit-7
+//!   [`ExtError::CompanionUnavailable`] (the companion's exit-7
 //!   contract is preserved by the companion binary itself; faces map
 //!   `CompanionUnavailable` to their exit-5 handling);
 //! - every call has a 5 s hard timeout: on expiry the child is killed

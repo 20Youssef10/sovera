@@ -26,5 +26,6 @@ sovera-hash.workspace = true
 sovera-tui.workspace = true
 
 [dev-dependencies]
+ed25519-dalek = "3"
 tempfile.workspace = true
 zip.workspace = true

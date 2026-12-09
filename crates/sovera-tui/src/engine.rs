@@ -13,9 +13,10 @@
 use std::sync::{Arc, Mutex};
 
 use sovera_core::{
-    ConflictPolicy, Op, OpJournal, OperationPlan, OpsEngine, TransferManager, TransferProgress,
-    TransferReport,
+    ConflictPolicy, GrantStore, Op, OpHook, OpJournal, OperationPlan, OpsEngine, Store,
+    TransferManager, TransferProgress, TransferReport,
 };
+use sovera_ext::{CapabilityGateway, ExtensionHooks, ExtensionManager};
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 use crate::error::TuiError;
@@ -73,12 +74,34 @@ pub(crate) fn join_path(base: &VfsPath, name: &str) -> VfsPath {
     VfsPath::local(std::path::Path::new(base.as_str()).join(name))
 }
 
+/// Builds the extension hooks registered on this face's engines at
+/// construction time (ADR-0017 D4).
+///
+/// The manager is opened exactly like the CLI `ext` commands do: grants and
+/// audit in `<config-dir>/state.db` beside `config.toml` (config dir from
+/// `sovera_core::config::default_path()`'s parent), extensions under
+/// `<config-dir>/extensions`. Returns `None` when either store cannot be
+/// opened; callers then run hookless. The hook itself is B's pass-through
+/// `ExtensionHooks`, behaviour-neutral today.
+pub(crate) fn extension_hooks() -> Option<Arc<dyn OpHook>> {
+    let config_dir = sovera_core::config::default_path().parent()?.to_path_buf();
+    let state_db = config_dir.join("state.db");
+    let grants = Arc::new(GrantStore::open(&state_db).ok()?);
+    let store = Arc::new(Store::open(&state_db).ok()?);
+    let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+    let manager = Arc::new(ExtensionManager::new(
+        config_dir.join("extensions"),
+        gateway,
+        store,
+    ));
+    Some(Arc::new(ExtensionHooks::new(Arc::clone(&manager))))
+}
+
 /// Executes `plan` with `OpsEngine` on a detached worker thread.
 ///
-/// TODO(M5-B follow-up): core hooks have landed
-/// (`sovera_core::hooks::OpHook` + `OpsEngine::set_hooks`), but B exposes
-/// no `ExtensionHooks` wrapper yet (ADR-0017 D4); register one here once
-/// it exists.
+/// The engine carries the extension hooks registered by
+/// `TuiApp::with_keymap` (see [`extension_hooks`]); `undo()` never consults
+/// hooks, per the core contract.
 pub(crate) fn execute_plan(
     engine: &mut OpsEngine,
     plan: OperationPlan,

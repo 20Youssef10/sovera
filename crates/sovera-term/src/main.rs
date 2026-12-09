@@ -25,9 +25,9 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 use sovera_term::{
     CliError, run_archive_extract, run_archive_list, run_cp, run_doctor, run_du, run_ext_disable,
-    run_ext_enable, run_ext_info, run_ext_install, run_ext_list, run_ext_remove, run_ext_update,
-    run_find, run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename, run_rm, run_stat,
-    run_tree, run_verify,
+    run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry, run_ext_list,
+    run_ext_registry_verify, run_ext_remove, run_ext_update, run_find, run_grep, run_hash, run_ls,
+    run_mkdir, run_mv, run_rename, run_rm, run_stat, run_tree, run_verify,
 };
 use sovera_tui::{TuiError, TuiOutcome};
 use sovera_vfs::VfsPath;
@@ -402,6 +402,52 @@ enum ExtAction {
         #[arg(long)]
         json: bool,
     },
+
+    /// Verify a signed registry index and list its entries.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
+
+    /// Install an extension from a signed registry index.
+    ///
+    /// Verifies the index signature against the pinned pubkey, then
+    /// installs the entry's package (a local path or `file://` URL;
+    /// http(s) URLs are not fetched in this build). Without
+    /// `--yes-grant-all` it only prints the entry's capabilities and
+    /// installs nothing; with it, the manifest capabilities are granted
+    /// and the extension is enabled, mirroring `ext install`.
+    InstallRegistry {
+        /// Signed index file (64-byte signature followed by index JSON).
+        index: String,
+
+        /// Registry entry id to install.
+        id: String,
+
+        /// Grant the manifest capabilities and enable the extension.
+        #[arg(long)]
+        yes_grant_all: bool,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Registry subcommands (`sovera ext registry ...`).
+#[derive(Debug, Subcommand)]
+enum RegistryAction {
+    /// Verify a signed index against the pinned pubkey and list its entries.
+    ///
+    /// Signature failure exits 4; an unconfigured pinned key exits 5.
+    Verify {
+        /// Signed index file (64-byte signature followed by index JSON).
+        file: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Archive subcommands (`sovera archive ...`).
@@ -534,6 +580,15 @@ async fn main() -> ExitCode {
                 yes_grant_all,
                 json,
             } => emit(run_ext_update(&path, dry_run, yes_grant_all, json)),
+            ExtAction::Registry { action } => match action {
+                RegistryAction::Verify { file, json } => emit(run_ext_registry_verify(&file, json)),
+            },
+            ExtAction::InstallRegistry {
+                index,
+                id,
+                yes_grant_all,
+                json,
+            } => emit(run_ext_install_registry(&index, &id, yes_grant_all, json)),
         },
         Command::Doctor { json } => emit(run_doctor(json)),
         Command::Archive { action } => match action {

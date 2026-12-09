@@ -334,8 +334,9 @@ jobs:
   # so the portable core matrix excludes it (like the GUI crates) and this
   # job owns it. Ubuntu builds and tests for real; windows-latest is a
   # smoke leg (build + --help). The Rust WASM examples build for
-  # wasm32-wasip1; the TS example bundles when esbuild resolves and skips
-  # its Javy step gracefully when the pinned Javy CLI is absent.
+  # wasm32-wasip1 and their artefacts are asserted; the TS example builds
+  # to WASM with the pinned Javy CLI on ubuntu (required), while the
+  # windows leg skips the TS step entirely (graceful).
   extwasm:
     name: extwasm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -383,13 +384,37 @@ jobs:
           cargo build --manifest-path examples/extensions/git-status-column/Cargo.toml --target wasm32-wasip1 --release
           cargo build --manifest-path examples/extensions/image-converter/Cargo.toml --target wasm32-wasip1 --release
 
-      - name: Bundle TS example (graceful without Javy)
-        if: runner.os == 'Linux'
-        continue-on-error: true
+      - name: Assert example WASM artefacts exist
+        shell: bash
         run: |
+          set -euo pipefail
+          ls examples/extensions/git-status-column/target/wasm32-wasip1/release/*.wasm
+          ls examples/extensions/image-converter/target/wasm32-wasip1/release/*.wasm
+
+      # Pinned Javy CLI 9.1.0: release assets are bare gzipped binaries
+      # (verified asset: javy-x86_64-linux-v9.1.0.gz). Ubuntu REQUIRES the
+      # TS example's .wasm; the windows leg skips both steps (graceful).
+      - name: Install pinned Javy CLI 9.1.0 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/javy-bin"
+          curl -fsSL -o "$RUNNER_TEMP/javy.gz" "https://github.com/bytecodealliance/javy/releases/download/v9.1.0/javy-x86_64-linux-v9.1.0.gz"
+          gunzip -c "$RUNNER_TEMP/javy.gz" > "$RUNNER_TEMP/javy-bin/javy"
+          chmod +x "$RUNNER_TEMP/javy-bin/javy"
+          echo "$RUNNER_TEMP/javy-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/javy-bin/javy" --version
+
+      - name: Build TS example to WASM (required on Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
           node --version
           npm --prefix examples/extensions/webdav-url-copier install --ignore-scripts --no-audit --no-fund
           node examples/extensions/webdav-url-copier/build.mjs
+          test -f examples/extensions/webdav-url-copier/dist/webdav-url-copier.wasm
 
       - name: Upload companion artefact
         uses: actions/upload-artifact@v4

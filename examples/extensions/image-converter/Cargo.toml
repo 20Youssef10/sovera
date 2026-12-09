@@ -9,9 +9,12 @@ name = "image-converter"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Example WASM extension: format-sniffs png/jpeg payloads (std-only)"
+description = "Example WASM extension: converts png<->jpeg payloads with the image crate"
 
 [lib]
 crate-type = ["cdylib"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [workspace]

@@ -130,6 +130,19 @@ impl CapabilityGateway {
         self.read_enabled().contains(id)
     }
 
+    /// Restores a persisted enabled flag without auditing: used when a
+    /// manager is constructed over an existing store, where re-auditing
+    /// every restored extension on each startup would flood the chain.
+    /// Live flips go through [`Self::set_enabled`] (audited).
+    pub(crate) fn restore_enabled(&self, id: &str, enabled: bool) {
+        let mut set = self.write_enabled();
+        if enabled {
+            set.insert(id.to_owned());
+        } else {
+            set.remove(id);
+        }
+    }
+
     /// Enables or disables `id`, auditing `ext.enable` / `ext.disable`.
     /// Disabling takes effect on the very next [`Self::check`].
     pub fn set_enabled(&self, id: &str, enabled: bool) {

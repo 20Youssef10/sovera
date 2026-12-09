@@ -11,6 +11,7 @@
 //! specification.
 
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use sovera_core::{CoreError, Op, OpJournal, OperationPlan, OpsEngine, Session};
 use sovera_hash::{
@@ -27,10 +28,11 @@ mod ext;
 pub use archive::{run_archive_extract, run_archive_list};
 pub use ext::{
     DoctorReport, doctor_report, open_default_manager, open_manager_at, run_doctor,
-    run_ext_disable, run_ext_enable, run_ext_info, run_ext_install, run_ext_list, run_ext_remove,
+    run_ext_disable, run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry,
+    run_ext_list, run_ext_registry_verify, run_ext_registry_verify_with_pubkey, run_ext_remove,
     run_ext_update, tui_snapshot,
 };
-pub use sovera_ext::{ExtStatus, ExtensionManager};
+pub use sovera_ext::{ExtStatus, ExtensionHooks, ExtensionManager};
 
 /// Version stamped into every JSON document emitted by this crate.
 ///
@@ -828,13 +830,24 @@ async fn perform_plan(
     let journal = if dry_run {
         None
     } else {
-        // TODO(M5-B follow-up): core hooks have landed
-        // (`sovera_core::hooks::{OpHook, HookDecision}` +
-        // `OpsEngine::set_hooks`), but B exposes no ExtensionHooks wrapper
-        // around its gateway/manager yet (ADR-0017 D4). Register one here
-        // via `engine.set_hooks(vec![extension_hooks])` once it exists; the
-        // engine runs hook-free exactly as before M5 until then.
-        Some(OpsEngine::new().execute(plan.clone()).await?)
+        let mut engine = OpsEngine::new();
+        // Wire the extension hooks (ADR-0017 D4) with a manager opened the
+        // same way as the `ext` commands. A manager that cannot be opened
+        // (e.g. an unwritable config/state location) degrades to hookless
+        // execution with a stderr warning, never to a failed operation.
+        // The pass-through hook is behaviour-neutral today either way.
+        match open_default_manager() {
+            Ok(manager) => {
+                let manager = Arc::new(manager);
+                engine.set_hooks(vec![Arc::new(ExtensionHooks::new(Arc::clone(&manager)))]);
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: extension hooks unavailable ({error}); proceeding without them"
+                );
+            }
+        }
+        Some(engine.execute(plan.clone()).await?)
     };
     let result = summarise_plan(&plan, journal.as_ref());
     if json {

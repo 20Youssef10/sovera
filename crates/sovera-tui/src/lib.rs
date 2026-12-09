@@ -34,10 +34,12 @@ pub use state::{
 };
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sovera_core::{
-    ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, TransferManager, TransferProgress,
+    ConflictPolicy, Op, OpHook, OperationPlan, OpsEngine, RemoveMode, TransferManager,
+    TransferProgress,
 };
 
 use crate::state::TransferRowState as RowState;
@@ -119,11 +121,25 @@ impl TuiApp {
         if let Some(warning) = keymap.warning() {
             state.status = warning.to_owned();
         }
+        // Register the extension hooks (ADR-0017 D4) on both engines. A
+        // manager that cannot be opened (unwritable config/state location)
+        // degrades to hookless execution with a stderr warning.
+        let hooks: Vec<Arc<dyn OpHook>> = match engine::extension_hooks() {
+            Some(hook) => vec![hook],
+            None => {
+                eprintln!("warning: extension hooks unavailable; proceeding without them");
+                Vec::new()
+            }
+        };
+        let mut ops_engine = OpsEngine::new();
+        ops_engine.set_hooks(hooks.clone());
+        let mut transfer = TransferManager::new(2);
+        transfer.set_hooks(hooks);
         Ok(Self {
             state,
             keymap,
-            engine: OpsEngine::new(),
-            transfer: TransferManager::new(2),
+            engine: ops_engine,
+            transfer,
             ext_actions: Vec::new(),
         })
     }

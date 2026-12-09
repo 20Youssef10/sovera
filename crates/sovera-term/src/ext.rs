@@ -27,8 +27,8 @@
 //!   in that process; install/update enable within their own invocation.
 //!
 //! Exit codes follow ADR-0017 D5 via [`ext_to_cli`]: not-granted /
-//! signature / hash / registry-unconfigured 4, tier / companion / timeout /
-//! protocol / script 5, invalid manifest 2, unknown extension 6, I/O 3.
+//! signature / hash 4, tier / companion / timeout / protocol / script /
+//! registry-unconfigured 5, invalid manifest 2, unknown extension 6, I/O 3.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,7 +37,8 @@ use serde::Serialize;
 use sovera_core::{Capability as CoreCapability, GrantStore, Store};
 use sovera_ext::{
     Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
-    ExtensionManifest, ExtensionTier, parse_manifest,
+    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryEntry, RegistryIndex,
+    install_from_index, parse_manifest, verify_index,
 };
 
 use crate::{CliError, SCHEMA_VERSION, render_command_json};
@@ -130,7 +131,7 @@ fn ext_to_cli(error: &ExtError) -> CliError {
         ExtError::NotGranted(_) | ExtError::InvalidSignature(_) | ExtError::HashMismatch(_) => {
             CliError::PermissionDenied(error.to_string())
         }
-        ExtError::RegistryUnconfigured => CliError::PermissionDenied(error.to_string()),
+        ExtError::RegistryUnconfigured => CliError::Backend(error.to_string()),
         ExtError::TierNotImplemented(_)
         | ExtError::Timeout
         | ExtError::CompanionUnavailable(_)
@@ -612,6 +613,254 @@ fn render_update(result: &ExtUpdateResult, dry_run: bool, json: bool) -> Result<
 }
 
 // ---------------------------------------------------------------------------
+// Signed registry v0 (`ext registry verify`, `ext install-registry`)
+// ---------------------------------------------------------------------------
+
+/// JSON projection of one registry entry.
+#[derive(Serialize)]
+struct RegistryEntryJson {
+    id: String,
+    name: String,
+    version: String,
+    api: String,
+    tier: String,
+    capabilities: Vec<String>,
+    sha256: String,
+    size: u64,
+    url: String,
+    publisher: String,
+}
+
+fn entry_json(entry: &RegistryEntry) -> RegistryEntryJson {
+    RegistryEntryJson {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+        api: entry.api.clone(),
+        tier: tier_label(entry.tier).to_owned(),
+        capabilities: entry.capabilities.iter().map(capability_label).collect(),
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+        url: entry.url.clone(),
+        publisher: entry.publisher.clone(),
+    }
+}
+
+/// Result document for `ext registry verify`.
+#[derive(Serialize)]
+struct RegistryVerifyResult {
+    entries: Vec<RegistryEntryJson>,
+    total: usize,
+}
+
+/// Result document for `ext install-registry`.
+#[derive(Serialize)]
+struct RegistryInstallResult {
+    id: String,
+    installed: bool,
+    granted: bool,
+    enabled: bool,
+    root: String,
+    capabilities: Vec<String>,
+}
+
+fn read_index_bytes(file: &str) -> Result<Vec<u8>, CliError> {
+    std::fs::read(Path::new(file)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CliError::NotFound(file.to_owned())
+        } else {
+            CliError::Io(format!("{file}: {error}"))
+        }
+    })
+}
+
+fn render_registry_verify(index: &RegistryIndex, json: bool) -> Result<String, CliError> {
+    if json {
+        let entries: Vec<RegistryEntryJson> = index.entries.iter().map(entry_json).collect();
+        let total = entries.len();
+        render_command_json(
+            "ext.registry.verify",
+            false,
+            &RegistryVerifyResult { entries, total },
+        )
+    } else if index.entries.is_empty() {
+        Ok("no registry entries\n".to_owned())
+    } else {
+        let mut output = String::new();
+        for entry in &index.entries {
+            output.push_str(&format!(
+                "{} {} {} sha256={} size={} url={}\n",
+                entry.id,
+                entry.version,
+                tier_label(entry.tier),
+                entry.sha256,
+                entry.size,
+                entry.url
+            ));
+        }
+        Ok(output)
+    }
+}
+
+/// `sovera ext registry verify <signed-index-file>`.
+///
+/// Verifies the Ed25519 signature over the exact index bytes against the
+/// pinned production pubkey ([`sovera_ext::registry::verify_index_pinned`])
+/// and prints the entries. Signature failure exits 4; a zeroed (unconfigured)
+/// pinned key exits 5, fail-closed.
+pub fn run_ext_registry_verify(file: &str, json: bool) -> Result<String, CliError> {
+    let bytes = read_index_bytes(file)?;
+    let index =
+        sovera_ext::registry::verify_index_pinned(&bytes).map_err(|error| ext_to_cli(&error))?;
+    render_registry_verify(&index, json)
+}
+
+/// Library-level verify against an explicit pubkey; the CLI wrapper above
+/// always uses the pinned key. Tests pass the seed-key pubkey here (the
+/// pinned production key would reject test-signed fixtures).
+pub fn run_ext_registry_verify_with_pubkey(
+    file: &str,
+    pubkey: [u8; 32],
+    json: bool,
+) -> Result<String, CliError> {
+    let bytes = read_index_bytes(file)?;
+    let index = verify_index(&bytes, pubkey).map_err(|error| ext_to_cli(&error))?;
+    render_registry_verify(&index, json)
+}
+
+/// Resolves a registry entry `url` to a local package path.
+///
+/// Plain paths and `file://` URLs are supported. `http(s)://` URLs are
+/// refused (exit 5): this build does not fetch packages over the network.
+fn registry_package_path(url: &str) -> Result<PathBuf, CliError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(CliError::Backend(
+            "registry http(s) package downloads are not available in this build (M5); \
+             point the entry url at a local package path"
+                .to_owned(),
+        ));
+    }
+    Ok(PathBuf::from(url.strip_prefix("file://").unwrap_or(url)))
+}
+
+/// `sovera ext install-registry <signed-index-file> <id> [--yes-grant-all]`.
+///
+/// Verifies the signed index against the pinned pubkey, finds `id`, and —
+/// only with `--yes-grant-all` — installs its package (local path or
+/// `file://` URL; http(s) is refused), grants the manifest capabilities
+/// and enables it, mirroring `ext install`. Without the flag it prints the
+/// entry's capabilities and installs nothing (dry-run style, exit 0).
+pub fn run_ext_install_registry(
+    index_file: &str,
+    id: &str,
+    grant_all: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    with_default(|manager| {
+        install_registry_with_pubkey(
+            manager,
+            index_file,
+            id,
+            grant_all,
+            PRODUCTION_REGISTRY_PUBKEY,
+            json,
+        )
+    })
+}
+
+fn install_registry_with_pubkey(
+    manager: &ExtensionManager,
+    index_file: &str,
+    id: &str,
+    grant_all: bool,
+    pubkey: [u8; 32],
+    json: bool,
+) -> Result<String, CliError> {
+    let bytes = read_index_bytes(index_file)?;
+    let index = verify_index(&bytes, pubkey).map_err(|error| ext_to_cli(&error))?;
+    let entry = index
+        .entries
+        .iter()
+        .find(|candidate| candidate.id == id)
+        .cloned()
+        .ok_or_else(|| CliError::NotFound(format!("registry entry '{id}'")))?;
+    match entry.tier {
+        ExtensionTier::Js | ExtensionTier::Native => {
+            return Err(ext_to_cli(&ExtError::TierNotImplemented(format!(
+                "extension tier '{}' is not available in this build",
+                tier_label(entry.tier)
+            ))));
+        }
+        ExtensionTier::Wasm | ExtensionTier::Script => {}
+    }
+    let capabilities: Vec<String> = entry.capabilities.iter().map(capability_label).collect();
+    let root = manager.root().join(&entry.id);
+    if !grant_all {
+        let result = RegistryInstallResult {
+            id: entry.id.clone(),
+            installed: false,
+            granted: false,
+            enabled: false,
+            root: root.display().to_string(),
+            capabilities,
+        };
+        return render_registry_install(&result, true, json);
+    }
+    let package_path = registry_package_path(&entry.url)?;
+    if !package_path.is_file() {
+        return Err(CliError::NotFound(package_path.display().to_string()));
+    }
+    let manifest = install_from_index(&package_path, &entry, manager.root())
+        .map_err(|error| ext_to_cli(&error))?;
+    manager.gateway().register_manifest(manifest.clone());
+    let granted = grant_manifest(manager, &manifest)? > 0;
+    manager
+        .set_enabled(&manifest.id, true)
+        .map_err(|error| ext_to_cli(&error))?;
+    let enabled = manager
+        .info(&manifest.id)
+        .map(|status| status.enabled)
+        .unwrap_or(false);
+    let result = RegistryInstallResult {
+        id: manifest.id.clone(),
+        installed: true,
+        granted,
+        enabled,
+        root: root.display().to_string(),
+        capabilities,
+    };
+    render_registry_install(&result, false, json)
+}
+
+fn render_registry_install(
+    result: &RegistryInstallResult,
+    dry_run: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        render_command_json("ext.registry.install", dry_run, result)
+    } else {
+        let mut output = String::new();
+        for capability in &result.capabilities {
+            output.push_str(&format!("grant {capability}\n"));
+        }
+        if dry_run {
+            output.push_str(&format!(
+                "would install {} {}; re-run with --yes-grant-all to install and grant\n",
+                result.id, result.root
+            ));
+        } else {
+            output.push_str(&format!(
+                "installed {} {} (enabled={})\n",
+                result.id, result.root, result.enabled
+            ));
+        }
+        Ok(output)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Doctor: companion (sovera-extwasm) availability probe
 // ---------------------------------------------------------------------------
 
@@ -707,12 +956,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        doctor_report, info_with, install_with, is_executable_file, list_with, needs_regrant_for,
-        resolve_companion, toggle_with, update_with,
+        doctor_report, info_with, install_registry_with_pubkey, install_with, is_executable_file,
+        list_with, needs_regrant_for, resolve_companion, run_ext_registry_verify_with_pubkey,
+        toggle_with, update_with,
     };
     use crate::CliError;
     use sovera_core::{Capability as CoreCapability, GrantStore, Store};
-    use sovera_ext::{CapabilityGateway, ExtensionManager};
+    use sovera_ext::{
+        Capability as ExtCapability, CapabilityGateway, ExtensionManager, ExtensionTier,
+        RegistryEntry, RegistryIndex,
+    };
 
     fn test_manager(root: &Path) -> ExtensionManager {
         let grants = Arc::new(GrantStore::open_in_memory().expect("grants"));
@@ -905,6 +1158,195 @@ mod tests {
             assert_eq!(error.exit_code(), 5);
         }
         assert!(manager.list().is_empty(), "refused tiers are not installed");
+    }
+
+    fn registry_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    fn signed_registry_file(dir: &Path, name: &str, index: &RegistryIndex) -> String {
+        use ed25519_dalek::Signer as _;
+        let payload = serde_json::to_vec(index).expect("encode registry index");
+        let signature = registry_key().sign(&payload);
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.extend_from_slice(&payload);
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).expect("write signed index");
+        path.to_str().expect("UTF-8 path").to_owned()
+    }
+
+    fn registry_package_zip(dir: &Path, scope: &str) -> (PathBuf, String) {
+        use std::io::{Cursor, Write as _};
+        let manifest = format!(
+            "id = \"dev.example.regged\"\nname = \"Regged\"\nversion = \"2.0.0\"\napi = \"0\"\ntier = \"script\"\nentry = \"main.lua\"\n\n[[capabilities]]\nkind = \"fs-read\"\nvalue = \"{}\"\n",
+            toml_escape(scope)
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            writer
+                .start_file("sovera.toml", options)
+                .expect("manifest entry");
+            writer
+                .write_all(manifest.as_bytes())
+                .expect("write manifest");
+            writer.start_file("main.lua", options).expect("entry file");
+            writer.write_all(b"-- regged").expect("write entry");
+            writer.finish().expect("finish zip");
+        }
+        let bytes = cursor.into_inner();
+        let sha256 = sovera_hash::hash_bytes(&bytes, sovera_hash::Algorithm::Sha256).hex;
+        let path = dir.join("package.zip");
+        std::fs::write(&path, &bytes).expect("write package zip");
+        (path, sha256)
+    }
+
+    fn registry_entry(package: &Path, sha256: &str, scope: &str) -> RegistryEntry {
+        RegistryEntry {
+            id: "dev.example.regged".to_owned(),
+            name: "Regged".to_owned(),
+            version: "2.0.0".to_owned(),
+            api: "0".to_owned(),
+            tier: ExtensionTier::Script,
+            capabilities: vec![ExtCapability::FsRead(scope.to_owned())],
+            sha256: sha256.to_owned(),
+            size: std::fs::metadata(package).expect("package metadata").len(),
+            url: package.to_str().expect("UTF-8 package path").to_owned(),
+            publisher: "dev.example".to_owned(),
+        }
+    }
+
+    #[test]
+    fn registry_verify_with_seed_key_lists_entries_and_refuses_tampering() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let (package, sha256) = registry_package_zip(dir.path(), &scope);
+        let index = RegistryIndex {
+            schema: 1,
+            entries: vec![registry_entry(&package, &sha256, &scope)],
+        };
+        let signed = signed_registry_file(dir.path(), "index.signed", &index);
+        let pubkey = registry_key().verifying_key().to_bytes();
+
+        let out = run_ext_registry_verify_with_pubkey(&signed, pubkey, true)
+            .expect("seed-signed index verifies");
+        let document: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(document["schema_version"], 1);
+        assert_eq!(document["command"], "ext.registry.verify");
+        assert_eq!(document["result"]["total"], 1);
+        assert_eq!(document["result"]["entries"][0]["id"], "dev.example.regged");
+        assert_eq!(document["result"]["entries"][0]["tier"], "script");
+        assert_eq!(
+            document["result"]["entries"][0]["capabilities"][0],
+            format!("fs.read {scope}")
+        );
+
+        // Tampered payload: signature failure maps to exit 4.
+        let mut tampered = std::fs::read(&signed).expect("read signed index");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        let bad_path = dir.path().join("index-tampered.signed");
+        std::fs::write(&bad_path, &tampered).expect("write tampered index");
+        let error = run_ext_registry_verify_with_pubkey(
+            bad_path.to_str().expect("UTF-8 path"),
+            pubkey,
+            true,
+        )
+        .expect_err("tampered index must be refused");
+        assert!(matches!(error, CliError::PermissionDenied(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 4);
+
+        // Zero pubkey: unconfigured, fail-closed at exit 5.
+        let error = run_ext_registry_verify_with_pubkey(&signed, [0u8; 32], true)
+            .expect_err("zero pubkey must fail closed");
+        assert!(matches!(error, CliError::Backend(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 5);
+    }
+
+    #[test]
+    fn registry_install_waits_for_grant_flag_then_grants_and_enables() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let (package, sha256) = registry_package_zip(dir.path(), &scope);
+        let entry = registry_entry(&package, &sha256, &scope);
+        let index = RegistryIndex {
+            schema: 1,
+            entries: vec![entry.clone()],
+        };
+        let signed = signed_registry_file(dir.path(), "index.signed", &index);
+        let pubkey = registry_key().verifying_key().to_bytes();
+        let manager = test_manager(&dir.path().join("extensions"));
+
+        // Unknown id: not found (exit 6) even before the grant flag matters.
+        let missing = install_registry_with_pubkey(
+            &manager,
+            &signed,
+            "dev.example.absent",
+            true,
+            pubkey,
+            true,
+        )
+        .expect_err("unknown registry entry");
+        assert!(matches!(missing, CliError::NotFound(_)), "{missing:?}");
+        assert_eq!(missing.exit_code(), 6);
+
+        // Without --yes-grant-all: capabilities printed, nothing installed.
+        let preview = install_registry_with_pubkey(
+            &manager,
+            &signed,
+            "dev.example.regged",
+            false,
+            pubkey,
+            true,
+        )
+        .expect("dry registry install");
+        let document: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
+        assert_eq!(document["dry_run"], true);
+        assert_eq!(document["result"]["installed"], false);
+        assert_eq!(document["result"]["granted"], false);
+        assert!(
+            manager.list().is_empty(),
+            "nothing installed without the flag"
+        );
+
+        // With the flag: installed, granted, enabled.
+        let installed = install_registry_with_pubkey(
+            &manager,
+            &signed,
+            "dev.example.regged",
+            true,
+            pubkey,
+            true,
+        )
+        .expect("registry install");
+        let document: serde_json::Value = serde_json::from_str(&installed).expect("valid JSON");
+        assert_eq!(document["result"]["installed"], true);
+        assert_eq!(document["result"]["granted"], true);
+        assert_eq!(document["result"]["enabled"], true);
+        let status = manager.info("dev.example.regged").expect("status");
+        assert!(status.enabled && !status.needs_regrant);
+
+        // http(s) entry urls are refused at M5 (exit 5), before any fetch.
+        let mut http_entry = entry;
+        http_entry.url = "https://registry.invalid/pkg.zip".to_owned();
+        let http_index = RegistryIndex {
+            schema: 1,
+            entries: vec![http_entry],
+        };
+        let http_signed = signed_registry_file(dir.path(), "http.signed", &http_index);
+        let error = install_registry_with_pubkey(
+            &manager,
+            &http_signed,
+            "dev.example.regged",
+            true,
+            pubkey,
+            true,
+        )
+        .expect_err("http registry url must be refused");
+        assert!(matches!(error, CliError::Backend(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 5);
     }
 
     #[cfg(unix)]

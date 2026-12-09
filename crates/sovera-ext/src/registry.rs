@@ -11,8 +11,13 @@
 //! over the trailing bytes verbatim is what "exact index bytes" means —
 //! tampering with any byte of the JSON (or the signature) fails.
 //!
-//! Production key custody is post-M5: [`PRODUCTION_REGISTRY_PUBKEY`] ships
-//! zeroed, and a zeroed key fails closed with
+//! Production key custody: [`PRODUCTION_REGISTRY_PUBKEY`] is pinned in
+//! this build. The matching private key never enters the repository or
+//! a binary — it lives locally in the gitignored
+//! `secrets/registry-ed25519.pem` (outside the repo; see
+//! `docs/registry-signing.md`). Rotation therefore means pinning a new
+//! pubkey in a new binary release. A zeroed pubkey passed to
+//! [`verify_index`] still fails closed with
 //! [`ExtError::RegistryUnconfigured`] before any bytes are trusted.
 
 use std::fs;
@@ -26,9 +31,15 @@ use sha2::{Digest, Sha256};
 use crate::manager::{ExtError, io_error};
 use crate::{Capability, ExtensionManifest, ExtensionTier, parse_manifest};
 
-/// Pinned production registry pubkey. Zeroed until post-M5 key custody:
-/// verification against it always fails closed as unconfigured.
-pub const PRODUCTION_REGISTRY_PUBKEY: [u8; 32] = [0u8; 32];
+/// Pinned production registry pubkey (hex
+/// `79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640887...`).
+/// The private key is held outside the repository in gitignored
+/// `secrets/registry-ed25519.pem`; rotation = pin a new key in a new
+/// binary release (see `docs/registry-signing.md`).
+pub const PRODUCTION_REGISTRY_PUBKEY: [u8; 32] = [
+    121, 246, 87, 162, 165, 249, 120, 107, 71, 174, 130, 56, 181, 189, 23, 39, 90, 135, 144, 14,
+    75, 151, 151, 70, 64, 135, 62, 11, 53, 69, 0, 230,
+];
 
 /// The only registry index schema this build understands.
 pub const REGISTRY_SCHEMA: u32 = 1;
@@ -112,9 +123,7 @@ pub fn verify_index(bytes: &[u8], pubkey: [u8; 32]) -> Result<RegistryIndex, Ext
     Ok(index)
 }
 
-/// Verifies `bytes` against [`PRODUCTION_REGISTRY_PUBKEY`]. Until a real
-/// production key is pinned this always returns
-/// [`ExtError::RegistryUnconfigured`].
+/// Verifies `bytes` against the pinned [`PRODUCTION_REGISTRY_PUBKEY`].
 pub fn verify_index_pinned(bytes: &[u8]) -> Result<RegistryIndex, ExtError> {
     verify_index(bytes, PRODUCTION_REGISTRY_PUBKEY)
 }
@@ -414,19 +423,45 @@ value = "/data/**"
 
     #[test]
     fn zero_pubkey_is_unconfigured_fail_closed() {
+        // The zero key is never a real signature target: verify_index
+        // refuses it outright before looking at the bytes.
         let index = RegistryIndex {
             schema: 1,
             entries: vec![],
         };
         let signed = signed_index(&index);
-        assert_eq!(PRODUCTION_REGISTRY_PUBKEY, [0u8; 32]);
         assert!(matches!(
             verify_index(&signed, [0u8; 32]),
             Err(ExtError::RegistryUnconfigured)
         ));
+    }
+
+    #[test]
+    fn production_pubkey_is_pinned_and_active() {
+        // The generated production key (hex 79f657a2…354500e6), pinned in
+        // this build; rotation changes these bytes in a new release.
+        assert_eq!(
+            PRODUCTION_REGISTRY_PUBKEY,
+            [
+                121, 246, 87, 162, 165, 249, 120, 107, 71, 174, 130, 56, 181, 189, 23, 39, 90, 135,
+                144, 14, 75, 151, 151, 70, 64, 135, 62, 11, 53, 69, 0, 230,
+            ]
+        );
+        assert_ne!(PRODUCTION_REGISTRY_PUBKEY, [0u8; 32]);
+
+        // The pinned path is live (not the old zero-key short-circuit):
+        // a fixture signed with the test seed fails signature
+        // verification against the production key instead of being
+        // refused as unconfigured. (Tests cannot sign with the
+        // production private key — it lives outside the repo.)
+        let index = RegistryIndex {
+            schema: 1,
+            entries: vec![],
+        };
+        let signed = signed_index(&index);
         assert!(matches!(
             verify_index_pinned(&signed),
-            Err(ExtError::RegistryUnconfigured)
+            Err(ExtError::InvalidSignature(_))
         ));
     }
 

@@ -25,4 +25,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+sovera-archive = { path = "../sovera-archive" }
 sovera-testkit = { path = "../sovera-testkit" }

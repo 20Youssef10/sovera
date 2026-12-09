@@ -13,7 +13,11 @@
 //!   manifest (JS/native tiers register too; *loading* them is refused by
 //!   [`ExtensionManager::check_loadable`]);
 //! - disable is an instant revoke: the gateway flips its enabled set
-//!   first, and every later host call is denied;
+//!   first, and every later host call is denied. The enabled flag is
+//!   persisted in store meta (`ext.enabled.<id>` = `"1"`/`"0"`) and
+//!   restored when a manager is constructed over an existing root +
+//!   store, so a fresh process does not lose enable/disable choices
+//!   (absent meta means disabled, the deny-by-default)
 //! - update replaces the installed tree and manifest; scopes whose grants
 //!   are missing report `needs_regrant` in [`ExtStatus`] until a face
 //!   re-grants them, and removed scopes deny by manifest intersection;
@@ -134,10 +138,42 @@ impl ExtensionManager {
     /// gateway's audit store and this store are the same shared store).
     pub fn new(root: PathBuf, gateway: Arc<CapabilityGateway>, store: Arc<Store>) -> Self {
         let _ = fs::create_dir_all(&root);
-        Self {
+        let manager = Self {
             root,
             gateway,
             store,
+        };
+        manager.restore_enabled_state();
+        manager
+    }
+
+    /// Store meta key holding the persisted enabled flag for `id`.
+    fn enabled_key(id: &str) -> String {
+        format!("ext.enabled.{id}")
+    }
+
+    /// Re-populates the gateway from disk + store: registers manifests
+    /// installed under the root and restores each one's persisted
+    /// enabled flag (absent meta = disabled). Runs once at construction
+    /// so a fresh process picks up the previous process's choices;
+    /// restoring does not audit.
+    fn restore_enabled_state(&self) {
+        let mut ids: Vec<String> = Vec::new();
+        for manifest in self.disk_manifests() {
+            self.gateway.register_manifest(manifest.clone());
+            ids.push(manifest.id);
+        }
+        for manifest in self.gateway.manifests() {
+            if !ids.contains(&manifest.id) {
+                ids.push(manifest.id);
+            }
+        }
+        for id in ids {
+            let enabled = matches!(
+                self.store.get_meta(&Self::enabled_key(&id)),
+                Ok(Some(value)) if value == "1"
+            );
+            self.gateway.restore_enabled(&id, enabled);
         }
     }
 
@@ -230,22 +266,30 @@ impl ExtensionManager {
     }
 
     /// Enables or disables extension `id`, auditing `ext.enable` /
-    /// `ext.disable`. Disabling is an instant revoke: the gateway checks
-    /// the enabled set before anything else.
+    /// `ext.disable` and persisting the flag in store meta
+    /// (`ext.enabled.<id>`) so a fresh process restores it. Disabling
+    /// is an instant revoke: the gateway checks the enabled set before
+    /// anything else. The meta write happens first; if it fails the
+    /// gateway is left untouched.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::UnknownExtension`] when `id` is not known.
+    /// Returns [`ExtError::UnknownExtension`] when `id` is not known,
+    /// and [`ExtError::Io`] when the persisted flag cannot be written.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), ExtError> {
         if self.lookup_manifest(id).is_none() {
             return Err(ExtError::UnknownExtension(id.to_owned()));
         }
+        self.store
+            .set_meta(&Self::enabled_key(id), if enabled { "1" } else { "0" })
+            .map_err(io_error)?;
         self.gateway.set_enabled(id, enabled);
         Ok(())
     }
 
     /// Removes extension `id`: deletes its installed directory, revokes
-    /// its manifest's grants, unregisters it and audits `ext.remove`.
+    /// its manifest's grants, unregisters it, clears its persisted
+    /// enabled flag and audits `ext.remove`.
     ///
     /// # Errors
     ///
@@ -272,6 +316,10 @@ impl ExtensionManager {
             }
         }
         self.gateway.unregister_manifest(id);
+        // Clear the persisted enabled flag so a later reinstall of the
+        // same id starts disabled; best-effort like the other
+        // bookkeeping here (the directory is already gone).
+        let _ = self.store.delete_meta(&Self::enabled_key(id));
         self.audit("ext.remove", &format!("{id} remove allow"));
         Ok(())
     }
@@ -401,27 +449,24 @@ impl ExtensionManager {
 }
 
 /// The extension host's operation hook (ADR-0017 D4): the handle faces
-/// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`.
+/// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`,
+/// constructed trivially as `ExtensionHooks(Arc<ExtensionManager>)`
+/// (tuple field) or via [`ExtensionHooks::new`].
 ///
-/// At M5 it is a deliberate pass-through: it vetoes nothing
-/// (`OpHook`'s default `Allow` everywhere) and exists so faces can wire
-/// the seam today — per-extension operation policy needs an invoking
-/// extension identity in `OpContext`, which lands post-M5. Registering
-/// it is therefore behaviour-neutral by construction.
-///
-/// It is a unit struct on purpose: `OpHook` requires `Send + Sync`, but
-/// [`ExtensionManager`] holds an `Arc<Store>` over a rusqlite connection
-/// and is therefore `!Sync`, so the hooks cannot store the manager.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ExtensionHooks;
+/// It holds the manager for future veto/audit policy. At M5-leftovers
+/// it is still a deliberate pass-through — `OpHook`'s default `Allow`
+/// everywhere — because `OpContext` carries no invoking-extension
+/// identity yet, so there is no per-extension policy to enforce.
+/// Registering it is therefore behaviour-neutral by construction.
+/// Holding the manager is sound now that `Store` is `Sync`
+/// (mutex-wrapped connection), which makes `ExtensionManager` itself
+/// `Send + Sync` as `OpHook` requires.
+pub struct ExtensionHooks(pub Arc<ExtensionManager>);
 
 impl ExtensionHooks {
-    /// Compatibility constructor for call sites that already hold the
-    /// manager (ADR-0017's `ExtensionHooks(Arc<ExtensionManager>)`
-    /// shape). The manager is intentionally not stored — see the type
-    /// docs for why.
-    pub fn new(_manager: Arc<ExtensionManager>) -> Self {
-        Self
+    /// Wraps `manager` (the named form of the tuple construction).
+    pub fn new(manager: Arc<ExtensionManager>) -> Self {
+        Self(manager)
     }
 }
 
@@ -618,6 +663,84 @@ value = "{scope}"
                 other => panic!("expected TierNotImplemented, got {other:?}"),
             }
         }
+    }
+
+    fn manager_on_db(
+        root: &Path,
+        db: &Path,
+    ) -> (ExtensionManager, Arc<CapabilityGateway>, Arc<Store>) {
+        let grants = Arc::new(GrantStore::open(db).expect("grants"));
+        let store = Arc::new(Store::open(db).expect("store"));
+        let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+        let manager =
+            ExtensionManager::new(root.to_owned(), Arc::clone(&gateway), Arc::clone(&store));
+        (manager, gateway, store)
+    }
+
+    #[test]
+    fn enabled_state_persists_across_manager_instances() {
+        use sovera_core::{HookDecision, OpContext, OpHook};
+
+        let base = tempfile::tempdir().expect("base");
+        let source = base.path().join("package");
+        write_extension(&source, "1.0.0", "/data/**");
+        let root = base.path().join("root");
+        let db = base.path().join("state.db");
+        let id = "dev.example.managed";
+
+        // Instance 1: install (starts disabled), then enable.
+        let (manager1, _gateway1, _store1) = manager_on_db(&root, &db);
+        manager1.install_dir(&source).expect("install");
+        assert!(
+            !manager1.status(id).expect("status").enabled,
+            "fresh install starts disabled"
+        );
+        manager1.set_enabled(id, true).expect("enable");
+
+        // Instance 2 (fresh gateway/store over the same DB + root):
+        // construction restores the persisted enable.
+        let (manager2, _gateway2, _store2) = manager_on_db(&root, &db);
+        assert!(
+            manager2.status(id).expect("status").enabled,
+            "enable persisted across instances"
+        );
+        manager2.set_enabled(id, false).expect("disable");
+
+        // Instance 3 sees the persisted disable.
+        let (manager3, _gateway3, store3) = manager_on_db(&root, &db);
+        assert!(
+            !manager3.status(id).expect("status").enabled,
+            "disable persisted across instances"
+        );
+
+        // ExtensionHooks holds the manager and allows everything.
+        let manager3 = Arc::new(manager3);
+        let hooks = crate::ExtensionHooks(Arc::clone(&manager3));
+        let via_new = crate::ExtensionHooks::new(Arc::clone(&manager3));
+        let ctx = OpContext::new("copy", sovera_core::VfsPath::local("/tmp/x"));
+        assert_eq!(hooks.before_op(&ctx), HookDecision::Allow);
+        assert_eq!(hooks.after_op(&ctx), HookDecision::Allow);
+        assert_eq!(
+            hooks.before_transfer(&ctx.path, &ctx.path),
+            HookDecision::Allow
+        );
+        assert!(Arc::ptr_eq(&hooks.0, &manager3));
+        assert!(Arc::ptr_eq(&via_new.0, &manager3));
+
+        // Remove clears the persisted flag; reinstall starts disabled.
+        manager3.remove(id).expect("remove");
+        assert_eq!(
+            store3
+                .get_meta(&format!("ext.enabled.{id}"))
+                .expect("read meta"),
+            None,
+            "remove must clear the persisted enabled flag"
+        );
+        manager3.install_dir(&source).expect("reinstall");
+        assert!(
+            !manager3.status(id).expect("status").enabled,
+            "reinstall after remove starts disabled"
+        );
     }
 
     #[test]

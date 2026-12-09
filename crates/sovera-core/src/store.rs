@@ -192,6 +192,19 @@ impl Store {
             .map_err(sql)
     }
 
+    /// Deletes `key`, returning `true` when a value was present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the delete fails.
+    pub fn delete_meta(&self, key: &str) -> Result<bool, StoreError> {
+        let removed = self
+            .lock()
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])
+            .map_err(sql)?;
+        Ok(removed > 0)
+    }
+
     /// Adds a bookmark and returns its row identifier.
     ///
     /// Duplicate paths are allowed: the same folder may be bookmarked under two
@@ -389,6 +402,14 @@ mod tests {
         assert_eq!(
             store.get_meta("first_run").expect("read overwritten meta"),
             Some("skipped".to_owned())
+        );
+
+        assert!(store.delete_meta("first_run").expect("delete meta"));
+        assert_eq!(store.get_meta("first_run").expect("read deleted key"), None);
+        assert!(
+            !store
+                .delete_meta("first_run")
+                .expect("second delete is a no-op")
         );
     }
 
