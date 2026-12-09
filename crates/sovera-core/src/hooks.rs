@@ -176,6 +176,8 @@ pub(crate) async fn after_op_all(
 ) {
     for hook in hooks {
         let ctx = ctx.clone();
+        let op_label = ctx.op.clone();
+        let path_label = ctx.path.clone();
         match run_hook(Arc::clone(hook), "after_op", move |hook| {
             hook.after_op(&ctx)
         })
@@ -183,12 +185,10 @@ pub(crate) async fn after_op_all(
         {
             Ok(HookDecision::Allow) => {}
             Ok(HookDecision::Deny(reason)) => warnings.push(format!(
-                "after_op hook denied {} on {}: {reason}",
-                ctx.op, ctx.path
+                "after_op hook denied {op_label} on {path_label}: {reason}"
             )),
             Err(reason) => warnings.push(format!(
-                "after_op hook failed for {} on {}: {reason}",
-                ctx.op, ctx.path
+                "after_op hook failed for {op_label} on {path_label}: {reason}"
             )),
         }
     }
