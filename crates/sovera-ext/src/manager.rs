@@ -739,7 +739,7 @@ value = "{scope}"
         let source = base.path().join("package");
         write_extension(&source, "1.0.0", "/data/**");
         let root = base.path().join("root");
-        let (manager, gateway, store) = manager(&root);
+        let (manager, _gateway, store) = manager(&root);
 
         let manifest = manager.install_dir(&source).expect("install");
         assert_eq!(manifest.version, "1.0.0");
@@ -939,18 +939,16 @@ value = "{scope}"
         );
 
         // Revoking the exact row falls back to wildcard-only again.
-        assert_eq!(
+        assert!(
             manager
                 .revoke_extension(id, &Capability::FsRead("/data/**".to_owned()), "/data/**")
-                .expect("revoke"),
-            true
+                .expect("revoke")
         );
         assert!(manager.status(id).expect("status").needs_regrant);
-        assert_eq!(
-            manager
+        assert!(
+            !manager
                 .revoke_extension(id, &Capability::FsRead("/data/**".to_owned()), "/data/**")
-                .expect("revoke again"),
-            false
+                .expect("revoke again")
         );
 
         // Removal revokes per-extension rows but leaves wildcard rows alone;

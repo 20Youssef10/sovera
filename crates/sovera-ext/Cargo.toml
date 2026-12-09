@@ -30,7 +30,7 @@ rquickjs = { version = "0.15", optional = true }
 # explicit when default features change upstream.
 ureq = { version = "3", features = ["rustls"], optional = true }
 ed25519-dalek = "3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true

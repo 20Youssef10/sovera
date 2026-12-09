@@ -227,7 +227,13 @@ pub(crate) fn archive_entries(bytes: &[u8]) -> Vec<String> {
         Ok(archive) => archive,
         Err(_) => return Vec::new(),
     };
-    archive.file_names().map(|name| name.to_string()).collect()
+    // zip 9.x: file_names() yields ZipResult<Cow<str>>; undecodable names
+    // are skipped (the preview is best-effort by contract).
+    archive
+        .file_names()
+        .filter_map(|name| name.ok())
+        .map(|name| name.into_owned())
+        .collect()
 }
 
 /// Feature-off fallback: the descriptor still reports `Archive` honestly.

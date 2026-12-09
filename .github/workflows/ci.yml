@@ -245,6 +245,7 @@ jobs:
                    packaging/flatpak/vendor.sh packaging/release/make_archive.sh \
                    packaging/android/collect_apks.sh; do bash -n "$f"; done
       - name: Renderer dry-runs + YAML lint
+        shell: bash
         run: |
           python3 -m pip install --quiet pyyaml
           python3 -c "import yaml; [yaml.safe_load(open(p)) for p in ['packaging/flatpak/sovera.yml','packaging/android/izzyonandroid.yml','.github/workflows/release.yml']]"

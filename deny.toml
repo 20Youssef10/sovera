@@ -79,6 +79,12 @@ allow = [
     "GPL-3.0-only",
     # The workspace crates themselves (GPL-3.0-or-later, root Cargo.toml).
     "GPL-3.0-or-later",
+    # Bundled C libraries behind the archive codecs (M6 security job):
+    # bzip2-sys ships the bzip2 1.0.6 C sources under their legacy
+    # non-SPDX id exactly as cargo-deny reported it; CDLA-Permissive-2.0
+    # covers the xz/liblzma C sources bundled by lzma-sys (tar.xz codec).
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
 ]
 
 # Non-SPDX placeholder exceptions for the bundled-UnRAR crates consumed
@@ -106,7 +112,13 @@ version = "*"
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+# Wildcards are warn-only: cargo-deny flags every workspace/path
+# dependency declaration as a wildcard, but internal path deps are not
+# registry wildcards and every registry version is pinned by Cargo.lock.
+# `allow-wildcard-paths` additionally silences path/dev deps of private
+# workspace crates; public workspace crates' path deps still warn.
+wildcards = "warn"
+allow-wildcard-paths = true
 
 # Build-time audit intent was "warn, don't block": several legitimate
 # dependencies (rusqlite, wasmtime) run build scripts and some ship
@@ -114,6 +126,15 @@ wildcards = "deny"
 # `executables` is "deny", so pin the intended warn level explicitly.
 [bans.build]
 executables = "warn"
+
+# Narrow exemption for lzma-sys only (M6 security job): the crate bundles
+# the upstream xz C sources, whose tree contains test programs that trip
+# detected-executable. Nothing from those paths is compiled or executed
+# by our build (only liblzma is built, via xz2's tar.xz codec), so bypass
+# scanning for this one crate instead of widening the global level.
+[[bans.build.bypass]]
+crate = "lzma-sys"
+allow-globs = ["**/*"]
 
 [sources]
 unknown-registry = "deny"

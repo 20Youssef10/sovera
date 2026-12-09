@@ -43,8 +43,7 @@ fn codec_label(method: CompressionMethod) -> String {
         CompressionMethod::Bzip2 => "bzip2",
         CompressionMethod::Zstd => "zstd",
         CompressionMethod::Lzma => "lzma",
-        // NOTE: no CompressionMethod::Xz arm — that variant only exists with
-        // zip's `xz` feature, which the ADR-0017 pin list leaves off.
+        CompressionMethod::Xz => "xz",
         _ => "unknown",
     }
     .to_owned()
@@ -66,7 +65,8 @@ impl FormatDriver for ZipDriver {
                 if file.encrypted() {
                     return Err(ArchiveError::Encrypted);
                 }
-                let raw_name = file.name().to_owned();
+                // zip 9.x: name() decodes (UTF-8/CP437) and can fail.
+                let raw_name = file.name()?.into_owned();
                 validate_entry_name(&raw_name)?;
                 let kind = if file.is_symlink() {
                     ArchiveEntryKind::Symlink
@@ -179,7 +179,11 @@ mod tests {
         // The archive is also a plain zip for other readers.
         let mut archive =
             zip::ZipArchive::new(std::fs::File::open(&path).expect("open")).expect("open zip");
-        let mut names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .filter_map(|name| name.ok())
+            .map(|name| name.into_owned())
+            .collect();
         names.sort();
         assert!(names.iter().any(|n| n == "top.txt"));
         let mut file = archive.by_name("dir/blob.bin").expect("by name");

@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SOVERA contributors
 
-//! 7z driver (ADR-0017 D3): `sevenz-rust` 0.6.1 with the `compress` feature
-//! only (LZMA2; no AES, and its optional `bzip2` feature stays off because it
-//! pins `bzip2 ^0.4`, so bzip2-codec 7z entries fail with a clear error).
+//! 7z driver (ADR-0017 D3): `sevenz-rust2` 0.27 (the maintained fork of the
+//! unmaintained `sevenz-rust`, RUSTSEC-2026-0245/0246) with the `compress`
+//! feature only (LZMA2 writes; no AES, and no bzip2 codec, so bzip2-codec
+//! entries fail with a clear unsupported error). This driver never calls
+//! the crate's decompress-to-path helpers; every entry name is validated
+//! by [`crate::guard`] before it is indexed or read.
 //!
 //! Indexing reads the archive header only (`reader.archive().files`).
 //! Reading one entry runs `for_each_entries`, consuming the folder stream in
 //! order to the requested entry — for solid archives the bytes before the
 //! target must be decompressed to reach it, which the driver does and
 //! discards (counted, capped). Writing pushes one archive entry per file
-//! (LZMA2, the `sevenz-rust` default) with names stored verbatim.
+//! (LZMA2, the crate default) with names stored verbatim.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use sevenz_rust::{Password, SevenZReader, SevenZWriter};
+use sevenz_rust2::{ArchiveReader, ArchiveWriter, Password};
 
 use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
@@ -27,7 +30,7 @@ use crate::{ArchiveError, ArchiveFormat, FormatDriver};
 /// 7z container driver.
 pub(crate) struct SevenZDriver;
 
-fn map_error(error: sevenz_rust::Error) -> ArchiveError {
+fn map_error(error: sevenz_rust2::Error) -> ArchiveError {
     let detail = error.to_string();
     let lower = detail.to_lowercase();
     if lower.contains("password") || lower.contains("encrypt") {
@@ -39,11 +42,10 @@ fn map_error(error: sevenz_rust::Error) -> ArchiveError {
     }
 }
 
-fn open_reader(source: &Path) -> Result<(SevenZReader<File>, u64), ArchiveError> {
+fn open_reader(source: &Path) -> Result<ArchiveReader<File>, ArchiveError> {
     let file = File::open(source)?;
-    let len = file.metadata()?.len();
-    let reader = SevenZReader::new(file, len, Password::empty()).map_err(map_error)?;
-    Ok((reader, len))
+    // sevenz-rust2 derives the stream length itself; no reader_len needed.
+    ArchiveReader::new(file, Password::empty()).map_err(map_error)
 }
 
 impl FormatDriver for SevenZDriver {
@@ -52,7 +54,7 @@ impl FormatDriver for SevenZDriver {
     }
 
     fn index(&self, source: &Path, limits: &Limits) -> Result<ArchiveIndex, ArchiveError> {
-        let (reader, _len) = open_reader(source)?;
+        let reader = open_reader(source)?;
         let mut index = ArchiveIndex::new();
         for (i, file) in reader.archive().files.iter().enumerate() {
             limits.check_entry_count(i + 1)?;
@@ -61,6 +63,9 @@ impl FormatDriver for SevenZDriver {
                     .warnings
                     .push(format!("skipped 7z anti-item '{}'", file.name()));
                 continue;
+            }
+            if reader.archive().is_file_encrypted(i) {
+                return Err(ArchiveError::Encrypted);
             }
             let raw_name = file.name().replace('\\', "/");
             validate_entry_name(&raw_name)?;
@@ -73,8 +78,8 @@ impl FormatDriver for SevenZDriver {
                 inner: normalize_entry_name(&raw_name),
                 kind,
                 size: file.size(),
-                // sevenz-rust's FileTime has no dependency-free Unix
-                // conversion in this crate; timestamps stay unknown.
+                // sevenz-rust2 timestamps (NtTime) are not converted here;
+                // they stay unknown rather than guessed.
                 modified: None,
                 codec: "7z".to_owned(),
                 offset: i as u64,
@@ -85,7 +90,7 @@ impl FormatDriver for SevenZDriver {
     }
 
     fn read_entry(&self, source: &Path, entry: &ArchiveEntry) -> Result<Vec<u8>, ArchiveError> {
-        let (mut reader, _len) = open_reader(source)?;
+        let mut reader = open_reader(source)?;
         let target = entry.inner.clone();
         let found: RefCell<Option<Vec<u8>>> = RefCell::new(None);
         // The closure runs once per entry with that entry's byte stream and
@@ -118,12 +123,12 @@ impl FormatDriver for SevenZDriver {
     }
 
     fn write_archive(&self, dest: &Path, entries: &[WriteEntry]) -> Result<(), ArchiveError> {
-        let mut writer = SevenZWriter::create(dest).map_err(map_error)?;
+        let mut writer = ArchiveWriter::create(dest).map_err(map_error)?;
         for entry in entries {
-            // sevenz-rust stores entry names verbatim; build the record
+            // sevenz-rust2 stores entry names verbatim; build the record
             // directly so inner paths round-trip exactly (no staging dir,
             // no source-path prefix surprises).
-            let mut record = sevenz_rust::SevenZArchiveEntry::default();
+            let mut record = sevenz_rust2::ArchiveEntry::default();
             record.name = entry.name.clone();
             record.is_directory = entry.is_dir;
             record.has_stream = !entry.is_dir;
@@ -138,8 +143,8 @@ impl FormatDriver for SevenZDriver {
                     .map_err(map_error)?;
             }
         }
-        // SevenZWriter::finish returns the underlying writer and reports
-        // failures as io::Error, not sevenz_rust::Error.
+        // ArchiveWriter::finish returns the underlying writer; map either
+        // error flavour through Display.
         writer
             .finish()
             .map_err(|error| ArchiveError::Io(error.to_string()))?;

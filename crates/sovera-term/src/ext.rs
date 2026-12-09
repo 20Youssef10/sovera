@@ -1253,21 +1253,20 @@ mod tests {
         assert!(matches!(unsafe_id, CliError::NotFound(_)));
         assert_eq!(unsafe_id.exit_code(), 6);
 
-        for tier in ["native"] {
-            let src = write_source_ext(
-                dir.path(),
-                &format!("src-{tier}"),
-                &format!("dev.example.{tier}"),
-                "0.1.0",
-                tier,
-                "entry.bin",
-                "",
-            );
-            let error = install_with(&manager, &src, false, false, true)
-                .expect_err("unavailable tier must be refused before install");
-            assert!(matches!(error, CliError::Backend(_)), "{tier}: {error:?}");
-            assert_eq!(error.exit_code(), 5);
-        }
+        let tier = "native";
+        let src = write_source_ext(
+            dir.path(),
+            &format!("src-{tier}"),
+            &format!("dev.example.{tier}"),
+            "0.1.0",
+            tier,
+            "entry.bin",
+            "",
+        );
+        let error = install_with(&manager, &src, false, false, true)
+            .expect_err("unavailable tier must be refused before install");
+        assert!(matches!(error, CliError::Backend(_)), "{tier}: {error:?}");
+        assert_eq!(error.exit_code(), 5);
         assert!(manager.list().is_empty(), "refused tiers are not installed");
 
         // The JS tier loads in this build (sovera-ext default `js`

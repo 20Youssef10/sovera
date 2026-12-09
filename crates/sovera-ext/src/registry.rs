@@ -239,16 +239,19 @@ fn extract_package(package_zip: &Path, dest: &Path) -> Result<(), ExtError> {
         let mut entry = archive.by_index(index).map_err(|error| {
             ExtError::InvalidManifest(format!("cannot read zip entry: {error}"))
         })?;
+        // zip 9.x: name() is a fallible decode; only used for diagnostics.
+        let display_name = entry
+            .name()
+            .map(|name| name.into_owned())
+            .unwrap_or_default();
         if entry.is_symlink() {
             return Err(ExtError::InvalidManifest(format!(
-                "symlink entry in package: {}",
-                entry.name()
+                "symlink entry in package: {display_name}"
             )));
         }
         let Some(rel) = entry.enclosed_name() else {
             return Err(ExtError::InvalidManifest(format!(
-                "unsafe zip entry path: {}",
-                entry.name()
+                "unsafe zip entry path: {display_name}"
             )));
         };
         let out_path = dest.join(rel);

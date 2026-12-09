@@ -89,11 +89,11 @@ fn parse_rg_line(line: &str, root: &str) -> Option<(String, usize)> {
             let rest = &line[i + 1..];
             let mut fields = rest.splitn(4, ':');
             let (line_no, col, tail) = (fields.next(), fields.next(), fields.next());
-            if let (Some(line_no), Some(col), Some(_)) = (line_no, col, tail) {
-                if let (Ok(line_no), Ok(_col)) = (line_no.parse::<usize>(), col.parse::<usize>()) {
-                    let path = &line[..i];
-                    return Some((rel_of(path, root), line_no));
-                }
+            if let (Some(line_no), Some(col), Some(_)) = (line_no, col, tail)
+                && let (Ok(line_no), Ok(_col)) = (line_no.parse::<usize>(), col.parse::<usize>())
+            {
+                let path = &line[..i];
+                return Some((rel_of(path, root), line_no));
             }
         }
         i += 1;

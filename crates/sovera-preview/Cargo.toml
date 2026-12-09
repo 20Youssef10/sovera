@@ -18,7 +18,7 @@ syntect.workspace = true
 thiserror.workspace = true
 
 pdfium-render = { version = "0.8", optional = true }
-zip = { version = "2", optional = true }
+zip = { version = "9", default-features = false, optional = true }
 
 [features]
 default = []
