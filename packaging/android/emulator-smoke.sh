@@ -27,17 +27,16 @@ adb pull /sdcard/sovera-ui.png sovera-ui.png
 adb shell uiautomator dump /sdcard/sovera-tree.xml
 adb pull /sdcard/sovera-tree.xml sovera-tree.xml
 
-# Tree/label/role assertions only. UIAutomator exposes authored
-# labels via text/content-desc and roles via class attributes.
+# Tree/label/role assertions only. UIAutomator exposes the injected
+# canonical AccessKit tree (sovera-a11y) via text/content-desc and roles
+# via class attributes. Mobile canonical labels are "Files" (list),
+# "Tab 1" (tab) and "Ready" (status live region); desktop Slint labels
+# are asserted separately by the gui-spike a11y tests.
 test -s sovera-tree.xml
 grep -q '<node' sovera-tree.xml
-label_hits=0
-for label in "File list" "Search" "Status bar" "Files"; do
-  if grep -Eq "content-desc=\"$label\"|text=\"$label\"" sovera-tree.xml; then
-    label_hits=$((label_hits + 1))
-  fi
-done
-test "$label_hits" -ge 2 || { echo "expected >=2 authored a11y labels, got $label_hits"; exit 1; }
+grep -Eq 'content-desc="Files"|text="Files"' sovera-tree.xml || { echo "mobile a11y list label 'Files' missing"; exit 1; }
+grep -Eq 'content-desc="Tab 1"|text="Tab 1"' sovera-tree.xml || { echo "mobile a11y tab label 'Tab 1' missing"; exit 1; }
+grep -Eq 'content-desc="Ready"|text="Ready"' sovera-tree.xml || { echo "mobile a11y status label 'Ready' missing"; exit 1; }
 grep -q 'class="' sovera-tree.xml || { echo "no role/class attributes in a11y tree"; exit 1; }
 echo "Tree/label/role smoke passed. Spoken TalkBack output is NOT verified in CI."
 
