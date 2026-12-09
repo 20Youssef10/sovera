@@ -191,14 +191,12 @@ mod tests {
             "abc123".to_owned(),
             Arc::new(LocalBackend::new()) as Arc<dyn VfsBackend>,
         );
-        // Built textually via local() so the test does not depend on the
-        // archive scheme having landed in sovera-vfs yet.
-        let path = VfsPath::local("sovera://archive/abc123/inner.txt");
+        let path = VfsPath::archive("abc123", "inner.txt");
         let backend = mounts.backend_for(&path).expect("archive backend");
         assert_eq!(backend.scheme(), "local");
         assert_eq!(mounts.archive_oids(), vec!["abc123".to_owned()]);
 
-        let missing = VfsPath::local("sovera://archive/nope/inner.txt");
+        let missing = VfsPath::archive("nope", "inner.txt");
         assert!(matches!(
             mounts.backend_for(&missing),
             Err(VfsError::Unsupported(_))
