@@ -740,8 +740,19 @@ mod tests {
         dir
     }
 
+    /// Escapes a filesystem path for interpolation into a TOML basic
+    /// string: Windows temp paths contain backslashes (`C:\\Users\\...`),
+    /// which TOML would otherwise read as escape sequences (invalid
+    /// unicode escapes included).
+    fn toml_escape(value: &str) -> String {
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
     fn read_capability_block(scope: &str) -> String {
-        format!("[[capabilities]]\nkind = \"fs-read\"\nvalue = \"{scope}\"\n")
+        format!(
+            "[[capabilities]]\nkind = \"fs-read\"\nvalue = \"{}\"\n",
+            toml_escape(scope)
+        )
     }
 
     #[test]
@@ -826,7 +837,7 @@ mod tests {
 
         let widened_caps = format!(
             "[[capabilities]]\nkind = \"fs-write\"\nvalue = \"{}/out/**\"\n",
-            dir.path().display()
+            toml_escape(&dir.path().display().to_string())
         );
         let src_v2 = write_source_ext(
             dir.path(),
