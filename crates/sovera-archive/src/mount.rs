@@ -112,13 +112,11 @@ pub struct ArchiveRegistry {
 
 impl std::fmt::Debug for ArchiveRegistry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut oids: Vec<&str> = self
+        let mounts = self
             .mounts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .map(String::as_str)
-            .collect();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut oids: Vec<&str> = mounts.keys().map(String::as_str).collect();
         oids.sort_unstable();
         formatter
             .debug_struct("ArchiveRegistry")

@@ -178,7 +178,8 @@ mod tests {
         assert_eq!(hash(&read_back), hash(&payload));
 
         // The archive is also a plain zip for other readers.
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).expect("open"));
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&path).expect("open")).expect("open zip");
         let mut names: Vec<String> = archive.file_names().map(str::to_owned).collect();
         names.sort();
         assert!(names.iter().any(|n| n == "top.txt"));
