@@ -294,7 +294,7 @@ impl<R: Read> Read for VerifiedReader<R> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_entry_name, validate_entry_name, CountingReader, Limits, VerifiedReader,
+        CountingReader, Limits, VerifiedReader, normalize_entry_name, validate_entry_name,
     };
     use crate::ArchiveError;
     use std::io::Read;

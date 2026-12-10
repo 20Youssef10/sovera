@@ -666,7 +666,11 @@ impl TuiApp {
             pane.all_entries = entries;
             pane.apply_view();
         }
-        *self.state.frecency.entry(path.as_str().to_owned()).or_insert(0) += 1;
+        *self
+            .state
+            .frecency
+            .entry(path.as_str().to_owned())
+            .or_insert(0) += 1;
         self.state.status = path.to_string();
     }
 
@@ -1317,7 +1321,11 @@ impl TuiApp {
             // view change between marking and renaming renames the marked
             // files, never their current-row neighbours.
             let entries: Vec<Entry> = if pane.marked.is_empty() {
-                pane.entries.get(pane.selected).cloned().into_iter().collect()
+                pane.entries
+                    .get(pane.selected)
+                    .cloned()
+                    .into_iter()
+                    .collect()
             } else {
                 pane.marked_entries().into_iter().cloned().collect()
             };
@@ -1776,8 +1784,7 @@ fn apply_ext_actions(app: &mut TuiApp, manager: Option<&sovera_ext::ExtensionMan
         for action in &actions {
             eprintln!("sovera-tui: dropping extension action {action:?} (no manager)");
         }
-        app.state_mut().status =
-            "Extension change not applied (manager unavailable)".to_owned();
+        app.state_mut().status = "Extension change not applied (manager unavailable)".to_owned();
         return;
     };
     for action in &actions {

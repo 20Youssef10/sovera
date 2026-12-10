@@ -198,7 +198,11 @@ async fn resolve_symlink_components(
     'resolve: for _ in 0..MAX_SYMLINK_RESOLUTIONS {
         let absolute = current.starts_with('/');
         let components: Vec<&str> = current.split('/').filter(|part| !part.is_empty()).collect();
-        let mut prefix = if absolute { "/".to_owned() } else { String::new() };
+        let mut prefix = if absolute {
+            "/".to_owned()
+        } else {
+            String::new()
+        };
         for (index, component) in components.iter().enumerate() {
             if !prefix.is_empty() && !prefix.ends_with('/') {
                 prefix.push('/');
@@ -1483,7 +1487,10 @@ mod tests {
                 &json!({"path": path.display().to_string()}),
             )
         };
-        assert_eq!(read(&docs.join("real.txt")).expect("real read"), json!("real"));
+        assert_eq!(
+            read(&docs.join("real.txt")).expect("real read"),
+            json!("real")
+        );
         // Through a symlinked directory, and through a file symlink:
         // the lexical path is inside the grant, the resolved path is
         // not, so both must be denied before any open.
@@ -1556,7 +1563,10 @@ mod tests {
             "::ffff:169.254.169.254",
         ] {
             let ip: IpAddr = denied.parse().expect("parse test address");
-            assert!(is_non_global_ip(ip), "{denied} must be classified non-global");
+            assert!(
+                is_non_global_ip(ip),
+                "{denied} must be classified non-global"
+            );
         }
         for allowed in [
             "8.8.8.8",

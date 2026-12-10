@@ -28,10 +28,10 @@ use std::sync::{Arc, OnceLock};
 
 use accesskit::NodeId;
 use sovera_a11y::{
-    node_id_for_row, row_index_from_node_id as a11y_row_index_from_node_id, A11yIntent, ALERT_ID,
-    DIALOG_ID, LIST_ID, PREVIEW_ID, ROOT_ID, STATUS_ID, TAB_ID_BASE,
+    A11yIntent, ALERT_ID, DIALOG_ID, LIST_ID, PREVIEW_ID, ROOT_ID, STATUS_ID, TAB_ID_BASE,
+    node_id_for_row, row_index_from_node_id as a11y_row_index_from_node_id,
 };
-use sovera_gui::{a11y_intent_for_gui_action, GuiAction};
+use sovera_gui::{GuiAction, a11y_intent_for_gui_action};
 use sovera_vfs::SafCaps;
 
 /// Opaque, safe handle for the Android host `View` supplied by `A11yBridge`.
@@ -543,7 +543,10 @@ mod tests {
         assert!(!is_tree_uri(&document));
 
         let flags = |entries: &[(&String, i32)]| -> BTreeMap<String, i32> {
-            entries.iter().map(|(uri, bits)| ((*uri).clone(), *bits)).collect()
+            entries
+                .iter()
+                .map(|(uri, bits)| ((*uri).clone(), *bits))
+                .collect()
         };
 
         // Empty retained set: the authoritative envelope is empty, even

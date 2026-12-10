@@ -345,8 +345,8 @@ pub(crate) struct PendingWrite {
 /// total caps before the file is read).
 fn read_journal_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| io_context("read journal temp", path, error))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|error| io_context("read journal temp", path, error))?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 32 * 1024];
     loop {

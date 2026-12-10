@@ -581,10 +581,7 @@ impl SafBackend {
     /// Resolves the full trail and returns `(uri, final child row)`.
     ///
     /// Only meaningful for non-empty trails; callers check `names` first.
-    async fn resolve_final(
-        &self,
-        location: &SafLocation,
-    ) -> Result<(String, SafChild), VfsError> {
+    async fn resolve_final(&self, location: &SafLocation) -> Result<(String, SafChild), VfsError> {
         let (uri, child) = self.resolve_step(location, location.names.len()).await?;
         match child {
             Some(child) => Ok((uri, child)),
@@ -601,9 +598,7 @@ impl SafBackend {
     async fn find_child(&self, parent: &str, name: &str) -> Result<Option<SafChild>, VfsError> {
         let children = self.list_children(parent).await?;
         self.authorised_children(&children)?;
-        let mut matches = children
-            .into_iter()
-            .filter(|child| child.name == name);
+        let mut matches = children.into_iter().filter(|child| child.name == name);
         match (matches.next(), matches.next()) {
             (None, _) => Ok(None),
             (Some(only), None) => Ok(Some(only)),
@@ -835,10 +830,7 @@ impl VfsBackend for SafBackend {
                 children = self.list_children(&parent).await?;
                 continue;
             }
-            if children
-                .iter()
-                .any(|child| child.name == name.as_str())
-            {
+            if children.iter().any(|child| child.name == name.as_str()) {
                 return Err(VfsError::Io(format!(
                     "{parent}/{name}: exists and is not a directory"
                 )));
@@ -994,9 +986,7 @@ impl VfsBackend for SafBackend {
         let wanted = target.names.last().cloned().unwrap_or_default();
         // WS8 HIGH-5: an ambiguous destination name must never be acted on
         // (in particular, Overwrite must not delete a guessed first row).
-        let mut named = children
-            .iter()
-            .filter(|child| child.name == wanted);
+        let mut named = children.iter().filter(|child| child.name == wanted);
         let existing = named.next().cloned();
         if named.next().is_some() {
             return Err(VfsError::Io(format!(
@@ -1147,11 +1137,7 @@ impl SafBackend {
     /// `create`/`copy`/`rename` calls, where the returned URI — not the
     /// display name, which the provider may have auto-adjusted — is the
     /// ground truth for what landed.
-    async fn child_by_uri(
-        &self,
-        parent: &str,
-        uri: &str,
-    ) -> Result<Option<SafChild>, VfsError> {
+    async fn child_by_uri(&self, parent: &str, uri: &str) -> Result<Option<SafChild>, VfsError> {
         let children = self.list_children(parent).await?;
         self.authorised_children(&children)?;
         Ok(children.into_iter().find(|child| child.uri == uri))
@@ -1236,9 +1222,7 @@ fn unique_named_child(
     name: &str,
     parent_uri: &str,
 ) -> Result<SafChild, VfsError> {
-    let mut matches = children
-        .into_iter()
-        .filter(|child| child.name == name);
+    let mut matches = children.into_iter().filter(|child| child.name == name);
     match (matches.next(), matches.next()) {
         (Some(only), None) => Ok(only),
         (Some(_), Some(_)) => Err(VfsError::Io(format!(
@@ -1997,8 +1981,7 @@ mod tests {
         // sole ownership of a raw descriptor cannot be checked by the type
         // system, so callers must opt in via `unsafe`. Its ownership is
         // exercised by the open_read/open_write test above.
-        let _wrapper: unsafe fn(i32) -> Result<std::os::fd::OwnedFd, VfsError> =
-            owned_fd_from_jint;
+        let _wrapper: unsafe fn(i32) -> Result<std::os::fd::OwnedFd, VfsError> = owned_fd_from_jint;
     }
 
     #[test]

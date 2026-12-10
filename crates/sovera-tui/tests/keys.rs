@@ -12,14 +12,14 @@
 mod support;
 
 use crossterm::event::KeyCode;
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 use sovera_tui::{
-    render_state, AppState, DialogKind, ExtAction, ExtStatus, Keymap, TuiApp, TuiOutcome,
-    KEYMAP_PRESETS,
+    AppState, DialogKind, ExtAction, ExtStatus, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome,
+    render_state,
 };
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
-use support::{flatten, press, FixtureDir};
+use support::{FixtureDir, flatten, press};
 
 fn seeded_entry(name: &str, kind: EntryKind) -> Entry {
     Entry {

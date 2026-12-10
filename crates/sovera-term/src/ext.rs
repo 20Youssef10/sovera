@@ -43,14 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_core::{scope_matches, Capability as CoreCapability, GrantStore, Store};
+use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
 use sovera_ext::{
-    install_from_index, parse_manifest, verify_index, Capability as ExtCapability,
-    CapabilityGateway, ExtError, ExtStatus, ExtensionManager, ExtensionManifest, ExtensionTier,
-    RegistryClient, RegistryEntry, RegistryIndex, UreqTransport, PRODUCTION_REGISTRY_PUBKEY,
+    Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
+    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryClient, RegistryEntry,
+    RegistryIndex, UreqTransport, install_from_index, parse_manifest, verify_index,
 };
 
-use crate::{render_command_json, CliError, SCHEMA_VERSION};
+use crate::{CliError, SCHEMA_VERSION, render_command_json};
 
 /// Directory holding user configuration and state.
 ///
@@ -1157,20 +1157,24 @@ mod tests {
 
         let status = manager.info("dev.example.tagger").expect("status");
         assert!(status.enabled && !status.needs_regrant);
-        assert!(manager
-            .gateway()
-            .grants()
-            .check_subject(
-                "dev.example.tagger",
-                CoreCapability::FsRead,
-                &format!("{scope}/a.txt")
-            )
-            .expect("per-extension grant check"));
-        assert!(!manager
-            .gateway()
-            .grants()
-            .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
-            .expect("core grant check"));
+        assert!(
+            manager
+                .gateway()
+                .grants()
+                .check_subject(
+                    "dev.example.tagger",
+                    CoreCapability::FsRead,
+                    &format!("{scope}/a.txt")
+                )
+                .expect("per-extension grant check")
+        );
+        assert!(
+            !manager
+                .gateway()
+                .grants()
+                .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
+                .expect("core grant check")
+        );
 
         let listed = list_with(&manager, true).expect("list json");
         let document: serde_json::Value = serde_json::from_str(&listed).expect("valid JSON");

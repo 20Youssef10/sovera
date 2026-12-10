@@ -246,10 +246,7 @@ pub fn resolve_open_target(root: &str, path: &str) -> String {
     if path.contains("://") || Path::new(path).is_absolute() {
         return path.to_owned();
     }
-    Path::new(root)
-        .join(path)
-        .to_string_lossy()
-        .into_owned()
+    Path::new(root).join(path).to_string_lossy().into_owned()
 }
 
 /// Original `PALETTE_COMMANDS` indices matching `query`, in display order.
@@ -988,10 +985,7 @@ fn maybe_spawn_listing(
                     (
                         row.name.to_string(),
                         kind,
-                        format!(
-                            "{summary}\nModified: {}\nSize: {}",
-                            row.modified, row.size
-                        ),
+                        format!("{summary}\nModified: {}\nSize: {}", row.modified, row.size),
                     )
                 });
                 Ok((rows, preview))
@@ -1008,8 +1002,7 @@ fn maybe_spawn_listing(
                         guard.error = None;
                         match preview {
                             Some((name, kind, detail)) => {
-                                guard.preview_key =
-                                    Some((request.root.clone(), name));
+                                guard.preview_key = Some((request.root.clone(), name));
                                 guard.preview_kind = kind;
                                 guard.preview_detail = detail;
                             }
@@ -1034,7 +1027,12 @@ fn maybe_spawn_listing(
         // dropped the next `refresh_ui` applies it; the wake-up only needs
         // to repaint promptly and to spawn any pending follow-up.
         if let Err(error) = slint::invoke_from_event_loop(move || {
-            apply_listing_result(&handler_weak, &handler_controller, &handler_cache, generation);
+            apply_listing_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_cache,
+                generation,
+            );
         }) {
             eprintln!("sovera-gui: listing wake-up failed: {error}");
         }
@@ -1179,9 +1177,6 @@ mod tests {
         assert_eq!(parse_colour("red"), slint::Color::from_rgb_u8(0, 0, 0));
         // Six bytes, three two-byte characters: byte-index slicing would
         // panic here; the `get` ranges must degrade to black.
-        assert_eq!(
-            parse_colour("#ééé"),
-            slint::Color::from_rgb_u8(0, 0, 0)
-        );
+        assert_eq!(parse_colour("#ééé"), slint::Color::from_rgb_u8(0, 0, 0));
     }
 }

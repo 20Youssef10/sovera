@@ -283,9 +283,9 @@ mod tests {
     #[cfg(feature = "rar")]
     #[test]
     fn rar_driver_lists_and_reads_hand_built_store_archive() {
+        use crate::FormatDriver;
         use crate::guard::Limits;
         use crate::rar_backend::RarDriver;
-        use crate::FormatDriver;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sample.rar");
@@ -311,9 +311,9 @@ mod tests {
     #[cfg(feature = "rar")]
     #[test]
     fn rar_duplicate_names_read_the_last_occurrence() {
+        use crate::FormatDriver;
         use crate::guard::Limits;
         use crate::rar_backend::RarDriver;
-        use crate::FormatDriver;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dup.rar");
@@ -339,9 +339,9 @@ mod tests {
     fn rar_stub_refuses_without_the_feature() {
         #[cfg(not(feature = "rar"))]
         {
+            use crate::FormatDriver;
             use crate::guard::Limits;
             use crate::rar_backend::RarDriver;
-            use crate::FormatDriver;
 
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("sample.rar");

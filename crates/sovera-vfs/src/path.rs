@@ -604,7 +604,7 @@ fn normalise(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{VfsPath, SAF_URI_PREFIX};
+    use super::{SAF_URI_PREFIX, VfsPath};
     use crate::VfsError;
 
     const SAF_ROOT: &str =

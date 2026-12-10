@@ -303,8 +303,8 @@ impl ArchiveRegistry {
         // Refuse a pre-planted symlinked temp directory escaping the
         // temp root, and create the file with create_new (0600 on Unix)
         // instead of writing through a predictable path (audit H-10/M7).
-        let canonical_temp = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let canonical_temp =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
         let canonical_dir = std::fs::canonicalize(&dir)?;
         if !canonical_dir.starts_with(&canonical_temp) {
             return Err(ArchiveError::Io(format!(

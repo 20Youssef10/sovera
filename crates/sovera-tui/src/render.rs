@@ -8,11 +8,11 @@
 //! the normal layout; the picker uses a deliberately minimal single-list
 //! layout.
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table};
-use ratatui::Frame;
 use sovera_vfs::EntryKind;
 
 use crate::state::{AppState, DialogKind, Mode, TransferRowState};

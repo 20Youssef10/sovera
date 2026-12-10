@@ -148,7 +148,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{capabilities, platform, HotkeyAction, NativeBridge, NativeError};
+    use super::{HotkeyAction, NativeBridge, NativeError, capabilities, platform};
 
     const KNOWN_PLATFORMS: [&str; 6] = ["windows", "macos", "linux", "android", "ios", "unknown"];
     const BRIDGES: [&str; 2] = ["file-dialogs", "global-hotkeys"];

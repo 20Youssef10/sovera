@@ -16,13 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
-use sovera_a11y::{tree_for_snapshot, A11yIntent, A11yTree};
+use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
+    A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
     configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
-    set_facade, A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
+    set_facade,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 

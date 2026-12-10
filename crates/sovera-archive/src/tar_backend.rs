@@ -20,10 +20,10 @@ use std::sync::mpsc::SyncSender;
 
 use tar::{Archive, Builder, EntryType, Header};
 
-use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
+use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
-use crate::{read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver};
+use crate::{ArchiveError, ArchiveFormat, ChannelReader, FormatDriver, read_capped_limited};
 
 /// Outer compression of a tar stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -114,7 +114,8 @@ impl ArchiveIndex {
             *existing = entry;
             self.rebuild_positions();
         } else {
-            self.positions.insert(entry.inner.clone(), self.entries.len());
+            self.positions
+                .insert(entry.inner.clone(), self.entries.len());
             self.entries.push(entry);
         }
     }
@@ -125,7 +126,9 @@ impl ArchiveIndex {
     fn rebuild_positions(&mut self) {
         self.positions.clear();
         for (position, entry) in self.entries.iter().enumerate() {
-            self.positions.entry(entry.inner.clone()).or_insert(position);
+            self.positions
+                .entry(entry.inner.clone())
+                .or_insert(position);
         }
     }
 

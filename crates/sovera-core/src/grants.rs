@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sovera_vfs::VfsPath;
 use thiserror::Error;
 
-use crate::store::{sql, unix_now, Store, StoreError};
+use crate::store::{Store, StoreError, sql, unix_now};
 
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS grants (
@@ -554,7 +554,7 @@ fn is_direct_child_of(prefix: &str, path: &str) -> bool {
 mod tests {
     use std::str::FromStr;
 
-    use super::{scope_matches, Capability, GrantError, GrantStore};
+    use super::{Capability, GrantError, GrantStore, scope_matches};
 
     #[test]
     fn capability_names_round_trip() {
@@ -728,29 +728,39 @@ mod tests {
         store
             .grant(Capability::FsRead, "/home/sam")
             .expect("grant exact");
-        assert!(store
-            .check(Capability::FsRead, "/home/sam")
-            .expect("check exact"));
-        assert!(!store
-            .check(Capability::FsRead, "/home/sam/a.txt")
-            .expect("exact scope must not cover descendants"));
+        assert!(
+            store
+                .check(Capability::FsRead, "/home/sam")
+                .expect("check exact")
+        );
+        assert!(
+            !store
+                .check(Capability::FsRead, "/home/sam/a.txt")
+                .expect("exact scope must not cover descendants")
+        );
 
         store
             .grant(Capability::FsWrite, "/home/sam/**")
             .expect("grant recursive");
-        assert!(store
-            .check(Capability::FsWrite, "/home/sam/Downloads/a.txt")
-            .expect("check recursive"));
+        assert!(
+            store
+                .check(Capability::FsWrite, "/home/sam/Downloads/a.txt")
+                .expect("check recursive")
+        );
 
         store
             .grant(Capability::FsTrash, "/home/sam/*")
             .expect("grant direct child");
-        assert!(store
-            .check(Capability::FsTrash, "/home/sam/a.txt")
-            .expect("check direct child"));
-        assert!(!store
-            .check(Capability::FsTrash, "/home/sam/Downloads/a.txt")
-            .expect("direct child scope must not cover grandchildren"));
+        assert!(
+            store
+                .check(Capability::FsTrash, "/home/sam/a.txt")
+                .expect("check direct child")
+        );
+        assert!(
+            !store
+                .check(Capability::FsTrash, "/home/sam/Downloads/a.txt")
+                .expect("direct child scope must not cover grandchildren")
+        );
     }
 
     #[test]
@@ -760,9 +770,11 @@ mod tests {
             .grant(Capability::NetFetch, "*")
             .expect("grant wildcard");
 
-        assert!(store
-            .check(Capability::NetFetch, "https://example.invalid/feed")
-            .expect("check wildcard"));
+        assert!(
+            store
+                .check(Capability::NetFetch, "https://example.invalid/feed")
+                .expect("check wildcard")
+        );
     }
 
     #[test]
@@ -772,9 +784,11 @@ mod tests {
             .grant(Capability::FsRead, "/home/sam/**")
             .expect("grant read");
 
-        assert!(!store
-            .check(Capability::FsWrite, "/home/sam/a.txt")
-            .expect("different capability must be denied"));
+        assert!(
+            !store
+                .check(Capability::FsWrite, "/home/sam/a.txt")
+                .expect("different capability must be denied")
+        );
     }
 
     #[test]
@@ -787,18 +801,26 @@ mod tests {
             .grant(Capability::FsRead, "/tmp/**")
             .expect("grant second");
 
-        assert!(store
-            .revoke(Capability::FsRead, "/home/sam/**")
-            .expect("revoke first"));
-        assert!(!store
-            .check(Capability::FsRead, "/home/sam/a.txt")
-            .expect("revoked scope must be denied"));
-        assert!(store
-            .check(Capability::FsRead, "/tmp/a.txt")
-            .expect("other scope must survive"));
-        assert!(!store
-            .revoke(Capability::FsRead, "/home/sam/**")
-            .expect("second revoke is a no-op"));
+        assert!(
+            store
+                .revoke(Capability::FsRead, "/home/sam/**")
+                .expect("revoke first")
+        );
+        assert!(
+            !store
+                .check(Capability::FsRead, "/home/sam/a.txt")
+                .expect("revoked scope must be denied")
+        );
+        assert!(
+            store
+                .check(Capability::FsRead, "/tmp/a.txt")
+                .expect("other scope must survive")
+        );
+        assert!(
+            !store
+                .revoke(Capability::FsRead, "/home/sam/**")
+                .expect("second revoke is a no-op")
+        );
     }
 
     #[test]
@@ -839,9 +861,11 @@ mod tests {
         }
 
         let reopened = GrantStore::open(&path).expect("reopen store");
-        assert!(reopened
-            .check(Capability::ExtLoadNative, "/opt/sovera/ext/sample.so")
-            .expect("check persisted grant"));
+        assert!(
+            reopened
+                .check(Capability::ExtLoadNative, "/opt/sovera/ext/sample.so")
+                .expect("check persisted grant")
+        );
         assert_eq!(reopened.list().expect("list persisted grants").len(), 1);
     }
 
@@ -853,16 +877,22 @@ mod tests {
         store
             .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
             .expect("grant a");
-        assert!(store
-            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-            .expect("exact subject check"));
-        assert!(!store
-            .check_subject("dev.example.b", Capability::FsRead, "/data/x.txt")
-            .expect("other subject must not inherit a's grant"));
+        assert!(
+            store
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("exact subject check")
+        );
+        assert!(
+            !store
+                .check_subject("dev.example.b", Capability::FsRead, "/data/x.txt")
+                .expect("other subject must not inherit a's grant")
+        );
         // Core-subject legacy checks must not see extension-subject rows.
-        assert!(!store
-            .check(Capability::FsRead, "/data/x.txt")
-            .expect("core must not see a's grant"));
+        assert!(
+            !store
+                .check(Capability::FsRead, "/data/x.txt")
+                .expect("core must not see a's grant")
+        );
 
         store
             .grant_subject(WILDCARD_SUBJECT, Capability::FsRead, "/wild/**")
@@ -875,9 +905,11 @@ mod tests {
                 "wildcard row must satisfy {subject}"
             );
         }
-        assert!(store
-            .check(Capability::FsRead, "/wild/x.txt")
-            .expect("legacy core check sees wildcard rows"));
+        assert!(
+            store
+                .check(Capability::FsRead, "/wild/x.txt")
+                .expect("legacy core check sees wildcard rows")
+        );
 
         // Legacy grant delegates to the core subject.
         store
@@ -889,9 +921,11 @@ mod tests {
         assert_eq!(core_rows.len(), 1);
         assert_eq!(core_rows[0].subject, super::CORE_SUBJECT);
         assert_eq!(store.list().expect("legacy list"), core_rows);
-        assert!(!store
-            .check_subject("dev.example.a", Capability::FsWrite, "/core/x.txt")
-            .expect("core rows must not authorise an extension"));
+        assert!(
+            !store
+                .check_subject("dev.example.a", Capability::FsWrite, "/core/x.txt")
+                .expect("core rows must not authorise an extension")
+        );
 
         // list_subject is exact-only: a's rows do not leak into b's list,
         // and wildcard rows are listed under "*" itself.
@@ -912,18 +946,26 @@ mod tests {
         );
 
         // Revoking one subject leaves the others untouched.
-        assert!(store
-            .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
-            .expect("revoke a"));
-        assert!(!store
-            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-            .expect("a revoked"));
-        assert!(store
-            .check_subject("dev.example.b", Capability::FsRead, "/wild/x.txt")
-            .expect("wildcard row survives a's revoke"));
-        assert!(!store
-            .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
-            .expect("second revoke is a no-op"));
+        assert!(
+            store
+                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+                .expect("revoke a")
+        );
+        assert!(
+            !store
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("a revoked")
+        );
+        assert!(
+            store
+                .check_subject("dev.example.b", Capability::FsRead, "/wild/x.txt")
+                .expect("wildcard row survives a's revoke")
+        );
+        assert!(
+            !store
+                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+                .expect("second revoke is a no-op")
+        );
     }
 
     #[test]
@@ -965,16 +1007,20 @@ mod tests {
         assert_eq!(migrated[0].granted_at, 41);
         // Migrated rows still authorise checks (exact-or-wildcard), for the
         // core subject too.
-        assert!(grants
-            .check(Capability::FsRead, "/data/x.txt")
-            .expect("migrated grant checks"));
-        assert!(grants
-            .check_subject(
-                "dev.example.any",
-                Capability::NetFetch,
-                "https://x.invalid/"
-            )
-            .expect("wildcard subject checks for any subject"));
+        assert!(
+            grants
+                .check(Capability::FsRead, "/data/x.txt")
+                .expect("migrated grant checks")
+        );
+        assert!(
+            grants
+                .check_subject(
+                    "dev.example.any",
+                    Capability::NetFetch,
+                    "https://x.invalid/"
+                )
+                .expect("wildcard subject checks for any subject")
+        );
         let version: i32 = grants
             .store()
             .connection()
@@ -995,9 +1041,11 @@ mod tests {
         reopened
             .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
             .expect("per-subject grant after migration");
-        assert!(reopened
-            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-            .expect("per-subject check after migration"));
+        assert!(
+            reopened
+                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+                .expect("per-subject check after migration")
+        );
         // The new primary key keeps the wildcard and per-subject rows apart.
         assert_eq!(
             reopened

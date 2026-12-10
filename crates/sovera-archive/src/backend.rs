@@ -565,11 +565,12 @@ impl VfsBackend for ArchiveBackend {
             // entry is never buffered (audit H3).
             let entry = entry.clone();
             let source = self.mount.source_path().to_path_buf();
-            let stream =
-                tokio::task::spawn_blocking(move || driver_for(format).open_entry_read(&source, &entry))
-                    .await
-                    .map_err(|error| VfsError::Io(format!("open task failed: {error}")))?
-                    .map_err(VfsError::from)?;
+            let stream = tokio::task::spawn_blocking(move || {
+                driver_for(format).open_entry_read(&source, &entry)
+            })
+            .await
+            .map_err(|error| VfsError::Io(format!("open task failed: {error}")))?
+            .map_err(VfsError::from)?;
             return Ok(Box::new(EntryStreamReader::new(stream)));
         }
         // The driver only exposes whole-entry reads (7z/rar): buffer

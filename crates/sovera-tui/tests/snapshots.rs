@@ -16,8 +16,8 @@
 
 mod support;
 
-use ratatui::{backend::TestBackend, Terminal};
-use sovera_tui::{render_state, AppState, DialogKind, ExtStatus, Mode};
+use ratatui::{Terminal, backend::TestBackend};
+use sovera_tui::{AppState, DialogKind, ExtStatus, Mode, render_state};
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 use support::flatten;

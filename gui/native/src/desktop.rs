@@ -10,8 +10,8 @@
 use std::{panic::AssertUnwindSafe, path::Path};
 
 use global_hotkey::{
-    hotkey::{Code, HotKey, CMD_OR_CTRL},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{CMD_OR_CTRL, Code, HotKey},
 };
 
 use crate::{HotkeyAction, NativeError};

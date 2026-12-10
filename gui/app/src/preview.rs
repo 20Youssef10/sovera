@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use sovera_core::{Entry, EntryKind, Session, VfsPath};
-use sovera_preview::{preview_for, PreviewKind};
+use sovera_preview::{PreviewKind, preview_for};
 use sovera_theme::ThemeTokens;
 
 use crate::FileRow;

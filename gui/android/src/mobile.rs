@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
 use sovera_core::{Entry, EntryKind};
-use sovera_gui::{theme_tokens, ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot};
+use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
 
 use crate::{ExtensionRow, FileRow, MobileWindow, SoveraTheme};
@@ -116,7 +116,9 @@ impl ListingCache {
 static LISTING_CACHE: Mutex<ListingCache> = Mutex::new(ListingCache::new());
 
 fn lock_listing_cache() -> MutexGuard<'static, ListingCache> {
-    LISTING_CACHE.lock().unwrap_or_else(|poison| poison.into_inner())
+    LISTING_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// Cached entries for `root` (empty on a miss or a recorded error). The
@@ -372,7 +374,11 @@ fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiErr
         let hit = guard.root.as_deref() == Some(root.as_str());
         (
             hit,
-            if hit { guard.entries.clone() } else { Vec::new() },
+            if hit {
+                guard.entries.clone()
+            } else {
+                Vec::new()
+            },
             hit && guard.error.is_some(),
         )
     };
@@ -381,7 +387,10 @@ fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiErr
     app.clamp_selected(rows.len());
     if hit
         && !has_error
-        && app.snapshot_state().status.starts_with(LISTING_ERROR_PREFIX)
+        && app
+            .snapshot_state()
+            .status
+            .starts_with(LISTING_ERROR_PREFIX)
     {
         app.set_status("Ready");
     }
@@ -436,7 +445,8 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             };
             // Bare names (preview tap) join the current root; absolute
             // paths and SAF URLs pass through unchanged.
-            let target = sovera_gui::resolve_open_target(&app.snapshot_state().root, &path.to_string());
+            let target =
+                sovera_gui::resolve_open_target(&app.snapshot_state().root, &path.to_string());
             app.handle_action(GuiAction::Open(target));
             let _ = refresh(&ui, &mut app, &controller);
         }
@@ -488,7 +498,10 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             }
             let clamped = (index.max(0) as usize).min(count - 1);
             ui.set_active_tab(as_i32(clamped));
-            let tab = ui.get_tabs().row_data(clamped).map(|value| value.to_string());
+            let tab = ui
+                .get_tabs()
+                .row_data(clamped)
+                .map(|value| value.to_string());
             if let Some(tab) = tab {
                 app.handle_action(GuiAction::Open(tab));
             }
@@ -618,8 +631,7 @@ fn listing_runtime() -> Option<&'static tokio::runtime::Runtime> {
 
 pub(crate) fn listing_for(root: &str) -> Result<Vec<Entry>, String> {
     let path = sovera_core::VfsPath::parse(root).map_err(|error| error.to_string())?;
-    let runtime =
-        listing_runtime().ok_or_else(|| String::from("runtime unavailable"))?;
+    let runtime = listing_runtime().ok_or_else(|| String::from("runtime unavailable"))?;
     let session = if path.scheme() == "saf" {
         let backend = SAF_BACKEND
             .read()
@@ -676,11 +688,7 @@ fn listing_status(root: &str, error: &str) -> String {
 /// with marks and modified times rendered faithfully instead of discarded.
 /// Mark indices are display indices; `GuiAction::Search` clears marks on
 /// every query change so they cannot re-point at a different file.
-fn rows_for_entries(
-    entries: &[Entry],
-    marks: &BTreeSet<usize>,
-    search: &str,
-) -> Vec<FileRow> {
+fn rows_for_entries(entries: &[Entry], marks: &BTreeSet<usize>, search: &str) -> Vec<FileRow> {
     let needle = search.to_lowercase();
     entries
         .iter()
@@ -780,10 +788,11 @@ mod tests {
     fn mobile_dispatch_uses_only_shared_actions() {
         let mut app = GuiApp::new().unwrap();
         dispatch(&mut app, "back");
-        assert!(app
-            .snapshot_state()
-            .status
-            .contains("Nothing to go back to"));
+        assert!(
+            app.snapshot_state()
+                .status
+                .contains("Nothing to go back to")
+        );
         dispatch(&mut app, "toggle-mark:2");
         assert!(app.snapshot_state().status.contains("marked row 2"));
     }
