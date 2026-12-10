@@ -1,23 +1,32 @@
 # cargo-dist workspace configuration for SOVERA.
 #
-# Status: M0 packaging skeleton. This is the configuration `dist init` would
-# write; it is checked in so the release shape is reviewable before any release
-# machinery exists. No release workflow is committed yet: at M7 `dist init`
-# (or `dist generate`) emits `.github/workflows/release.yml`, the shell and
-# powershell installer scripts, and the archive/checksum layout, all driven by
-# the settings below. Until then, treat this file as intent, not a working
-# pipeline.
+# Status (corrected 2026-12-11, WS6 M6): INTENT ONLY — NOT A WORKING
+# PIPELINE. A release workflow now exists (`.github/workflows/release.yml`)
+# and it is deliberately plain `cargo build --release`, NOT cargo-dist:
+# `dist init`/`dist generate` is not run by any workflow, and nothing in
+# CI reads this file. The `[dist]` settings below (installers, targets)
+# describe a possible future shape only. In particular, no shell or
+# PowerShell installer script is generated from this file, and the
+# aarch64-linux-gnu / aarch64-apple-darwin targets listed below are
+# NOT built by release.yml (desktop archives are x86_64 only; aarch64
+# Apple Silicon appears in CI only as a compile cross-check). Treat the
+# committed release workflow, not this file, as the source of truth for
+# what a release contains. If cargo-dist is ever adopted for real, the
+# hand-rolled parallels in release.yml should be removed at the same
+# time rather than left to describe a second, fictional pipeline.
 #
-# Artifacts produced from this workspace:
+# Binaries a future dist-based pipeline would package (today these are
+# built and archived by release.yml's plain `cargo build` instead):
 #   - sovera         (crates/sovera-term)      multi-call CLI + TUI (ADR-0002)
 #   - sovera-extwasm (crates/sovera-extwasm)   companion extension host (ADR-0012)
 #
-# Not cargo-dist artifacts: the Slint GUI bundles (gui/app, gui/native) and the
-# Android/iOS packages need platform SDKs and are built by dedicated CI jobs;
-# they are attached to the same GitHub Release at M7.
+# Not cargo-dist artifacts either way: the Slint GUI bundles (gui/app,
+# gui/native) and the Android/iOS packages need platform SDKs and are
+# built by dedicated jobs in release.yml/ci.yml.
 #
-# Schema: only keys documented for the pinned dist version are used here. Add
-# nothing speculative; the pinned binary validates this file at M7.
+# Schema: only keys documented for the pinned dist version are used
+# here. No pinned `dist` binary validates this file today, because no
+# workflow runs one.
 
 [dist]
 cargo-dist-version = "0.32.0"

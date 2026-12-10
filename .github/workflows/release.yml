@@ -57,6 +57,8 @@ jobs:
   preflight:
     name: preflight (version + signing-secret presence)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 5
     steps:
       - name: Validate version input
@@ -119,12 +121,15 @@ jobs:
 
   # ADR-0016 D7: desktop archives (tar.gz / zip) for the three host targets.
   # Plain `cargo build --release` output, NOT cargo-dist: dist-workspace.toml
-  # stays intent-only at M4 and no unverified dist flags are invented here.
-  # At M7 `cargo dist init` generates the real workflow and absorbs this one.
+  # is intent-only (see its header, corrected WS6 M6) and no unverified dist
+  # flags are invented here. This workflow, not dist-workspace.toml, is the
+  # source of truth for what a release contains.
   # Each archive has a .sha256 sidecar and is a transfer artefact only.
   desktop-archives:
     name: desktop (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     needs: preflight
     timeout-minutes: 60
     strategy:
@@ -139,16 +144,18 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -294,7 +301,7 @@ jobs:
             || echo "WARN: notarytool submit failed (stub)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload desktop archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.target }}
           path: release-out/
@@ -308,14 +315,18 @@ jobs:
   android-apks:
     name: android-apks (signed when secrets present)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: preflight
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
@@ -325,16 +336,16 @@ jobs:
         run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK (platform-tools, API 35, build-tools 35)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
@@ -346,7 +357,7 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           cache-read-only: false
 
@@ -423,7 +434,7 @@ jobs:
         run: bash packaging/android/collect_apks.sh . android-apks
 
       - name: Upload Android APKs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-apks
           path: android-apks/
@@ -431,19 +442,26 @@ jobs:
           retention-days: 30
 
   # Windows per-user NSIS installer + winget manifests (ADR-0018 D1D).
-  # Prepare-only: the winget URL only resolves once a Release is published
-  # (publish input); submission needs WINGET_PAT and is skipped otherwise.
+  # This job only builds the installer and renders/validates manifests.
+  # Submission to winget-pkgs moved to the post-publish `winget-submit`
+  # job below (WS6 H3): the download URL under releases/download/v<version>/
+  # does not exist until prepare-release creates the Release, so submitting
+  # from here sequenced a PR pointing at a 404 asset.
   installer:
     name: windows installer (NSIS) + winget manifests
     runs-on: windows-latest
+    permissions:
+      contents: read
     needs: desktop-archives
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Download Windows desktop archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: desktop-x86_64-pc-windows-msvc
           path: desktop-win
@@ -555,6 +573,64 @@ jobs:
             echo "WARN: winget CLI not available on this runner; validation skipped." >> $env:GITHUB_STEP_SUMMARY
           }
 
+      # Winget submission intentionally does not happen in this job. It
+      # runs in `winget-submit` below, which needs prepare-release, so the
+      # Release (and the Sovera-Setup.exe asset URL) demonstrably exists
+      # before anything is submitted to winget-pkgs (WS6 H3).
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-installer
+          path: installer-out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload winget manifests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: winget-manifests
+          path: winget-out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Post-publish winget submission (WS6 H3). This job is sequenced after
+  # prepare-release, so under publish=true the GitHub Release and its
+  # Sovera-Setup.exe asset already exist when the manifest URL is submitted.
+  # Under publish=false the whole job is skipped: there is no published URL
+  # to submit, and a prepare-only run must never open a winget-pkgs PR.
+  winget-submit:
+    name: winget submit (post-publish only)
+    if: ${{ inputs.publish == true }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    needs: [prepare-release, installer]
+    timeout-minutes: 20
+    steps:
+      - name: Download Windows installer artefact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-installer
+          path: installer-out
+
+      - name: Verify published release carries the installer asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -f installer-out/Sovera-Setup.exe
+          # Fail closed unless the Release exists and lists the asset the
+          # winget manifest will reference. This is the ordering guarantee
+          # WS6 H3 requires: no submit-before-exists.
+          assets=$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          printf '%s\n' "$assets" | grep -qx 'Sovera-Setup.exe'
+          url="https://github.com/20Youssef10/sovera/releases/download/v${VERSION}/Sovera-Setup.exe"
+          curl -fsSIL -o /dev/null "$url"
+
       - name: Detect winget submission secret
         shell: bash
         env:
@@ -565,10 +641,10 @@ jobs:
             echo "HAVE_WINGET_PAT=true" >> "$GITHUB_ENV"
           else
             echo "HAVE_WINGET_PAT=false" >> "$GITHUB_ENV"
-            echo "WINGET_PAT absent: winget submission skipped (manifests uploaded as artefact)." >> "$GITHUB_STEP_SUMMARY"
+            echo "WINGET_PAT absent: winget submission skipped (Release is published; submit manually when a token is configured)." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Submit to winget-pkgs (gated on WINGET_PAT)
+      - name: Submit to winget-pkgs (post-publish, gated on WINGET_PAT)
         if: env.HAVE_WINGET_PAT == 'true'
         shell: pwsh
         env:
@@ -576,38 +652,28 @@ jobs:
         run: |
           pip install wingetcreate
           $hash = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
+          $v = "${{ inputs.version }}"
+          if ($v -match '^(\d+)\.(\d+)\.(\d+)') { $numeric = "$($Matches[1]).$($Matches[2]).$($Matches[3])" } else { $numeric = "0.1.0" }
           $url = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
-          wingetcreate update SOVERA.Sovera --version $env:NUMERIC_VERSION --url $url --sha256 $hash --submit
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-installer
-          path: installer-out/
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload winget manifests
-        uses: actions/upload-artifact@v4
-        with:
-          name: winget-manifests
-          path: winget-out/
-          if-no-files-found: error
-          retention-days: 30
+          wingetcreate update SOVERA.Sovera --version $numeric --url $url --sha256 $hash --submit
 
   # Debian + RPM packages from the Linux desktop archive (ADR-0018 D1D).
   # amd64 only: desktop-archives currently builds x86_64 targets only.
   linux-packages:
     name: linux packages (deb + rpm, amd64)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: desktop-archives
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Download Linux desktop archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: desktop-x86_64-unknown-linux-gnu
           path: desktop-linux
@@ -643,7 +709,7 @@ jobs:
           rpm -qip linux-out/*.rpm || echo "WARN: rpm -qip unavailable/failed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Linux packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-packages
           path: linux-out/
@@ -656,14 +722,18 @@ jobs:
   apt-repo:
     name: apt repository (gated on GPG_SIGNING_KEY)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: linux-packages
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Download Linux packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-packages
           path: apt-input
@@ -726,7 +796,7 @@ jobs:
 
       - name: Upload apt repository tree
         if: env.HAVE_GPG == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apt-repo
           path: apt-repo/
@@ -738,14 +808,18 @@ jobs:
   rpm-repo:
     name: rpm repository (gated on GPG_SIGNING_KEY)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: linux-packages
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Download Linux packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-packages
           path: rpm-input
@@ -800,30 +874,41 @@ jobs:
           rpmsign --addsign rpm-repo/*.rpm || \
             rpmsign --addsign --key-id "1C23EA459E6BE0EDD6E862D221340396B1D04F73" rpm-repo/*.rpm
           createrepo_c rpm-repo
-          gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-            --detach-sign --armor -o rpm-repo/repodata/repomd.xml.asc rpm-repo/repodata/repomd.xml
+          # Passphrase via fd 3, never argv: a command-line credential is
+          # visible in the process list for the duration of the step.
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 \
+            --detach-sign --armor -o rpm-repo/repodata/repomd.xml.asc rpm-repo/repodata/repomd.xml 3<<<"$GPG_PASSPHRASE"
           echo "rpm repository built and signed (prepare-only)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload rpm repository tree
         if: env.HAVE_GPG == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rpm-repo
           path: rpm-repo/
           if-no-files-found: error
           retention-days: 30
 
-  # Homebrew tap push: renders the CLI formula (source tarball from this
-  # ref) and pushes it to the tap repo ONLY when both tap secrets exist.
-  # Otherwise the rendered formula is uploaded as an artefact + noted.
+  # Homebrew tap push: renders the CLI formula from the GitHub tag tarball
+  # and pushes it to the tap repo ONLY when both tap secrets exist.
+  # Sequenced after prepare-release (needs below): under publish=true the
+  # tag exists, so the tarball at the formula URL can be downloaded and
+  # hashed (WS6 H4). In a prepare-only run whose tag does not exist yet,
+  # the render step skips with a summary note instead of producing a
+  # formula whose hash was taken over different (local `git archive`)
+  # bytes than the URL serves.
   homebrew-tap:
     name: homebrew tap (gated on tap secrets)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: prepare-release
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Detect Homebrew tap secrets
         env:
@@ -838,34 +923,60 @@ jobs:
             echo "Homebrew tap secrets absent: tap push skipped (rendered formula uploaded as artefact)." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Render formula from source tarball
+      # Hash the actual bytes served by the formula URL (WS6 H4): download
+      # GitHub's generated tag tarball and hash that file. A local
+      # `git archive` stream is not byte-identical to GitHub's archive, so
+      # hashing the local stream produced a formula whose sha256 could
+      # never match a user's download.
+      - name: Render formula from published tag tarball
+        id: render
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          git archive --format=tar.gz -o sovera-src.tar.gz HEAD
+          formula_url="https://github.com/20Youssef10/sovera/archive/refs/tags/v${VERSION}.tar.gz"
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o sovera-src.tar.gz "$formula_url"; then
+            if [ "$PUBLISH_INPUT" = "true" ]; then
+              echo "ERROR: publish=true but the tag tarball at $formula_url could not be downloaded; refusing to render a formula with an unverified checksum." >&2
+              exit 1
+            fi
+            echo "Tag tarball not available in this prepare-only run (tag v${VERSION} not published yet): skipping formula render rather than hashing different local bytes." >> "$GITHUB_STEP_SUMMARY"
+            echo "rendered=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           sha=$(sha256sum sovera-src.tar.gz | cut -d' ' -f1)
           python3 packaging/homebrew/render.py \
-            --version "${{ inputs.version }}" \
-            --formula-url "https://github.com/20Youssef10/sovera/archive/refs/tags/v${{ inputs.version }}.tar.gz" \
+            --version "$VERSION" \
+            --formula-url "$formula_url" \
             --formula-sha256 "$sha" --out homebrew-out
+          echo "rendered=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload rendered formula
-        uses: actions/upload-artifact@v4
+        if: steps.render.outputs.rendered == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: homebrew-formula
           path: homebrew-out/
           if-no-files-found: error
           retention-days: 30
 
+      # Intentional persist-credentials exception (WS6 M1): this tap
+      # checkout is the one checkout in the workflows that must keep its
+      # credential, because the following push step is a separate step and
+      # pushes with this PAT. The token is scoped to this step's checkout;
+      # the job ends immediately after the push and the runner is ephemeral.
       - name: Check out tap repository
-        if: env.HAVE_TAP == 'true'
-        uses: actions/checkout@v5
+        if: env.HAVE_TAP == 'true' && steps.render.outputs.rendered == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ secrets.HOMEBREW_TAP_REPO }}
           token: ${{ secrets.HOMEBREW_TAP_PAT }}
           path: tap
+          persist-credentials: true
 
       - name: Push formula to tap
-        if: env.HAVE_TAP == 'true'
+        if: env.HAVE_TAP == 'true' && steps.render.outputs.rendered == 'true'
         run: |
           set -euo pipefail
           mkdir -p tap/Formula
@@ -898,14 +1009,87 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Download every artefact from this run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-staging
 
-      - name: Write RELEASE_NOTES.md and MANIFEST.json
+      # Flatten the staged artefact tree to the exact published asset
+      # names, in place, before any checksum, manifest or signature is
+      # generated (WS6 M5). This step is the single source of truth for
+      # published names: signing, MANIFEST.json, SHA256SUMS and the
+      # publish step all operate on this flat set, so their names cannot
+      # drift from what is actually uploaded. Zero-byte staged files are
+      # excluded here, at the source for the published set, so they are
+      # never checksummed, signed or described as published assets (the
+      # GitHub asset API rejects empty uploads in any case).
+      - name: Flatten staged artefacts to published asset names
+        shell: bash
+        run: |
+          set -euo pipefail
+          final_dir="$RUNNER_TEMP/release-final-flat"
+          mkdir -p "$final_dir"
+          declare -A seen=()
+          declare -A signed_bases=()
+          staged=()
+          while IFS= read -r -d '' f; do
+            staged+=("$f")
+          done < <(find release-staging -type f ! -name 'RELEASE_NOTES.md' ! -name 'MANIFEST.json' ! -name 'SHA256SUMS' ! -name 'SHA256SUMS.sig' -print0 | LC_ALL=C sort -z)
+          for f in "${staged[@]}"; do
+            case "$f" in
+              release-staging/rpm-repo/*.rpm) signed_bases["$(basename "$f")"]=1 ;;
+            esac
+          done
+          for f in "${staged[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "- WARN: excluding zero-byte staged file from the published set (never checksummed, signed or uploaded): $f" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            base="$(basename "$f")"
+            candidate="$base"
+            is_signed_rpm=false
+            case "$f" in
+              release-staging/rpm-repo/*.rpm) is_signed_rpm=true ;;
+            esac
+            if [ "$is_signed_rpm" = false ] && [ -n "${signed_bases[$base]:-}" ]; then
+              case "$f" in
+                *.rpm)
+                  candidate="unsigned-${base}"
+                  echo "- WARN: unsigned RPM copy $f renamed to $candidate for upload (signed rpm-repo copy uploads under canonical $base)." >> "$GITHUB_STEP_SUMMARY" ;;
+                *)
+                  rel="${f#release-staging/}"
+                  candidate="${rel//\//-}" ;;
+              esac
+            elif [ -n "${seen[$candidate]:-}" ]; then
+              rel="${f#release-staging/}"
+              candidate="${rel//\//-}"
+            fi
+            n=2
+            base_candidate="$candidate"
+            while [ -n "${seen[$candidate]:-}" ]; do
+              candidate="${base_candidate}-${n}"
+              n=$((n + 1))
+            done
+            if [ "$candidate" != "$base" ]; then
+              echo "- Renamed for upload: $f -> $candidate" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            seen["$candidate"]=1
+            cp "$f" "$final_dir/$candidate"
+          done
+          if [ "${#seen[@]}" -eq 0 ]; then
+            echo "ERROR: no artefacts staged for publication." >&2
+            exit 1
+          fi
+          find release-staging -mindepth 1 -delete
+          cp -a "$final_dir"/. release-staging/
+          rm -rf "$final_dir"
+          echo "Flattened ${#seen[@]} artefacts into release-staging/ under their published asset names." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write RELEASE_NOTES.md
         env:
           VERSION: ${{ inputs.version }}
           PUBLISH_INPUT: ${{ inputs.publish }}
@@ -954,7 +1138,7 @@ jobs:
               echo "- Android APKs: UNSIGNED in this run (signing secrets absent)."
             fi
             if [ -n "${REGISTRY_ED25519_PEM:-}" ]; then
-              echo "- Artefact checksums: SHA256SUMS plus per-artefact Ed25519 .sig sidecars, signed with the registry Ed25519 key (fingerprint 79f657a2…354500e6) and verified in-workflow before publish."
+              echo "- Artefact checksums: SHA256SUMS plus per-artefact Ed25519 .sig sidecars, signed with the registry Ed25519 key after a fail-closed comparison with the pinned pubkey (79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6, crates/sovera-ext/src/registry.rs); every signature is verified against that pinned pubkey before publish."
             else
               echo "- Artefact checksums: SHA256SUMS only; no Ed25519 signatures in this run (registry key absent)."
             fi
@@ -999,12 +1183,112 @@ jobs:
             echo "| --- | --- |"
             echo "| Android app on the Slint android-activity backend with insets and gestures | gui/android, gui/app/ui/app.slint |"
             echo "| AccessKit tree and TalkBack bridge with CI tree assertions | crates/sovera-a11y, gui/native/src/android, ci.yml jobs android-contract and android-ui |"
-            echo "| SAF backend behind the saf feature plus conformance | crates/sovera-vfs/src/saf.rs, crates/sovera-testkit, ci.yml SAF feature steps |"
+            echo "| SAF backend behind the saf feature, with SAF unit tests (shared conformance wiring against SafBackend and the archive backend is pending in testkit; see the android-contract job in ci.yml) | crates/sovera-vfs/src/saf.rs, crates/sovera-testkit, ci.yml SAF feature steps |"
             echo "| P-G2 and P-M3 budgets | docs/m4-acceptance.md section 3, packaging/mobile/budget_report.py |"
             echo "| Release artefacts (pre-release when the version contains '-') | release.yml, MANIFEST.json (published per dispatch input) |"
           } > release-staging/RELEASE_NOTES.md
 
-          python3 - <<'PY'
+      - name: Detect registry signing secret
+        env:
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+        run: |
+          if [ -n "$REGISTRY_ED25519_PEM" ]; then
+            echo "HAVE_REGISTRY_KEY=true" >> "$GITHUB_ENV"
+            echo "REGISTRY_ED25519_PEM present: artefacts will be Ed25519-signed."
+          else
+            echo "HAVE_REGISTRY_KEY=false" >> "$GITHUB_ENV"
+            echo "REGISTRY_ED25519_PEM absent: skipping artefact signatures." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Ed25519 signing, MANIFEST.json and SHA256SUMS, in this order so each
+      # generated file describes the final published (flattened) set:
+      #   a. Compare the maintained key's public half with the pinned
+      #      pubkey and fail closed on any mismatch, then sign every flat
+      #      artefact (the staged pinned pubkey included) and verify each
+      #      signature against the pinned pubkey itself, never against a
+      #      pubkey merely derived from the same secret. The previous step
+      #      derived, staged and verified against a pubkey from the same
+      #      PEM it had just decoded, so a substituted secret self-verified
+      #      cleanly (WS6 H2).
+      #   b. Write MANIFEST.json over the flattened published names,
+      #      including the pubkey and .sig sidecars. Zero-byte files were
+      #      already excluded by the flatten step and are never listed.
+      #   c. Sign MANIFEST.json, write SHA256SUMS over the flat set with
+      #      bare published names (MANIFEST.json and .sig files included),
+      #      then sign SHA256SUMS itself.
+      # Deviation from docs/registry-signing.md, stated plainly: that
+      # document says the production registry private key must never be
+      # used in CI, yet this step still signs release artefacts with the
+      # REGISTRY_ED25519_PEM secret when present. What changed here (WS6
+      # H2) is verification, mirroring the apt/RPM GPG fingerprint pattern
+      # in this workflow: the public half must equal the pubkey pinned in
+      # crates/sovera-ext/src/registry.rs (PRODUCTION_REGISTRY_PUBKEY,
+      # 79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6)
+      # or the step fails before anything is signed. One key anchoring
+      # both registry indexes and release artefacts remains a custody
+      # residual; a dedicated artefact-signing key (or removing the
+      # registry key from CI entirely) is the follow-up, and
+      # docs/registry-signing.md is reconciled separately by its owner.
+      - name: Sign artefacts, write MANIFEST.json and SHA256SUMS, sign them (Ed25519, pinned pubkey)
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          pinned_pubkey_hex="79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6"
+          registry_signed=false
+          pem=""
+          pinned_pub=""
+          derived_der=""
+          if [ "${HAVE_REGISTRY_KEY:-false}" = "true" ]; then
+            registry_signed=true
+            pem="$RUNNER_TEMP/registry-ed25519.pem"
+            printf '%s' "$REGISTRY_ED25519_PEM" | base64 --decode > "$pem"
+            chmod 600 "$pem"
+            derived_der="$RUNNER_TEMP/registry-pubkey.der"
+            openssl pkey -in "$pem" -pubout -outform DER -out "$derived_der" >/dev/null 2>&1
+            derived_pubkey_hex=$(python3 -c 'import sys; print(open(sys.argv[1], "rb").read()[-32:].hex())' "$derived_der")
+            if [ "$derived_pubkey_hex" != "$pinned_pubkey_hex" ]; then
+              echo "ERROR: REGISTRY_ED25519_PEM does not match the pinned registry pubkey (crates/sovera-ext/src/registry.rs); refusing to sign." >&2
+              rm -f "$pem" "$derived_der"
+              exit 1
+            fi
+            pinned_pub="$RUNNER_TEMP/registry-pubkey-pinned.pem"
+            python3 - "$pinned_pubkey_hex" "$pinned_pub" <<'PYPIN'
+          import base64, sys
+          der = bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(sys.argv[1])
+          body = base64.encodebytes(der).decode()
+          with open(sys.argv[2], "w", encoding="utf-8") as fh:
+              fh.write("-----BEGIN PUBLIC KEY-----\n")
+              fh.write(body)
+              fh.write("-----END PUBLIC KEY-----\n")
+          PYPIN
+            # Stage the pinned pubkey (identical to the derived one, which
+            # the comparison above just proved): release users verify
+            # against it after this job's private key is deleted.
+            cp "$pinned_pub" release-staging/registry-ed25519-pubkey.pem
+            count=0
+            while IFS= read -r -d '' f; do
+              if [ ! -s "$f" ]; then
+                echo "ERROR: zero-byte file in the flattened published set must never be signed or checksummed: $f" >&2
+                exit 1
+              fi
+              openssl pkeyutl -sign -rawin -inkey "$pem" -in "$f" -out "$f.sig"
+              openssl pkeyutl -verify -pubin -inkey "$pinned_pub" -rawin -in "$f" -sigfile "$f.sig" >/dev/null
+              count=$((count + 1))
+            done < <(find release-staging -maxdepth 1 -type f ! -name 'RELEASE_NOTES.md' ! -name 'MANIFEST.json' ! -name 'SHA256SUMS*' ! -name '*.sig' -print0 | LC_ALL=C sort -z)
+            echo "Ed25519-signed $count flat artefacts (pinned pubkey included) after fail-closed pinned comparison; each signature verified against the pinned pubkey." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No registry key in this run: MANIFEST.json and SHA256SUMS are generated unsigned below (signature verification and publish gating are handled by the verify step and preflight)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python3 - <<'PYMANIFEST'
           import hashlib, json, os
 
           publish = os.environ.get("PUBLISH_INPUT", "false") == "true"
@@ -1017,22 +1301,28 @@ jobs:
               "ANDROID_KEYSTORE_SHA256"))
           gpg_signed = bool(os.environ.get("GPG_SIGNING_KEY"))
           artefacts = []
-          for root, dirs, files in os.walk("release-staging"):
-              dirs.sort()
-              for name in sorted(files):
-                  rel = os.path.join(root, name)
-                  if rel in ("release-staging/RELEASE_NOTES.md",
-                             "release-staging/MANIFEST.json"):
-                      continue
-                  digest = hashlib.sha256()
-                  with open(rel, "rb") as fh:
-                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                          digest.update(chunk)
-                  artefacts.append({
-                      "path": rel.removeprefix("release-staging/"),
-                      "sha256": digest.hexdigest(),
-                      "ed25519_signed": registry_signed,
-                  })
+          for name in sorted(os.listdir("release-staging")):
+              rel = os.path.join("release-staging", name)
+              if not os.path.isfile(rel):
+                  continue
+              if name in ("RELEASE_NOTES.md", "MANIFEST.json", "SHA256SUMS", "SHA256SUMS.sig"):
+                  continue
+              if os.path.getsize(rel) == 0:
+                  continue
+              digest = hashlib.sha256()
+              with open(rel, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              artefacts.append({
+                  "path": name,
+                  "size": os.path.getsize(rel),
+                  "sha256": digest.hexdigest(),
+                  "ed25519_signed": bool(
+                      registry_signed
+                      and not name.endswith(".sig")
+                      and os.path.exists(rel + ".sig")
+                  ),
+              })
           manifest = {
               "name": "sovera",
               "version": version,
@@ -1045,9 +1335,23 @@ jobs:
               "platforms": ["windows", "macos", "linux", "android"],
               "published_by_this_workflow": publish,
               "artefacts": artefacts,
+              "checksum_file": "SHA256SUMS",
+              "checksum_file_note": (
+                  "SHA256SUMS is generated after MANIFEST.json and "
+                  "MANIFEST.json.sig, so SHA256SUMS can checksum "
+                  "MANIFEST.json itself. MANIFEST.json therefore names "
+                  "SHA256SUMS and SHA256SUMS.sig here instead of listing "
+                  "their hashes (self-reference). RELEASE_NOTES.md is the "
+                  "release body rather than a published asset and appears "
+                  "in neither file."
+              ),
               "signing": {
                   "android_apks": "ga-keystore CN=SOVERA GA" if android_signed else "unsigned",
-                  "artefact_sha256sums_ed25519": "registry key fingerprint 79f657a2…354500e6" if registry_signed else "absent",
+                  "artefact_sha256sums_ed25519": (
+                      "pinned pubkey 79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6 "
+                      "(crates/sovera-ext/src/registry.rs PRODUCTION_REGISTRY_PUBKEY); "
+                      "fail-closed comparison before signing, signatures verified against the pinned pubkey"
+                  ) if registry_signed else "absent",
                   "apt_rpm_repositories_gpg": "1C23EA459E6BE0EDD6E862D221340396B1D04F73" if gpg_signed else "absent",
                   "unsigned_pending_accounts": ["macOS signing/notarisation", "Windows Authenticode"],
               },
@@ -1073,106 +1377,142 @@ jobs:
               fh.write("\n")
           with open("release-staging/RELEASE_NOTES.md", "a", encoding="utf-8") as fh:
               fh.write("\n## Artefacts (SHA-256)\n\n")
-              fh.write("Generated in-workflow from the staged artefacts (see MANIFEST.json).\n\n")
+              fh.write("Generated in-workflow from the final flattened published asset set (see MANIFEST.json and SHA256SUMS).\n\n")
               fh.write("| Artefact | SHA-256 |\n| --- | --- |\n")
               for artefact in artefacts:
                   fh.write(f"| `{artefact['path']}` | `{artefact['sha256']}` |\n")
-          PY
+          PYMANIFEST
+          if [ "$registry_signed" = "true" ]; then
+            openssl pkeyutl -sign -rawin -inkey "$pem" -in release-staging/MANIFEST.json -out release-staging/MANIFEST.json.sig
+            openssl pkeyutl -verify -pubin -inkey "$pinned_pub" -rawin -in release-staging/MANIFEST.json -sigfile release-staging/MANIFEST.json.sig >/dev/null
+          fi
+          python3 - <<'PYSUMS'
+          import hashlib, os, sys
 
-      - name: Write SHA256SUMS
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release-staging
-          find . -type f ! -name 'SHA256SUMS' ! -name '*.sha256' -print0 \
-            | sort -z \
-            | xargs -0 sha256sum > SHA256SUMS
-          cat SHA256SUMS
-
-      # Ed25519 artefact signatures (ADR-0018 D1D): only when the
-      # REGISTRY_ED25519_PEM secret (base64 PEM) is present. The key is
-      # decoded into RUNNER_TEMP (0600), never printed; each artefact
-      # gets "<file>.sig", SHA256SUMS is signed last, and every signature
-      # self-verifies against the pubkey extracted from the same PEM.
-      - name: Detect registry signing secret
-        env:
-          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
-        run: |
-          if [ -n "$REGISTRY_ED25519_PEM" ]; then
-            echo "HAVE_REGISTRY_KEY=true" >> "$GITHUB_ENV"
-            echo "REGISTRY_ED25519_PEM present: artefacts will be Ed25519-signed."
+          root = "release-staging"
+          excluded = {"RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sig"}
+          names = sorted(
+              name for name in os.listdir(root)
+              if os.path.isfile(os.path.join(root, name)) and name not in excluded
+          )
+          lines = []
+          for name in names:
+              path = os.path.join(root, name)
+              if os.path.getsize(path) == 0:
+                  print(f"ERROR: zero-byte file in flattened published set: {name}", file=sys.stderr)
+                  sys.exit(1)
+              digest = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              lines.append(f"{digest.hexdigest()}  {name}")
+          with open(os.path.join(root, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PYSUMS
+          if [ "$registry_signed" = "true" ]; then
+            openssl pkeyutl -sign -rawin -inkey "$pem" -in release-staging/SHA256SUMS -out release-staging/SHA256SUMS.sig
+            openssl pkeyutl -verify -pubin -inkey "$pinned_pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
+            rm -f "$pem" "$derived_der" "$pinned_pub"
+            echo "Wrote MANIFEST.json, signed it, wrote SHA256SUMS over the flat published set (bare names, pubkey and .sig files included) and signed SHA256SUMS against the pinned pubkey." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "HAVE_REGISTRY_KEY=false" >> "$GITHUB_ENV"
-            echo "REGISTRY_ED25519_PEM absent: skipping artefact signatures." >> "$GITHUB_STEP_SUMMARY"
+            echo "Wrote MANIFEST.json and SHA256SUMS over the flat published set (bare names); no Ed25519 signatures in this run." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Sign artefacts and SHA256SUMS (Ed25519, gated)
-        if: env.HAVE_REGISTRY_KEY == 'true'
-        env:
-          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
-        run: |
-          set -euo pipefail
-          pem="$RUNNER_TEMP/registry-ed25519.pem"
-          printf '%s' "$REGISTRY_ED25519_PEM" | base64 --decode > "$pem"
-          chmod 600 "$pem"
-          pub="$RUNNER_TEMP/registry-pubkey.pem"
-          openssl pkey -in "$pem" -pubout -out "$pub" >/dev/null 2>&1
-          # Public key only: staged so the verify step (and release users) can
-          # check signatures after the private key is deleted. It is signed
-          # by the loop below like every other staged file.
-          cp "$pub" release-staging/registry-ed25519-pubkey.pem
-          count=0
-          while IFS= read -r -d '' f; do
-            if [ ! -s "$f" ]; then
-              # Zero-byte files (e.g. the arm64 apt Packages index, empty
-              # because only amd64 is published) cannot be one-shot
-              # Ed25519-signed; they carry no content to attest.
-              echo "Skipping empty file (not signed): $f"
-              continue
-            fi
-            openssl pkeyutl -sign -rawin -inkey "$pem" -in "$f" -out "$f.sig"
-            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$f" -sigfile "$f.sig" >/dev/null
-            count=$((count + 1))
-          done < <(find release-staging -type f ! -name 'SHA256SUMS' ! -name '*.sig' ! -name '*.sha256' -print0 | sort -z)
-          openssl pkeyutl -sign -rawin -inkey "$pem" -in release-staging/SHA256SUMS -out release-staging/SHA256SUMS.sig
-          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
-          rm -f "$pem" "$pub"
-          echo "Ed25519-signed $count artefacts + SHA256SUMS (self-verified)." >> "$GITHUB_STEP_SUMMARY"
-
-      # Publish-path verification: SHA256SUMS must check out and every Ed25519
-      # sidecar must verify against the staged public key before anything is
-      # published. Under publish=true a missing registry key/signature fails
-      # here (preflight should already have caught it); prepare-only warns.
+      # Publish-path verification over the final flat published set:
+      # SHA256SUMS must check out against bare published names, the set it
+      # lists must exactly match the files that will be uploaded (zero-byte
+      # files are a failure here, not a silent skip), the staged pubkey
+      # must equal the pinned pubkey, and every Ed25519 sidecar must verify
+      # against that pinned pubkey. Under publish=true a missing registry
+      # key fails here (preflight should already have caught it).
       - name: Verify SHA256SUMS and Ed25519 signatures
         env:
           PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
           set -euo pipefail
+          pinned_pubkey_hex="79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6"
           if [ "${HAVE_REGISTRY_KEY:-false}" != "true" ]; then
             if [ "$PUBLISH_INPUT" = "true" ]; then
               echo "ERROR: publish=true but REGISTRY_ED25519_PEM was absent, so there are no Ed25519 signatures to verify." >&2
               exit 1
             fi
-            echo "No registry key in this run: skipping signature verification (prepare-only)." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "No registry key in this run: signature verification skipped (prepare-only); SHA256SUMS is still checked below." >> "$GITHUB_STEP_SUMMARY"
           fi
           (cd release-staging && sha256sum --check SHA256SUMS)
-          pub="release-staging/registry-ed25519-pubkey.pem"
-          if [ ! -s "$pub" ]; then
-            echo "ERROR: registry public key missing from the staged bundle." >&2
-            exit 1
+          python3 - <<'PYVERIFY'
+          import os, sys
+
+          root = "release-staging"
+          excluded = {"RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sig"}
+          listed = []
+          with open(os.path.join(root, "SHA256SUMS"), encoding="utf-8") as fh:
+              for raw in fh:
+                  line = raw.rstrip("\n")
+                  if not line:
+                      continue
+                  parts = line.split("  ", 1)
+                  listed.append(parts[1] if len(parts) == 2 else line.split(None, 1)[1])
+          problems = []
+          actual = sorted(
+              name for name in os.listdir(root)
+              if os.path.isfile(os.path.join(root, name)) and name not in excluded
+          )
+          for name in actual:
+              if os.path.getsize(os.path.join(root, name)) == 0:
+                  problems.append(f"zero-byte file in published set: {name}")
+          if sorted(listed) != actual:
+              problems.append(
+                  "SHA256SUMS entries do not match the published set: "
+                  f"only-in-SHA256SUMS={sorted(set(listed) - set(actual))} "
+                  f"only-on-disk={sorted(set(actual) - set(listed))}"
+              )
+          if problems:
+              for problem in problems:
+                  print(f"ERROR: {problem}", file=sys.stderr)
+              sys.exit(1)
+          print(f"SHA256SUMS set matches the {len(actual)} published assets (bare names).")
+          PYVERIFY
+          if [ "${HAVE_REGISTRY_KEY:-false}" = "true" ]; then
+            pinned_pub="$RUNNER_TEMP/registry-pubkey-pinned.pem"
+            python3 - "$pinned_pubkey_hex" "$pinned_pub" <<'PYPIN'
+          import base64, sys
+          der = bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(sys.argv[1])
+          body = base64.encodebytes(der).decode()
+          with open(sys.argv[2], "w", encoding="utf-8") as fh:
+              fh.write("-----BEGIN PUBLIC KEY-----\n")
+              fh.write(body)
+              fh.write("-----END PUBLIC KEY-----\n")
+          PYPIN
+            staged_pub="release-staging/registry-ed25519-pubkey.pem"
+            if [ ! -s "$staged_pub" ]; then
+              echo "ERROR: pinned registry public key missing from the staged bundle." >&2
+              exit 1
+            fi
+            staged_der="$RUNNER_TEMP/staged-pubkey.der"
+            openssl pkey -pubin -in "$staged_pub" -outform DER -out "$staged_der" >/dev/null 2>&1
+            staged_pubkey_hex=$(python3 -c 'import sys; print(open(sys.argv[1], "rb").read()[-32:].hex())' "$staged_der")
+            if [ "$staged_pubkey_hex" != "$pinned_pubkey_hex" ]; then
+              echo "ERROR: staged registry pubkey does not match the pinned pubkey (crates/sovera-ext/src/registry.rs); refusing to trust its signatures." >&2
+              exit 1
+            fi
+            openssl pkeyutl -verify -pubin -inkey "$pinned_pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
+            count=0
+            while IFS= read -r -d '' sig; do
+              target="${sig%.sig}"
+              openssl pkeyutl -verify -pubin -inkey "$pinned_pub" -rawin -in "$target" -sigfile "$sig" >/dev/null
+              count=$((count + 1))
+            done < <(find release-staging -maxdepth 1 -type f -name '*.sig' -print0 | LC_ALL=C sort -z)
+            if [ "$count" -eq 0 ]; then
+              echo "ERROR: registry key present but no Ed25519 signatures were produced." >&2
+              exit 1
+            fi
+            rm -f "$pinned_pub" "$staged_der"
+            echo "Verified SHA256SUMS plus $count Ed25519 signatures against the pinned pubkey." >> "$GITHUB_STEP_SUMMARY"
           fi
-          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
-          count=0
-          while IFS= read -r -d '' sig; do
-            target="${sig%.sig}"
-            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$target" -sigfile "$sig" >/dev/null
-            count=$((count + 1))
-          done < <(find release-staging -type f -name '*.sig' -print0 | sort -z)
-          echo "Verified SHA256SUMS plus $count Ed25519 signatures." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the single prepared bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sovera-${{ inputs.version }}-prepared
           path: release-staging/
@@ -1214,76 +1554,24 @@ jobs:
           case "$VERSION" in
             *-* ) prerelease_args+=(--prerelease); echo "Version ${VERSION} contains '-': publishing as a GitHub pre-release (--prerelease)." ;;
           esac
-          # Upload every staged file except RELEASE_NOTES.md (used as the
-          # release notes). GitHub asset names must be unique, and staged
-          # basenames repeat across artefact dirs (apt Release/Packages per
-          # arch, duplicate .deb copies, the .rpm in linux-packages/ and
-          # rpm-repo/). Never skip a file: the first occurrence keeps the
-          # basename and later collisions upload under a slug prefix taken
-          # from their staged relative path (slashes become '-'), e.g.
-          # apt-repo/dists/bookworm/main/binary-arm64/Release uploads as
-          # apt-repo-dists-bookworm-main-binary-arm64-Release. The sole
-          # exception: zero-byte files are skipped with a warning, because
-          # the GitHub asset API rejects empty uploads (HTTP 400 Bad
-          # Content-Length) and such files (the empty arm64 apt Packages
-          # index) carry no content. Special case:
-          # the GPG-signed RPM under rpm-repo/ is canonical for its basename
-          # (sovera-<v>-1.x86_64.rpm); the unsigned linux-packages copy of
-          # the same basename uploads renamed unsigned-<basename> with a
-          # warning. Every rename is printed to the step summary. Files are
-          # copied into a flat upload dir because gh names assets by the
-          # basename of the path it is given.
-          declare -A seen=()
-          declare -A signed_bases=()
-          staged=()
-          while IFS= read -r -d '' f; do
-            staged+=("$f")
-          done < <(find release-staging -type f ! -name 'RELEASE_NOTES.md' -print0 | LC_ALL=C sort -z)
-          for f in "${staged[@]}"; do
-            case "$f" in
-              release-staging/rpm-repo/*.rpm) signed_bases["$(basename "$f")"]=1 ;;
-            esac
-          done
-          upload_dir="$RUNNER_TEMP/release-assets"
-          mkdir -p "$upload_dir"
+          # The upload set is exactly the flat contents of release-staging
+          # except RELEASE_NOTES.md (used as the release notes). Published
+          # names were fixed once by the flatten step earlier in this job
+          # (collision slug-prefixing and the signed-RPM canonical-name
+          # rule included), and MANIFEST.json/SHA256SUMS/signatures were
+          # all generated over that same flat set, so the assets created
+          # here are the assets the checksums describe. Zero-byte files
+          # were excluded at flatten time; any zero-byte file found here
+          # is a pipeline error and fails closed instead of being skipped
+          # silently at upload.
+          if find release-staging -maxdepth 1 -type f -size 0 ! -name 'RELEASE_NOTES.md' -print -quit | grep -q .; then
+            echo "ERROR: zero-byte file in the flattened published set; refusing to publish (flatten step must exclude it)." >&2
+            exit 1
+          fi
           assets=()
-          for f in "${staged[@]}"; do
-            if [ ! -s "$f" ]; then
-              echo "- WARN: skipping zero-byte staged file for upload (GitHub asset API rejects empty uploads; file carries no content): $f" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            base="$(basename "$f")"
-            candidate="$base"
-            is_signed_rpm=false
-            case "$f" in
-              release-staging/rpm-repo/*.rpm) is_signed_rpm=true ;;
-            esac
-            if [ "$is_signed_rpm" = false ] && [ -n "${signed_bases[$base]:-}" ]; then
-              case "$f" in
-                *.rpm)
-                  candidate="unsigned-${base}"
-                  echo "- WARN: unsigned RPM copy $f renamed to $candidate for upload (signed rpm-repo copy uploads under canonical $base)." >> "$GITHUB_STEP_SUMMARY" ;;
-                *)
-                  rel="${f#release-staging/}"
-                  candidate="${rel//\//-}" ;;
-              esac
-            elif [ -n "${seen[$candidate]:-}" ]; then
-              rel="${f#release-staging/}"
-              candidate="${rel//\//-}"
-            fi
-            n=2
-            base_candidate="$candidate"
-            while [ -n "${seen[$candidate]:-}" ]; do
-              candidate="${base_candidate}-${n}"
-              n=$((n + 1))
-            done
-            if [ "$candidate" != "$base" ]; then
-              echo "- Renamed for upload: $f -> $candidate" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            seen["$candidate"]=1
-            cp "$f" "$upload_dir/$candidate"
-            assets+=("$upload_dir/$candidate")
-          done
+          while IFS= read -r -d '' f; do
+            assets+=("$f")
+          done < <(find release-staging -maxdepth 1 -type f ! -name 'RELEASE_NOTES.md' -print0 | LC_ALL=C sort -z)
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "ERROR: no artefacts staged for publication." >&2
             exit 1

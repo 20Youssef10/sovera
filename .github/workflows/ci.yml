@@ -28,6 +28,8 @@ jobs:
   core:
     name: core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -44,16 +46,18 @@ jobs:
           - windows-11-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Cheapest gate first: formatting needs no compilation.
       - name: Check formatting
@@ -91,19 +95,23 @@ jobs:
   smoke:
     name: smoke (CLI contract)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: CLI smoke test (walking slice)
         run: |
@@ -151,6 +159,8 @@ jobs:
   gui-spike:
     name: gui-spike (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 45
     # Slint's ElementHandle a11y API needs debug info in generated code.
@@ -162,13 +172,17 @@ jobs:
         os:
           - ubuntu-latest
           # macos-15-intel instead of macos-latest: the arm64 macOS runners
-          # were queue-cancelled twice (15 min with no runner assigned). Apple
-          # Silicon is still covered by the core matrix's macos-latest leg.
+          # were queue-cancelled twice (15 min with no runner assigned). There
+          # is no macos-latest leg: Apple Silicon is covered only by the core
+          # matrix's aarch64-apple-darwin cross-check (compile only), so no
+          # GUI test executes on Apple Silicon.
           - macos-15-intel
           - windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Slint native build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -177,13 +191,13 @@ jobs:
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: clippy
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Slint headless spike
         run: cargo test -p sovera-gui --features gui --test list_spike --locked
@@ -204,13 +218,17 @@ jobs:
   i18n:
     name: i18n (pseudo + coverage + freeze)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 30
     env:
       SLINT_EMIT_DEBUG_INFO: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Generate pseudo-locale
         run: python3 packaging/i18n/pseudo_localize.py
       - name: Check string freeze + catalogue coverage
@@ -220,7 +238,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
       - name: GUI tests (bundled translations, English default)
@@ -233,13 +251,17 @@ jobs:
   packaging:
     name: packaging validation
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Shell syntax (linux)
         if: runner.os == 'Linux'
         run: |
@@ -288,16 +310,20 @@ jobs:
   docs:
     name: docs (link check)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       # --offline keeps this gate hermetic: only local file links and
       # fragments are resolved, so it cannot flake on third-party sites.
       - name: Check links
-        uses: lycheeverse/lychee-action@v2
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: --no-progress --offline README.md docs
           fail: true
@@ -305,19 +331,23 @@ jobs:
   budgets:
     name: budgets (P-C1/P-C2/P-F1/P-H1)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build CLI
         run: cargo build -p sovera-term --locked
@@ -404,20 +434,24 @@ jobs:
   security:
     name: security (cargo-deny)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
       # Pinned install action (taiki-e): prebuilt cargo-deny binary, no
       # from-source build that could drift with the runner image.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@362f600761c31b6f881c57d2b5fe80f549055a56 # cargo-deny
 
       - name: cargo-deny check (advisories, licences, bans, sources)
         run: cargo deny check advisories licenses bans sources
@@ -433,19 +467,23 @@ jobs:
   budgets-published:
     name: budgets (published measurements, M6)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run published budget tests and capture BUDGET lines
         shell: bash
@@ -510,23 +548,51 @@ jobs:
   tui:
     name: tui (snapshot, key and pty tests)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # The PTY test launches ./target/debug/sovera. Build that binary in
+      # this job for every run, rather than relying on a shared rust-cache
+      # restored from `core`: on a cache miss the test used to return early
+      # and pass without running (WS5 F-04). The explicit existence check
+      # and the post-test silent-skip guard below fail loudly instead.
+      - name: Build CLI binary for PTY test
+        run: cargo build -p sovera-term --locked
+
+      - name: Verify CLI binary exists for PTY test (fail loudly, never skip green)
+        run: |
+          set -euo pipefail
+          test -x ./target/debug/sovera
+          ./target/debug/sovera tui --help >/dev/null
 
       - name: Test TUI (snapshots, keys, pty and budgets)
         run: cargo test -p sovera-tui --locked
+
+      - name: Verify PTY test actually ran (fail on silent skip)
+        run: |
+          set -euo pipefail
+          output=$(cargo test -p sovera-tui --locked --test pty tui_shows_fixture_and_terminates_on_q -- --nocapture 2>&1)
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -q "skipping PTY test"; then
+            echo "ERROR: PTY test reported a silent skip; a skipped terminal round trip must not be green." >&2
+            exit 1
+          fi
 
       - name: Lint TUI (clippy, warnings are errors)
         run: cargo clippy -p sovera-tui --all-targets --locked -- -D warnings
@@ -541,6 +607,8 @@ jobs:
   extwasm:
     name: extwasm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 45
     strategy:
@@ -551,10 +619,12 @@ jobs:
           - windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
@@ -562,7 +632,7 @@ jobs:
         run: rustup target add wasm32-wasip1
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test companion
         run: cargo test -p sovera-extwasm --locked
@@ -618,7 +688,7 @@ jobs:
           test -f examples/extensions/webdav-url-copier/dist/webdav-url-copier.wasm
 
       - name: Upload companion artefact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sovera-extwasm-${{ matrix.os }}
           path: target/release/sovera-extwasm*
@@ -626,32 +696,32 @@ jobs:
           retention-days: 14
 
   # M5 rar gate (ADR-0017 D3/D7): unrar_sys is the only native build and is
-  # never in portable/Android jobs. The step self-skips until sovera-archive
-  # (M5-A) exists as a workspace member with a `rar` feature.
+  # never in portable/Android jobs. sovera-archive exists as a workspace
+  # member with a `rar` feature, so this gate runs unconditionally and
+  # fails loudly if the crate or feature disappears.
   archives-rar:
     name: archives-rar (feature rar)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Test sovera-archive with rar feature (skips until M5-A lands)
-        run: |
-          if [ -d crates/sovera-archive ]; then
-            cargo test -p sovera-archive --features rar --locked
-          else
-            echo "crates/sovera-archive not present yet (M5-A); skipping rar tests."
-          fi
+      - name: Test sovera-archive with rar feature
+        run: cargo test -p sovera-archive --features rar --locked
 
   # ---- M4 Android verification (ADR-0016 D6). Additive only: the 12 baseline
   # jobs above are unchanged. These jobs need `core` and nothing needs them, so
@@ -669,6 +739,8 @@ jobs:
   android-contract:
     name: android-contract (a11y/SAF/JNI facade)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: core
     timeout-minutes: 30
     env:
@@ -678,7 +750,9 @@ jobs:
       SLINT_EMIT_DEBUG_INFO: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       # sovera-gui-native needs the Slint native headers on Linux; `core`
       # excludes it for exactly this reason. Same verified header set as
@@ -689,15 +763,15 @@ jobs:
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: clippy
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Test Android contract seams (a11y, SAF, JNI facade, conformance)
+      - name: Test Android contract seams (a11y, SAF unit tests, JNI facade, Local/Memory conformance)
         run: cargo test -p sovera-a11y -p sovera-vfs -p sovera-gui-native -p sovera-testkit --locked
 
       - name: Lint Android contract seams (clippy, warnings are errors)
@@ -705,17 +779,43 @@ jobs:
 
       # The `saf` feature is OFF by default in sovera-vfs and sovera-testkit, so
       # the ADR D6 combined commands above compile but SKIP the SAF backend
-      # tests and the SAF conformance suite. Enable it explicitly for those two
-      # crates so the Java-free SAF contracts actually run on every PR.
-      - name: Test SAF backend and conformance (feature saf)
+      # tests. Enable it explicitly for those two crates so the Java-free SAF
+      # unit tests actually run on every PR.
+      # Reality check (WS5 F-01, corrected 2026-12-11): this runs
+      # sovera-vfs's own SAF unit tests (against its in-memory JNI fake) plus
+      # sovera-testkit's Local/Memory/Scripted conformance tests. It does NOT
+      # run the shared conformance suites against SafBackend:
+      # crates/sovera-testkit/tests/ contain no SafBackend invocation (the
+      # SafFixtureWriter in sovera-testkit compiles but is presently unused
+      # by any test), and ArchiveBackend has no FixtureWriter or conformance
+      # invocation at all. Wiring those suites is testkit code owned outside
+      # this workflow; until it lands, do not claim SAF or archive-backend
+      # conformance coverage from this job.
+      - name: Test SAF backend unit tests + Local/Memory conformance (feature saf)
         run: cargo test -p sovera-vfs -p sovera-testkit --features saf --locked
 
-      - name: Lint SAF backend and conformance (clippy, warnings are errors)
+      - name: Lint SAF backend + Local/Memory conformance (clippy, warnings are errors)
         run: cargo clippy -p sovera-vfs -p sovera-testkit --features saf --all-targets --locked -- -D warnings
+
+      # WS5 F-02: sovera-gui-android's tests (seams.rs, mobile.rs, lib.rs)
+      # are JNI-free and host-testable: the Android-only bridge and
+      # android_main entry point stay behind cfg(target_os = "android"), so
+      # a host `cargo test` exercises the portable seams. This job already
+      # installs the Slint native headers the crate needs on Linux (the
+      # reason the crate is excluded from the portable `core` matrix).
+      # Runtime-only Android behaviour remains covered by android-build
+      # and android-ui, not by this host step.
+      - name: Test sovera-gui-android (host seams)
+        run: cargo test -p sovera-gui-android --locked
+
+      - name: Lint sovera-gui-android (clippy, warnings are errors)
+        run: cargo clippy -p sovera-gui-android --all-targets --locked -- -D warnings
 
   android-build:
     name: android-build (3 per-ABI APKs)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: [core, android-contract]
     timeout-minutes: 60
     env:
@@ -723,10 +823,12 @@ jobs:
       ANDROID_NDK_VERSION: "30.0.16248370" # NDK r30 (prebuilt Skia)
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
@@ -736,16 +838,16 @@ jobs:
         run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 
       - name: Cache cargo artefacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
@@ -757,7 +859,7 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
@@ -842,7 +944,7 @@ jobs:
         run: bash packaging/android/collect_apks.sh . android-apks
 
       - name: Upload per-ABI APKs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-apks
           path: android-apks/
@@ -852,6 +954,8 @@ jobs:
   android-ui:
     name: android-ui (tree/label smoke only)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: [core, android-build]
     timeout-minutes: 45
     env:
@@ -862,16 +966,18 @@ jobs:
       SOVERA_ANDROID_ACTIVITY: com.exapps.sovera/android.app.NativeActivity
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
@@ -882,13 +988,13 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Download per-ABI APKs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: android-apks
           path: android-apks
 
       - name: Emulator tree/label/role and TTI/PSS smoke (API 35 x86_64)
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 35
           arch: x86_64
@@ -911,7 +1017,7 @@ jobs:
 
       - name: Upload emulator smoke evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-ui-smoke
           path: |

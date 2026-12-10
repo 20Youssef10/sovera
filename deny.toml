@@ -23,9 +23,18 @@
 # be complete for the locked graph — an unenumerated crate fails until
 # triaged into `allow` (with justification) or an exception. There is no
 # warn-level for unmatched licences in v2.
-# `unrar`/`unrar_sys` are the known non-SPDX case (bundled UnRAR sources):
-# their exceptions below are placeholders to pin to the exact crates.io
-# licence expression on the first green run — see docs/m6-security.md.
+# `unrar`/`unrar_sys` need no exception here (WS7 H1, corrected
+# 2026-12-11): the crates.io licence expression published for both
+# 0.5.8 crates is `MIT OR Apache-2.0`, both already in the allow-list
+# below, so cargo-deny's SPDX/licence check passes on the wrapper
+# crates without any `LicenseRef-Unrar` exception. That metadata
+# expression does not describe the bundled UnRAR C sources
+# (vendor/unrar/ inside unrar_sys): their notice obligations are not
+# a cargo-deny SPDX gate and are handled outside this file, in the
+# repository's third-party notices (NOTICE) and by keeping the
+# opt-in `rar` feature out of shipped builds until the commercial-use
+# assessment recorded in docs/m6-security.md is completed. Do not
+# read a green licence check here as discharging the bundled notice.
 
 [advisories]
 # Known-vulnerable crates block the merge: in cargo-deny v2 the
@@ -87,28 +96,17 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
-# Non-SPDX placeholder exceptions for the bundled-UnRAR crates consumed
-# behind sovera-archive's opt-in `rar` feature. PLACEHOLDER: confirm the
-# exact licence expression published on crates.io for unrar 0.5.8 /
-# unrar_sys 0.5.8 on the first `security` job run and pin `allow` to it;
-# do not widen these exceptions to other crates.
-# PLACEHOLDER (M6 first run): bundled UnRAR sources are non-SPDX; pin to
-# the exact crates.io licence expression and record the commercial-use
-# restriction assessment in docs/m6-security.md. (cargo-deny v2 exception
-# tables accept only allow/name/version keys — no `reason` field.)
-[[licenses.exceptions]]
-allow = ["LicenseRef-Unrar"]
-name = "unrar"
-version = "*"
-
-# PLACEHOLDER (M6 first run): bundled UnRAR sources are non-SPDX; pin to
-# the exact crates.io licence expression and record the commercial-use
-# restriction assessment in docs/m6-security.md. (cargo-deny v2 exception
-# tables accept only allow/name/version keys — no `reason` field.)
-[[licenses.exceptions]]
-allow = ["LicenseRef-Unrar"]
-name = "unrar_sys"
-version = "*"
+# No UnRAR licence exceptions are present, deliberately (WS7 H1): the
+# `unrar` and `unrar_sys` wrapper crates declare `MIT OR Apache-2.0`
+# on crates.io, and both identifiers are already allowed above, so
+# the wrappers pass this gate on their published expression alone.
+# The earlier `LicenseRef-Unrar` placeholder exceptions rested on the
+# wrong premise that a non-SPDX expression would be reported for the
+# wrappers and have been removed. The bundled UnRAR C sources behind
+# sovera-archive's opt-in `rar` feature carry their own licence
+# notice obligations, which cargo-deny does not evaluate from crate
+# metadata; those are discharged in the repository NOTICE (see the
+# header comment) and are not a reason to add an exception here.
 
 [bans]
 multiple-versions = "warn"
