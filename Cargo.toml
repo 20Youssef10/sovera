@@ -51,7 +51,7 @@ insta = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 dirs = "6"
-global-hotkey = "0.7"
+global-hotkey = "0.11"
 image = "0.25"
 md-5 = "0.10"
 portable-pty = "0.8"
