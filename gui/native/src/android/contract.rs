@@ -237,11 +237,9 @@ impl SafRoot {
 /// the local backend fail to list it); callers must treat it as the
 /// degraded last resort and log accordingly.
 pub fn select_default_root(external_files: Option<&str>, files_dir: Option<&str>) -> String {
-    for candidate in [external_files, files_dir] {
-        if let Some(path) = candidate {
-            if !path.is_empty() {
-                return path.to_owned();
-            }
+    for path in [external_files, files_dir].into_iter().flatten() {
+        if !path.is_empty() {
+            return path.to_owned();
         }
     }
     String::from("/")
