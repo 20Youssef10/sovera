@@ -5,6 +5,8 @@ package com.exapps.sovera;
 
 import android.app.Activity;
 
+import java.io.File;
+
 /**
  * Single Java attachment point for the NativeActivity shell (ADR-0016 D2).
  *
@@ -60,6 +62,32 @@ public final class SoveraBridge {
     /** The attached NativeActivity, or {@code null} before {@link #init}. */
     public static synchronized Activity activity() {
         return activity;
+    }
+
+    /**
+     * Absolute path of the app-owned default root for the local backend.
+     *
+     * <p>Prefers {@code getExternalFilesDir(null)} (app-owned external files:
+     * listable through the plain filesystem backend with no permission) and
+     * falls back to {@code getFilesDir()} (internal app storage) when the
+     * external dir is unavailable. Returns {@code null} only before
+     * {@link #init} or if both dirs are unavailable; the Rust side then
+     * applies its last-resort fallback. This is a Rust&nbsp;&rarr;&nbsp;Java call:
+     * {@code sovera_gui_native::android::default_root_path} invokes it through
+     * {@code call_static_method}, following the {@code SafBridge} pattern, so
+     * it needs no native entry point of its own.
+     */
+    public static synchronized String defaultRootPath() {
+        Activity host = activity;
+        if (host == null) {
+            return null;
+        }
+        File external = host.getExternalFilesDir(null);
+        if (external != null) {
+            return external.getAbsolutePath();
+        }
+        File internal = host.getFilesDir();
+        return internal == null ? null : internal.getAbsolutePath();
     }
 
     // ---------------------------------------------------------------------

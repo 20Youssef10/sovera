@@ -79,10 +79,10 @@ pub fn run_mobile() -> Result<(), GuiError> {
     let _command_pump = start_command_pump(&ui, Arc::clone(&controller), bridge, commands);
 
     {
-        let guard = controller
+        let mut guard = controller
             .lock()
             .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
-        refresh(&ui, &guard)?;
+        refresh(&ui, &mut guard)?;
     }
     wire_callbacks(&ui, Arc::clone(&controller));
 
@@ -124,7 +124,7 @@ fn start_command_pump(
                 // here too so a future intent-mapped ext action cannot
                 // strand work in the queue (logged/no-op: no manager).
                 drain_ext_commands(&mut app);
-                let _ = refresh(&ui, &app);
+                let _ = refresh(&ui, &mut app);
             }
         }
     });
@@ -132,11 +132,45 @@ fn start_command_pump(
     timer
 }
 
-pub(crate) fn refresh(ui: &MobileWindow, app: &GuiApp) -> Result<(), GuiError> {
+/// Prefix of every status produced by [`listing_status`]; `refresh` uses it
+/// to recognise (and clear) a stale listing error. Only `listing_status`
+/// produces this prefix: `handle_action` statuses start with the verb
+/// (`"Open: …"`, `"Search: …"`, `"Cannot open …"`), never with it.
+const LISTING_ERROR_PREFIX: &str = "Cannot list ";
+
+pub(crate) fn refresh(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiError> {
+    // List first, snapshot second: on failure the sanitised error is written
+    // back through `GuiApp::set_status` — the same `status` field both
+    // `snapshot_state` and the AccessKit `a11y_snapshot` read — before the
+    // snapshot is taken, so this render announces the error in the Slint
+    // status mirror *and* the a11y tree. Nothing else overwrites `status`
+    // during refresh; only the next `handle_action` does. If a listing
+    // recovers without an intervening action, the stale error status is
+    // cleared below so it cannot stick forever. A successful empty listing
+    // (real empty directory) leaves the snapshot status untouched.
+    let before = app.snapshot_state();
+    let entries = match listing_for(&before.root) {
+        Ok(entries) => {
+            if before.status.starts_with(LISTING_ERROR_PREFIX) {
+                app.set_status("Ready");
+            }
+            Some(entries)
+        }
+        Err(error) => {
+            let status = listing_status(&before.root, &error);
+            eprintln!("sovera-gui-android: {status}");
+            app.set_status(status);
+            None
+        }
+    };
+
     let snap = app.snapshot_state();
     apply_mobile_snapshot(ui, &snap)?;
 
-    let rows = rows_for(&snap.root);
+    let rows = match entries {
+        Some(entries) => rows_for_entries(&entries),
+        None => Vec::new(),
+    };
     ui.set_rows(ModelRc::new(VecModel::from(rows)));
     ui.set_tabs(ModelRc::new(VecModel::from(vec![SharedString::from(
         snap.root.as_str(),
@@ -163,7 +197,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             };
             dispatch(&mut app, &command);
             drain_ext_commands(&mut app);
-            let _ = refresh(&ui, &app);
+            let _ = refresh(&ui, &mut app);
         }
     });
 
@@ -178,7 +212,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             app.handle_action(GuiAction::Open(path.to_string()));
-            let _ = refresh(&ui, &app);
+            let _ = refresh(&ui, &mut app);
         }
     });
 
@@ -193,7 +227,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             app.handle_action(GuiAction::Select(index.max(0) as usize));
-            let _ = refresh(&ui, &app);
+            let _ = refresh(&ui, &mut app);
         }
     });
 
@@ -295,20 +329,19 @@ fn extensions_model(views: &[ExtView]) -> ModelRc<ExtensionRow> {
     ))
 }
 
-/// Lists the current root through the shared core VFS facade.
+/// Lists the current root through the shared core VFS facade, preserving errors.
 ///
 /// SAF roots use `Session::with_backend(root, mount.backend())`; local roots
-/// keep `Session::open`. Both paths degrade to an empty model on listing errors.
-pub(crate) fn entries_for(root: &str) -> Vec<Entry> {
-    let Ok(path) = sovera_core::VfsPath::parse(root) else {
-        return Vec::new();
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+/// keep `Session::open`. A successful empty listing stays `Ok(vec![])`
+/// (a real empty directory); parse, runtime, missing-backend and backend
+/// list failures are returned as text so callers surface them instead of
+/// silently showing an empty folder.
+pub(crate) fn listing_for(root: &str) -> Result<Vec<Entry>, String> {
+    let path = sovera_core::VfsPath::parse(root).map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    else {
-        return Vec::new();
-    };
+        .map_err(|error| format!("runtime unavailable: {error}"))?;
     let session = if path.scheme() == "saf" {
         let backend = SAF_BACKEND
             .read()
@@ -316,25 +349,53 @@ pub(crate) fn entries_for(root: &str) -> Vec<Entry> {
             .and_then(|slot| slot.as_ref().cloned());
         match backend {
             Some(backend) => sovera_core::Session::with_backend(path, backend),
-            None => return Vec::new(),
+            None => {
+                return Err(String::from("SAF backend unavailable (no tree picked yet)"));
+            }
         }
     } else {
         sovera_core::Session::open(path)
     };
-    let Ok(mut entries) = runtime.block_on(session.list()) else {
-        return Vec::new();
-    };
+    let mut entries = runtime
+        .block_on(session.list())
+        .map_err(|error| error.to_string())?;
     entries.sort_by_key(|entry| {
         (
             !matches!(entry.kind, EntryKind::Dir),
             entry.name.to_lowercase(),
         )
     });
-    entries
+    Ok(entries)
 }
 
-fn rows_for(root: &str) -> Vec<FileRow> {
-    entries_for(root)
+/// Vec-only facade for the a11y tree builder, which runs off the UI thread
+/// and cannot touch Slint status. Errors are logged (without SAF URIs) and
+/// degrade to an empty tree; the visible face surfaces the same error via
+/// [`refresh`]. Used by `bridge::build_tree` on Android only.
+#[allow(dead_code)]
+pub(crate) fn entries_for(root: &str) -> Vec<Entry> {
+    match listing_for(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("sovera-gui-android: {}", listing_status(root, &error));
+            Vec::new()
+        }
+    }
+}
+
+/// Status text for a listing failure. SAF URIs are opaque tokens and must
+/// never be printed (SAF-3), so a SAF root is labelled generically.
+fn listing_status(root: &str, error: &str) -> String {
+    let label = if root.starts_with("sovera://saf/") {
+        "SAF root"
+    } else {
+        root
+    };
+    format!("{LISTING_ERROR_PREFIX}{label}: {error}")
+}
+
+fn rows_for_entries(entries: &[Entry]) -> Vec<FileRow> {
+    entries
         .iter()
         .map(|entry| FileRow {
             name: SharedString::from(entry.name.as_str()),
@@ -436,5 +497,49 @@ mod tests {
     fn size_labels_are_human_readable() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn listing_errors_are_reported_not_silently_empty() {
+        // Unparseable roots are errors, never an empty listing.
+        assert!(listing_for("").is_err());
+        // A missing local directory must error through the backend rather
+        // than degrade to the old silent empty model.
+        let missing =
+            std::env::temp_dir().join(format!("sovera-gui-android-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(listing_for(&missing.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn empty_directory_is_a_successful_empty_listing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sovera-gui-android-empty-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create empty temp dir");
+        let result = listing_for(&dir.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+        let entries = result.expect("empty dir must list successfully");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn listing_status_never_leaks_saf_uri() {
+        let root = "sovera://saf/content://com.example.provider/document/42";
+        let status = listing_status(root, "permission denied");
+        assert!(status.contains("SAF root"), "{status}");
+        assert!(!status.contains("content://"), "{status}");
+
+        let local = listing_status(
+            "/storage/emulated/0/Android/data/com.exapps.sovera/files",
+            "not found",
+        );
+        assert!(local.starts_with("Cannot list /storage"), "{local}");
+        assert!(local.contains("not found"), "{local}");
     }
 }

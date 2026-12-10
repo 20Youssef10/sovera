@@ -224,6 +224,29 @@ impl SafRoot {
     }
 }
 
+/// Chooses the Android default root from the app-owned storage candidates.
+///
+/// Mirrors the fallback order in `SoveraBridge.defaultRootPath()`: the
+/// external-files dir wins when present, then the internal files dir, and
+/// `"/"` only as a last resort when neither is available (or both are
+/// empty). Keeping the second (Rust-side) selection pure means the fallback
+/// contract is unit-testable on every host without an Android runtime, and
+/// a null/empty Java result can never become an empty root path.
+///
+/// `"/"` is *not* a usable browsing root on Android (scoped storage makes
+/// the local backend fail to list it); callers must treat it as the
+/// degraded last resort and log accordingly.
+pub fn select_default_root(external_files: Option<&str>, files_dir: Option<&str>) -> String {
+    for candidate in [external_files, files_dir] {
+        if let Some(path) = candidate {
+            if !path.is_empty() {
+                return path.to_owned();
+            }
+        }
+    }
+    String::from("/")
+}
+
 /// JNI-free mirror of `sovera_a11y::A11yIntent`.
 ///
 /// The authoritative enum lives in `sovera-a11y` (ADR-0016 D3). This is the
@@ -524,6 +547,33 @@ mod tests {
             "stale facade must not receive callbacks"
         );
         assert_eq!(second.events(), vec![JniEvent::BridgeAttached]);
+    }
+
+    #[test]
+    fn default_root_selection_prefers_external_then_internal() {
+        // External present wins, even when internal is also available.
+        assert_eq!(
+            select_default_root(
+                Some("/storage/emulated/0/Android/data/x/files"),
+                Some("/data/x/files")
+            ),
+            "/storage/emulated/0/Android/data/x/files"
+        );
+        // External unavailable (null) falls back to the internal files dir.
+        assert_eq!(
+            select_default_root(None, Some("/data/data/com.exapps.sovera/files")),
+            "/data/data/com.exapps.sovera/files"
+        );
+        // Both unavailable is the "/" last resort.
+        assert_eq!(select_default_root(None, None), "/");
+    }
+
+    #[test]
+    fn default_root_selection_skips_empty_candidates() {
+        assert_eq!(select_default_root(Some(""), Some("/files")), "/files");
+        assert_eq!(select_default_root(Some(""), Some("")), "/");
+        assert_eq!(select_default_root(Some(""), None), "/");
+        assert_eq!(select_default_root(None, Some("")), "/");
     }
 
     #[test]

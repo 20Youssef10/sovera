@@ -224,3 +224,6 @@ msgstr "⟦Táb {}•••⟧"
 
 msgid "Open inspector"
 msgstr "⟦Ópén ínspéctór••••••⟧"
+
+msgid "This folder is empty"
+msgstr "⟦Thís fóldér ís émpty•••••••••⟧"

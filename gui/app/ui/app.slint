@@ -7,7 +7,7 @@
 // explicitly: Slint has no automatic full-layout mirroring.
 
 // SwipeGestureHandler is a built-in gesture element in Slint 1.19, not a std-widget.
-import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
+import { ListView, LineEdit, Palette, ScrollView } from "std-widgets.slint";
 
 export struct FileRow {
     name: string,
@@ -38,12 +38,23 @@ export global SoveraTheme {
     in-out property <color> accent: #2563eb;
 
     out property <color> bg-pane: theme-id == "sovera.dark" ? #0f172a : #ffffff;
+    // Light selected fill strengthened from #eff6ff (1.09:1 vs #ffffff pane,
+    // near-invisible) to blue-100 #dbeafe (1.22:1) per docs/design.md "clear
+    // accent fill"; primary text on it stays >=14:1 in light.
     out property <color> bg-selected: theme-id == "sovera.dark"
         ? #164e63
-        : (theme-id == "sovera.high-contrast" ? #ffe680 : #eff6ff);
+        : (theme-id == "sovera.high-contrast" ? #ffe680 : #dbeafe);
     out property <color> border-subtle: theme-id == "sovera.dark"
         ? #334155
         : (theme-id == "sovera.high-contrast" ? #000000 : #e2e8f0);
+    // Boundary colour for input/button outlines only: border-subtle is a
+    // decorative separator (1.17-1.23:1 light, 1.72:1 dark) and must not be
+    // the sole identifier of an interactive component. border-input meets
+    // the 3:1 UI-boundary minimum on every pane (light 4.53:1 on bg-primary,
+    // dark 6.96:1 on bg-pane, high-contrast 21:1).
+    out property <color> border-input: theme-id == "sovera.dark"
+        ? #94a3b8
+        : (theme-id == "sovera.high-contrast" ? #000000 : #64748b);
     out property <color> fg-muted: theme-id == "sovera.dark"
         ? #bcc9cd
         : (theme-id == "sovera.high-contrast" ? #1a1a1a : #434655);
@@ -91,6 +102,7 @@ component NavButton inherits Rectangle {
             text: root.caption;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
+            overflow: elide;
         }
     }
 
@@ -136,7 +148,7 @@ component ProToggle inherits Rectangle {
     height: 32px;
     border-radius: SoveraTheme.radius;
     border-width: SoveraTheme.focus-width;
-    border-color: root.active ? SoveraTheme.accent : SoveraTheme.border-subtle;
+    border-color: root.active ? SoveraTheme.focus-ring : SoveraTheme.border-input;
     background: root.active ? SoveraTheme.bg-selected : transparent;
     accessible-role: button;
     accessible-label: @tr("Toggle Pro mode");
@@ -152,6 +164,7 @@ component ProToggle inherits Rectangle {
             text: root.active ? @tr("Pro on") : @tr("Pro off");
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
+            overflow: elide;
         }
     }
 
@@ -172,7 +185,7 @@ component PaletteButton inherits Rectangle {
     height: 32px;
     border-radius: SoveraTheme.radius;
     border-width: SoveraTheme.focus-width;
-    border-color: SoveraTheme.border-subtle;
+    border-color: SoveraTheme.border-input;
     background: area.has-hover ? SoveraTheme.bg-selected : transparent;
     accessible-role: combobox;
     accessible-label: @tr("Palette");
@@ -183,6 +196,8 @@ component PaletteButton inherits Rectangle {
         font-size: SoveraTheme.body-size;
         horizontal-alignment: center;
         vertical-alignment: center;
+        width: parent.width - 16px;
+        overflow: elide;
     }
 
     area := TouchArea {
@@ -212,11 +227,13 @@ component Sidebar inherits Rectangle {
             color: SoveraTheme.accent;
             font-size: SoveraTheme.body-size * 1.4;
             font-weight: 700;
+            overflow: elide;
         }
         Text {
             text: @tr("QUICK ACCESS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
         NavButton { caption: @tr("Desktop"); glyph: "▣"; clicked => { root.section("Desktop"); } }
         NavButton { caption: @tr("Downloads"); glyph: "↓"; clicked => { root.section("Downloads"); } }
@@ -227,6 +244,7 @@ component Sidebar inherits Rectangle {
             text: @tr("BOOKMARKS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
         NavButton { caption: @tr("Projects"); glyph: "★"; clicked => { root.section("Projects"); } }
         NavButton { caption: @tr("Archive"); glyph: "◆"; clicked => { root.section("Archive"); } }
@@ -235,6 +253,7 @@ component Sidebar inherits Rectangle {
             text: @tr("MOUNTS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
         NavButton { caption: @tr("Local disk · connected"); glyph: "●"; clicked => { root.section("/"); } }
 
@@ -242,6 +261,7 @@ component Sidebar inherits Rectangle {
             text: @tr("TAGS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
         NavButton { caption: @tr("work"); glyph: "#"; clicked => { root.section("work"); } }
         NavButton { caption: @tr("important"); glyph: "#"; clicked => { root.section("important"); } }
@@ -250,6 +270,7 @@ component Sidebar inherits Rectangle {
             text: @tr("DEVICES");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
         NavButton { caption: @tr("Camera · connected"); glyph: "◎"; clicked => { root.section("Camera"); } }
     }
@@ -279,11 +300,17 @@ component TitleBar inherits Rectangle {
         IconButton { glyph: "←"; hint: @tr("Back"); clicked => { root.back(); } }
         IconButton { glyph: "→"; hint: @tr("Forward"); clicked => { root.forward(); } }
 
+        // The std-widget LineEdit colours follow the OS colour scheme
+        // (Palette), not SoveraTheme: in OS-dark + SOVERA-light its text is
+        // near-white on a near-transparent field background, i.e. invisible.
+        // Give the wrappers a background that contrasts with the widget
+        // scheme's text in the mismatch case, and a >=3:1 input outline.
         Rectangle {
             horizontal-stretch: 1;
             border-width: SoveraTheme.focus-width;
-            border-color: SoveraTheme.border-subtle;
+            border-color: SoveraTheme.border-input;
             border-radius: SoveraTheme.radius;
+            background: Palette.color-scheme == ColorScheme.dark ? #0b1326 : SoveraTheme.bg-pane;
             accessible-role: groupbox;
             accessible-label: @tr("Breadcrumb");
             LineEdit {
@@ -295,15 +322,32 @@ component TitleBar inherits Rectangle {
 
         Rectangle {
             width: 240px;
+            max-width: 240px;
+            min-width: 120px;
+            horizontal-stretch: 1;
             border-width: SoveraTheme.focus-width;
-            border-color: SoveraTheme.border-subtle;
+            border-color: SoveraTheme.border-input;
             border-radius: SoveraTheme.radius;
+            background: Palette.color-scheme == ColorScheme.dark ? #0b1326 : SoveraTheme.bg-pane;
             accessible-role: search;
             accessible-label: @tr("Search");
             LineEdit {
-                placeholder-text: @tr("Search  ⌘K");
                 text <=> root.search-text;
                 font-size: SoveraTheme.body-size;
+            }
+            // Authored empty-state label (fg-muted on bg-pane >=9.35:1, or
+            // white on the dark-scheme field 18.50:1) replaces the widget
+            // placeholder, whose colour is scheme-dependent (see above).
+            if root.search-text == "" : Text {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: @tr("Search  ⌘K");
+                color: Palette.color-scheme == ColorScheme.dark ? #ffffff : SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
 
@@ -319,16 +363,20 @@ component ColumnHeader inherits Rectangle {
     background: SoveraTheme.bg-primary;
 
     if !root.mirrored : HorizontalLayout {
-        Text { text: @tr("Name"); width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
-        Text { text: @tr("Modified"); width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
-        Text { text: @tr("Size"); width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
-        Text { text: @tr("Kind"); width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        padding-left: 8px;
+        padding-right: 8px;
+        Text { text: @tr("Name"); width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+        Text { text: @tr("Modified"); width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+        Text { text: @tr("Size"); width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+        Text { text: @tr("Kind"); width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
     }
     if root.mirrored : HorizontalLayout {
-        Text { text: @tr("Kind"); width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
-        Text { text: @tr("Size"); width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
-        Text { text: @tr("Modified"); width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
-        Text { text: @tr("Name"); width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        padding-left: 8px;
+        padding-right: 8px;
+        Text { text: @tr("Kind"); width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+        Text { text: @tr("Size"); width: 14%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+        Text { text: @tr("Modified"); width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+        Text { text: @tr("Name"); width: 40%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
     }
 }
 
@@ -344,13 +392,16 @@ component FileRowView inherits Rectangle {
     border-width: 1px;
 
     if !root.mirrored : HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
         Text {
             text: (root.item.marked ? "✓ " : "") + root.item.name;
             width: 40%;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
+            overflow: elide;
         }
-        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
         Text {
             text: root.item.size;
             width: 14%;
@@ -358,16 +409,20 @@ component FileRowView inherits Rectangle {
             font-family: "JetBrains Mono";
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: right;
+            overflow: elide;
         }
-        Text { text: root.item.kind; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+        Text { text: root.item.kind; width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
     }
     if root.mirrored : HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
         Text {
             text: root.item.kind;
             width: 20%;
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: right;
+            overflow: elide;
         }
         Text {
             text: root.item.size;
@@ -375,14 +430,16 @@ component FileRowView inherits Rectangle {
             color: SoveraTheme.fg-muted;
             font-family: "JetBrains Mono";
             font-size: SoveraTheme.mono-size;
+            overflow: elide;
         }
-        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+        Text { text: root.item.modified; width: 22%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
         Text {
             text: (root.item.marked ? "✓ " : "") + root.item.name;
             width: 40%;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
             horizontal-alignment: right;
+            overflow: elide;
         }
     }
 
@@ -452,6 +509,22 @@ component FilePane inherits Rectangle {
             }
         }
     }
+
+    // Empty model must not render as a featureless void (mobile defect 4,
+    // same void on desktop). Plain Text: deliberately no accessible-label,
+    // so the desktop "File list" label stays unique.
+    if root.rows.length == 0 : Text {
+        x: 16px;
+        y: 32px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        text: @tr("This folder is empty");
+        color: SoveraTheme.fg-muted;
+        font-size: SoveraTheme.body-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
 }
 
 component PreviewPane inherits Rectangle {
@@ -460,6 +533,10 @@ component PreviewPane inherits Rectangle {
     in property <string> preview-name;
     in property <string> preview-kind;
     in property <string> preview-detail;
+    // No selection yet: collapse the thumbnail box, name line, kind pill and
+    // Tags heading instead of rendering ~200px of empty scaffolding. The
+    // Information detail below still carries the empty-state sentence.
+    property <bool> has-preview: root.preview-name != "" || root.preview-kind != "";
     width: 280px;
     background: SoveraTheme.bg-pane;
     border-color: SoveraTheme.border-subtle;
@@ -471,7 +548,7 @@ component PreviewPane inherits Rectangle {
         spacing: 10px;
         padding: 16px;
 
-        Rectangle {
+        if root.has-preview : Rectangle {
             height: 140px;
             border-radius: SoveraTheme.radius;
             border-width: SoveraTheme.focus-width;
@@ -483,17 +560,20 @@ component PreviewPane inherits Rectangle {
                 font-size: SoveraTheme.body-size;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+                width: parent.width - 16px;
+                overflow: elide;
             }
         }
 
-        Text {
+        if root.preview-name != "" : Text {
             text: root.preview-name;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
             font-weight: 600;
             horizontal-alignment: root.mirrored ? right : left;
+            overflow: elide;
         }
-        Rectangle {
+        if root.preview-kind != "" : Rectangle {
             height: 24px;
             border-radius: SoveraTheme.radius;
             background: SoveraTheme.bg-selected;
@@ -503,6 +583,8 @@ component PreviewPane inherits Rectangle {
                 font-size: SoveraTheme.mono-size;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+                width: parent.width - 12px;
+                overflow: elide;
             }
         }
         Text {
@@ -510,6 +592,7 @@ component PreviewPane inherits Rectangle {
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: root.mirrored ? right : left;
+            overflow: elide;
         }
         Text {
             text: root.preview-detail;
@@ -518,11 +601,12 @@ component PreviewPane inherits Rectangle {
             wrap: word-wrap;
             horizontal-alignment: root.mirrored ? right : left;
         }
-        Text {
+        if root.has-preview : Text {
             text: @tr("Tags");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             horizontal-alignment: root.mirrored ? right : left;
+            overflow: elide;
         }
     }
 }
@@ -544,16 +628,16 @@ component StatusBar inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         if !root.mirrored : HorizontalLayout {
-            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
-            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
             Rectangle { horizontal-stretch: 1; }
-            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
         }
         if root.mirrored : HorizontalLayout {
-            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
             Rectangle { horizontal-stretch: 1; }
-            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
-            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; }
+            Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+            Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
         }
     }
 }
@@ -664,7 +748,7 @@ component PaletteOverlay inherits Rectangle {
             for item[i] in root.results : Rectangle {
                 height: 32px;
                 background: area.has-hover ? #164e63 : transparent;
-                Text { text: item; color: #dae2fd; font-size: 13px; }
+                Text { text: item; color: #dae2fd; font-size: 13px; x: 8px; width: parent.width - 16px; overflow: elide; }
                 area := TouchArea {
                     width: 100%;
                     height: 100%;
@@ -726,7 +810,7 @@ component ExtensionsPanel inherits Rectangle {
                 height: 32px;
                 border-radius: SoveraTheme.radius;
                 border-width: SoveraTheme.focus-width;
-                border-color: SoveraTheme.border-subtle;
+                border-color: SoveraTheme.border-input;
                 background: area-close.has-hover ? SoveraTheme.bg-selected : transparent;
                 accessible-role: button;
                 accessible-label: @tr("Close extensions");
@@ -736,6 +820,8 @@ component ExtensionsPanel inherits Rectangle {
                     font-size: SoveraTheme.body-size;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
                 }
                 area-close := TouchArea {
                     width: 100%;
@@ -785,27 +871,29 @@ component ExtensionsPanel inherits Rectangle {
                     }
 
                     Text {
-                        width: 76px;
+                        width: 88px;
                         text: ext.enabled ? @tr("Enabled") : @tr("Disabled");
                         color: ext.enabled ? SoveraTheme.accent : SoveraTheme.fg-muted;
                         font-size: SoveraTheme.body-size;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
                     if ext.needs-regrant : Text {
-                        width: 104px;
+                        width: 168px;
                         text: @tr("Needs regrant");
                         color: SoveraTheme.accent;
                         font-size: SoveraTheme.body-size;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
-                    if !ext.needs-regrant : Rectangle { width: 104px; }
+                    if !ext.needs-regrant : Rectangle { width: 168px; }
 
                     if ext.enabled : Rectangle {
                         width: 76px;
                         height: 32px;
                         border-radius: SoveraTheme.radius;
                         border-width: SoveraTheme.focus-width;
-                        border-color: SoveraTheme.border-subtle;
+                        border-color: SoveraTheme.border-input;
                         background: area-disable.has-hover ? SoveraTheme.bg-selected : transparent;
                         accessible-role: button;
                         accessible-label: @tr("Disable {}", ext.name);
@@ -815,6 +903,8 @@ component ExtensionsPanel inherits Rectangle {
                             font-size: SoveraTheme.body-size;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                            width: parent.width - 12px;
+                            overflow: elide;
                         }
                         area-disable := TouchArea {
                             width: 100%;
@@ -827,7 +917,7 @@ component ExtensionsPanel inherits Rectangle {
                         height: 32px;
                         border-radius: SoveraTheme.radius;
                         border-width: SoveraTheme.focus-width;
-                        border-color: SoveraTheme.border-subtle;
+                        border-color: SoveraTheme.border-input;
                         background: area-enable.has-hover ? SoveraTheme.bg-selected : transparent;
                         accessible-role: button;
                         accessible-label: @tr("Enable {}", ext.name);
@@ -837,6 +927,8 @@ component ExtensionsPanel inherits Rectangle {
                             font-size: SoveraTheme.body-size;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                            width: parent.width - 12px;
+                            overflow: elide;
                         }
                         area-enable := TouchArea {
                             width: 100%;
@@ -849,7 +941,7 @@ component ExtensionsPanel inherits Rectangle {
                         height: 32px;
                         border-radius: SoveraTheme.radius;
                         border-width: SoveraTheme.focus-width;
-                        border-color: SoveraTheme.border-subtle;
+                        border-color: SoveraTheme.border-input;
                         background: area-remove.has-hover ? SoveraTheme.bg-selected : transparent;
                         accessible-role: button;
                         accessible-label: @tr("Remove {}", ext.name);
@@ -859,6 +951,8 @@ component ExtensionsPanel inherits Rectangle {
                             font-size: SoveraTheme.body-size;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                            width: parent.width - 12px;
+                            overflow: elide;
                         }
                         area-remove := TouchArea {
                             width: 100%;
@@ -1078,13 +1172,14 @@ component MobileFileRow inherits Rectangle {
             overflow: elide;
         }
         HorizontalLayout {
-            Text { text: root.item.kind; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
-            Text { text: root.item.modified; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; }
+            Text { text: root.item.kind; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: root.item.modified; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
             Text {
                 text: root.item.size;
                 color: SoveraTheme.fg-muted;
                 font-size: SoveraTheme.mono-size;
                 horizontal-alignment: right;
+                overflow: elide;
             }
         }
     }
@@ -1189,8 +1284,8 @@ export component MobileWindow inherits Window {
                 padding: 6px;
 
                 Rectangle {
-                    width: 36px;
-                    height: 36px;
+                    width: 40px;
+                    height: 40px;
                     border-radius: SoveraTheme.radius;
                     accessible-role: button;
                     accessible-label: @tr("Back");
@@ -1210,10 +1305,11 @@ export component MobileWindow inherits Window {
 
                 Rectangle {
                     width: 92px;
-                    height: 36px;
+                    min-width: 76px;
+                    height: 40px;
                     border-radius: SoveraTheme.radius;
                     border-width: SoveraTheme.focus-width;
-                    border-color: SoveraTheme.border-subtle;
+                    border-color: SoveraTheme.border-input;
                     accessible-role: combobox;
                     accessible-label: @tr("Palette");
                     Text {
@@ -1222,6 +1318,8 @@ export component MobileWindow inherits Window {
                         font-size: SoveraTheme.body-size;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                        width: parent.width - 12px;
+                        overflow: elide;
                     }
                     TouchArea {
                         width: 100%;
@@ -1232,6 +1330,7 @@ export component MobileWindow inherits Window {
 
                 Rectangle {
                     horizontal-stretch: 1;
+                    min-width: 64px;
                     accessible-role: groupbox;
                     accessible-label: @tr("Breadcrumb");
                     Text {
@@ -1245,8 +1344,11 @@ export component MobileWindow inherits Window {
             }
         }
 
-        HorizontalLayout {
-            height: 38px;
+        // The host mirrors the current path as the only tab, so a strip here
+        // would duplicate the header breadcrumb (centred "/" twice). Show
+        // the strip only when it carries more than one tab.
+        if root.tabs.length > 1 : HorizontalLayout {
+            height: 40px;
             spacing: 2px;
             accessible-role: list;
             accessible-label: @tr("Tabs");
@@ -1301,10 +1403,27 @@ export component MobileWindow inherits Window {
                     }
                 }
             }
+
+            // Empty model: centred line instead of a featureless void.
+            // Plain Text (no accessible-label) over the scroll area.
+            if root.rows.length == 0 : Text {
+                x: 16px;
+                y: parent.height / 2 - 12px;
+                width: parent.width - 32px;
+                height: 24px;
+                text: @tr("This folder is empty");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
 
+        // No selection: slim single-line bar (detail only) so the file list
+        // keeps the height; expanded 118px preview only with a selection.
         Rectangle {
-            height: 118px;
+            height: root.preview-name == "" ? 40px : 118px;
             border-radius: SoveraTheme.radius;
             border-width: SoveraTheme.focus-width;
             border-color: SoveraTheme.border-subtle;
@@ -1315,28 +1434,31 @@ export component MobileWindow inherits Window {
             VerticalLayout {
                 spacing: 4px;
                 padding: 10px;
-                Text {
+                if root.preview-name != "" : Text {
                     text: root.preview-name;
                     color: SoveraTheme.fg-primary;
                     font-size: SoveraTheme.body-size;
                     font-weight: 600;
                     overflow: elide;
                 }
-                Text {
+                if root.preview-name != "" && root.preview-kind != "" : Text {
                     text: root.preview-kind;
                     color: SoveraTheme.accent;
                     font-size: SoveraTheme.mono-size;
+                    overflow: elide;
                 }
                 Text {
                     text: root.preview-detail;
                     color: SoveraTheme.fg-muted;
                     font-size: SoveraTheme.mono-size;
                     overflow: elide;
+                    vertical-alignment: center;
                 }
             }
 
-            // Tap preview to open the inspector (full detail view).
-            TouchArea {
+            // Tap preview to open the inspector (full detail view). Only
+            // with a selection: the slim bar is not a button for "".
+            if root.preview-name != "" : TouchArea {
                 width: 100%;
                 height: 100%;
                 accessible-role: button;
@@ -1351,14 +1473,29 @@ export component MobileWindow inherits Window {
                 height: 44px;
                 border-radius: SoveraTheme.radius;
                 border-width: SoveraTheme.focus-width;
-                border-color: SoveraTheme.border-subtle;
+                border-color: SoveraTheme.border-input;
+                background: Palette.color-scheme == ColorScheme.dark ? #0b1326 : SoveraTheme.bg-pane;
                 accessible-role: search;
                 accessible-label: @tr("Search");
                 LineEdit {
-                    placeholder-text: @tr("Search");
                     text <=> root.query-text;
                     font-size: SoveraTheme.body-size;
                     accepted(text) => { root.request-open(text); }
+                }
+                // Authored empty-state label (see TitleBar search): the
+                // widget placeholder is near-white on near-white when the
+                // OS scheme is dark and SOVERA is light. fg-muted on
+                // bg-pane is >=9.35:1; white on the dark field is 18.50:1.
+                if root.query-text == "" : Text {
+                    x: 12px;
+                    y: 0px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    text: @tr("Search");
+                    color: Palette.color-scheme == ColorScheme.dark ? #ffffff : SoveraTheme.fg-muted;
+                    font-size: SoveraTheme.body-size;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }

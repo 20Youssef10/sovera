@@ -224,3 +224,6 @@ msgstr "Onglet {}"
 
 msgid "Open inspector"
 msgstr "Ouvrir l'inspecteur"
+
+msgid "This folder is empty"
+msgstr "Ce dossier est vide"

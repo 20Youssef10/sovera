@@ -20,6 +20,7 @@
 
 use super::contract::{
     JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
+    select_default_root,
 };
 use jni::JNIEnv;
 use jni::JavaVM;
@@ -825,6 +826,54 @@ pub fn reconcile_saf_permissions() -> Result<(), JniBridgeError> {
                 Err(JniBridgeError::Jni(error.to_string()))
             }
         }
+    })
+}
+
+/// Resolves the app-owned default root via `SoveraBridge.defaultRootPath()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call, following the `attach_java_bridge` /
+/// `dispose_java_bridge` pattern: the class is loaded through the Activity
+/// class loader and the string result is normalised by the pure
+/// [`select_default_root`] selector, so a null/empty Java result yields the
+/// `"/"` last resort rather than an empty root. Returns `NotAttached` when
+/// no Activity is cached yet; callers log and fall back, never panic. This
+/// is not a Java&nbsp;&rarr;&nbsp;Rust native entry point, so it adds nothing to
+/// `jni_entry_points`.
+pub fn default_root_path() -> Result<String, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
+        let value =
+            match env.call_static_method(class, "defaultRootPath", "()Ljava/lang/String;", &[]) {
+                Ok(value) => value,
+                Err(_) => {
+                    let error = pending_exception(env, "SoveraBridge.defaultRootPath");
+                    return Err(JniBridgeError::Jni(error.to_string()));
+                }
+            };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "SoveraBridge.defaultRootPath result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(select_default_root(None, None));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        // Java already applies external-then-internal selection; re-applying
+        // the pure selector here guarantees an empty string can never slip
+        // through as a root if the Java side regresses.
+        Ok(select_default_root(Some(&text), None))
     })
 }
 

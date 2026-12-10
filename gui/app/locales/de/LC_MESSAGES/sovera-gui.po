@@ -224,3 +224,6 @@ msgstr "Tab {}"
 
 msgid "Open inspector"
 msgstr "Inspektor öffnen"
+
+msgid "This folder is empty"
+msgstr "Dieser Ordner ist leer"

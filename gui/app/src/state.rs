@@ -183,6 +183,19 @@ impl GuiApp {
         self.extensions = extensions;
     }
 
+    /// Replaces the status line text directly.
+    ///
+    /// Face wiring uses this for host-side failures that are not
+    /// [`GuiAction`]s (for example an Android listing error): it writes the
+    /// same `status` field the snapshots read, so both the shell mirror
+    /// (`snapshot_state().status`) and the accessibility tree
+    /// (`a11y_snapshot().status`) announce it. Existing `handle_action`
+    /// paths keep owning the status from the next user action. Callers
+    /// should pass already-sanitised text (never opaque SAF URIs).
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+    }
+
     /// Drains the pending extension commands queued by
     /// [`GuiApp::handle_action`], oldest first.
     ///
@@ -358,5 +371,30 @@ impl GuiApp {
         self.selected = 0;
         self.marks.clear();
         self.status = format!("{verb}: {target}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_status_reaches_gui_and_a11y_snapshots() {
+        let mut app = GuiApp::new().unwrap();
+
+        app.set_status("Cannot list /missing: not found");
+        assert_eq!(
+            app.snapshot_state().status,
+            "Cannot list /missing: not found"
+        );
+        assert_eq!(
+            app.a11y_snapshot().status,
+            "Cannot list /missing: not found"
+        );
+
+        // Owned `String` values are accepted too, and replace the text.
+        app.set_status(String::from("Ready"));
+        assert_eq!(app.snapshot_state().status, "Ready");
+        assert_eq!(app.a11y_snapshot().status, "Ready");
     }
 }

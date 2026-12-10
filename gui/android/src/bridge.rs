@@ -22,7 +22,7 @@ use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot, configure_a11y,
-    jni_entry_points, register_android_saf, set_facade,
+    default_root_path, jni_entry_points, register_android_saf, set_facade,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -165,6 +165,29 @@ impl seams::JavaActivitySupplier for Supplier {
     }
 }
 
+/// Resolves the app-owned default root through `SoveraBridge.defaultRootPath()`.
+///
+/// Returns `"/"` only as a last resort (no Activity attached, or both
+/// app-owned dirs unavailable); that case is logged to stderr and never
+/// panics. Callers then rely on listing-error surfacing in `mobile` rather
+/// than showing a silently empty folder.
+fn resolve_default_root() -> String {
+    match default_root_path() {
+        Ok(path) if path != "/" => path,
+        Ok(_) => {
+            eprintln!(
+                "sovera-gui-android: no app-owned default root available; \
+                 falling back to / (listing may fail under scoped storage)"
+            );
+            String::from("/")
+        }
+        Err(error) => {
+            eprintln!("sovera-gui-android: default root unavailable ({error}); falling back to /");
+            String::from("/")
+        }
+    }
+}
+
 /// Installed before `seams::set_java_activity` in `android_main`, so the
 /// unowned Activity pointer is promoted to an owned GlobalRef on first launch.
 pub(crate) fn install_activity_supplier() {
@@ -209,6 +232,28 @@ pub(crate) fn install(
     let _installed =
         seams::install_java_bridge_attacher(Arc::new(Attacher(Arc::new(JniBridgeAttacher))));
     let _attached = seams::attach_java_bridge();
+
+    // Startup root: `GuiApp::new()` defaults to "/", which the local backend
+    // cannot list under Android scoped-storage rules (blank file list).
+    // Seed the app-owned default root instead, via `set_root` so no "/"
+    // entry is pushed onto the back stack. Resolution failure keeps "/"
+    // as a logged last resort; listing errors then surface in the status
+    // line (see `mobile::listing_for`) instead of silently emptying.
+    let default_root = resolve_default_root();
+    if default_root != "/" {
+        match state.controller.lock() {
+            Ok(mut app) => {
+                if let Err(error) = app.set_root(&default_root) {
+                    eprintln!(
+                        "sovera-gui-android: cannot set default root '{default_root}': {error}; keeping /"
+                    );
+                }
+            }
+            Err(_) => {
+                eprintln!("sovera-gui-android: GUI state lock poisoned; keeping default root /");
+            }
+        }
+    }
     Ok((state, rx))
 }
 
@@ -339,7 +384,9 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
             if root.starts_with(&VfsPath::saf("").to_string())
                 && !retained.iter().any(|uri| root.ends_with(uri))
             {
-                app.handle_action(GuiAction::Open(String::from("/")));
+                // A revoked SAF root must not fall back to "/" (unlistable
+                // under scoped storage); reopen the app-owned default root.
+                app.handle_action(GuiAction::Open(resolve_default_root()));
             }
         }
     }

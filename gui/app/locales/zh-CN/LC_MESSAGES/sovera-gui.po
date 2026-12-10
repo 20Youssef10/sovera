@@ -224,3 +224,6 @@ msgstr "标签页 {}"
 
 msgid "Open inspector"
 msgstr "打开检查器"
+
+msgid "This folder is empty"
+msgstr "此文件夹为空"

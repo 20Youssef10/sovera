@@ -22,6 +22,23 @@ label values are unchanged.
   prompts, JSON fields) after the initial freeze was recorded. Counted
   with `check_string_freeze.py --print-counts`; appendix updated to match.
   No GUI Slint strings were added by this change.
+- **2026-12-10 — break-glass: `This folder is empty` (msgid 73).** File(s):
+  `gui/app/ui/app.slint` (desktop FilePane + mobile file-list empty states),
+  `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po` (pseudo
+  regenerated). String(s): `This folder is empty` added — en msgid == msgstr;
+  de "Dieser Ordner ist leer", fr "Ce dossier est vide", es "Esta carpeta
+  está vacía", zh-CN "此文件夹为空". Justification: an empty folder rendered
+  as a featureless void on Android (and the desktop pane); no inventoried
+  msgid expresses this ("No extensions installed" is extensions-only).
+  Follow-up: none — externalised in all catalogues; Rust-face literal
+  counts unchanged (no Rust edits).
+- **2026-12-10 — break-glass: `gui/app/src` 279 → 285 (pre-existing tree
+  change, recorded by the Slint defect pass).** `GuiApp::set_status`
+  (host-side status text for Android listing failures) added string
+  literals in `gui/app/src/state.rs`, all inside its `#[cfg(test)]` tests
+  ("Cannot list /missing: not found" ×3, "Ready" ×3); no new production
+  user-visible literal. Counted with `check_string_freeze.py`; appendix
+  updated to match. No GUI Slint strings were added by this change.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -108,6 +125,7 @@ label values are unchanged.
 | 70 | `Tabs` | accessible-label, mobile tab bar | 1252 |
 | 71 | `Tab {}` | accessible-label concatenation (was "Tab " + tab) | 1257 |
 | 72 | `Open inspector` | accessible-label, mobile inspector button | 1343 |
+| 73 | `This folder is empty` | file-list empty state, desktop FilePane + mobile (added 2026-12-10 break-glass, current locations) | 521, 1414 |
 
 ## Excluded (not msgids, with reasons)
 
@@ -130,4 +148,4 @@ fails if a count *increases* without a break-glass entry above.
 |---|---|
 | crates/sovera-term/src | 868 |
 | crates/sovera-tui/src | 222 |
-| gui/app/src | 279 |
+| gui/app/src | 285 |

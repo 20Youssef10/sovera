@@ -224,3 +224,6 @@ msgstr "Pestaña {}"
 
 msgid "Open inspector"
 msgstr "Abrir el inspector"
+
+msgid "This folder is empty"
+msgstr "Esta carpeta está vacía"
