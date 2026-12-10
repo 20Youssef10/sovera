@@ -67,14 +67,42 @@ pub enum CliError {
     /// A cancellable operation was stopped before it completed.
     #[error("cancelled: {0}")]
     Cancelled(String),
+    /// The command produced its normal output (including any in-band
+    /// failure detail) but also recorded failures: the output is still
+    /// printed, and the process exit code is the inner error's.
+    ///
+    /// This is the exit-code honesty contract (audit H-15): commands
+    /// such as the mutations report per-action failures in their
+    /// result document, `hash --verify`/`verify` report mismatches
+    /// per entry, and `doctor` reports an absent companion — none of
+    /// those may exit 0 just because the output itself was produced.
+    /// Faces must check the status (via [`CliError::exit_code`])
+    /// instead of treating a returned `Err` here as "no output".
+    #[error("{error}")]
+    Partial {
+        /// The complete output the command would have returned on
+        /// success (human lines or a valid JSON document/lines).
+        output: String,
+        /// The failure that makes the exit code non-zero.
+        error: Box<CliError>,
+    },
 }
 
 impl CliError {
+    /// Wraps `error` with the `output` the command still produced, so
+    /// the face prints the output and exits with `error`'s code.
+    pub fn with_output(output: String, error: CliError) -> Self {
+        Self::Partial {
+            output,
+            error: Box::new(error),
+        }
+    }
+
     /// Process exit code for this error.
     ///
     /// The mapping is part of the public contract (terminal specification
     /// section 1): usage 2, I/O 3, permission denied 4, backend 5, not found 6,
-    /// cancellation 1.
+    /// cancellation 1. A [`CliError::Partial`] delegates to its inner error.
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
@@ -83,6 +111,7 @@ impl CliError {
             Self::Backend(_) => 5,
             Self::NotFound(_) => 6,
             Self::Cancelled(_) => 1,
+            Self::Partial { error, .. } => error.exit_code(),
         }
     }
 }
@@ -125,10 +154,12 @@ impl From<HashError> for CliError {
 /// filtered out. Entries are sorted by name, case-insensitively first and then
 /// byte-exactly as a tie-breaker, so output is stable across platforms.
 ///
-/// The JSON document has the shape:
+/// The JSON document uses the common command envelope
+/// (`{schema_version, command, dry_run, result}`), with a `result`
+/// of `{root, entries}`:
 ///
 /// ```json
-/// {"schema_version":1,"root":"/tmp","entries":[{"name":"a.txt","kind":"file","size":3,"modified":null,"hidden":false,"read_only":false,"extension":"txt"}]}
+/// {"schema_version":1,"command":"ls","dry_run":false,"result":{"root":"/tmp","entries":[{"name":"a.txt","kind":"file","size":3,"modified":null,"hidden":false,"read_only":false,"extension":"txt"}]}}
 /// ```
 ///
 /// # Errors
@@ -154,21 +185,27 @@ pub async fn run_ls(path: &str, all: bool, json: bool) -> Result<String, CliErro
     });
 
     if json {
-        render_json(root.as_str(), &entries)
+        render_command_json(
+            "ls",
+            false,
+            &LsResult {
+                root: root.as_str(),
+                entries: entries.iter().map(JsonEntry::from).collect(),
+            },
+        )
     } else {
         Ok(render_human(&entries))
     }
 }
 
-/// The versioned JSON document emitted by `sovera ls --json`.
+/// The `result` document inside the envelope emitted by `sovera ls --json`.
 #[derive(serde::Serialize)]
-struct LsOutput<'a> {
-    schema_version: u32,
+struct LsResult<'a> {
     root: &'a str,
     entries: Vec<JsonEntry<'a>>,
 }
 
-/// One entry inside [`LsOutput`].
+/// One entry inside [`LsResult`].
 #[derive(serde::Serialize)]
 struct JsonEntry<'a> {
     name: &'a str,
@@ -192,16 +229,6 @@ impl<'a> From<&'a Entry> for JsonEntry<'a> {
             extension: entry.extension.as_deref(),
         }
     }
-}
-
-/// Serialises the listing as compact JSON.
-fn render_json(root: &str, entries: &[Entry]) -> Result<String, CliError> {
-    let document = LsOutput {
-        schema_version: SCHEMA_VERSION,
-        root,
-        entries: entries.iter().map(JsonEntry::from).collect(),
-    };
-    serde_json::to_string(&document).map_err(|error| CliError::Io(error.to_string()))
 }
 
 /// Renders one line per entry: kind marker, right-aligned size, then name.
@@ -335,6 +362,22 @@ struct TreeNode {
     last: bool,
 }
 
+/// One unreadable subtree skipped by a walk, reported instead of
+/// aborting the whole listing (audit M-14).
+#[derive(serde::Serialize)]
+struct WalkDiagnostic {
+    /// Directory that could not be read.
+    path: String,
+    /// What went wrong, in human-readable form.
+    error: String,
+}
+
+/// Collected walk failures: (diagnostic, error) pairs in walk order.
+/// The CLI error is kept alongside the serialisable diagnostic so the
+/// command can exit with the first failure's code via
+/// [`CliError::Partial`] while still printing the partial listing.
+type WalkErrors = Vec<(WalkDiagnostic, CliError)>;
+
 /// Result document for [`run_tree`].
 #[derive(serde::Serialize)]
 struct TreeResult {
@@ -344,21 +387,41 @@ struct TreeResult {
     nodes: Vec<TreeNode>,
     /// Number of nodes.
     total: usize,
+    /// Subtrees that could not be read and were skipped.
+    errors: Vec<WalkDiagnostic>,
 }
 
 /// Recursively collects tree nodes in deterministic, pre-order sequence.
+///
+/// A failure to read the root itself propagates; a failure below it is
+/// recorded in `errors` and that subtree is skipped, so one unreadable
+/// directory no longer discards the whole listing (audit M-14).
 fn collect_tree<'a>(
     backend: &'a LocalBackend,
     path: &'a VfsPath,
     depth: usize,
     max_depth: usize,
     nodes: &'a mut Vec<TreeNode>,
+    errors: &'a mut WalkErrors,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CliError>> + 'a>> {
     Box::pin(async move {
         if depth > max_depth {
             return Ok(());
         }
-        let mut entries = backend.read_dir(path).await?;
+        let mut entries = match backend.read_dir(path).await {
+            Ok(entries) => entries,
+            Err(error) if depth == 0 => return Err(CliError::from(error)),
+            Err(error) => {
+                errors.push((
+                    WalkDiagnostic {
+                        path: path.as_str().to_owned(),
+                        error: error.to_string(),
+                    },
+                    CliError::from(error),
+                ));
+                return Ok(());
+            }
+        };
         sort_entries(&mut entries);
         let count = entries.len();
         for (index, entry) in entries.into_iter().enumerate() {
@@ -373,15 +436,16 @@ fn collect_tree<'a>(
                 last: index + 1 == count,
             });
             if is_dir && depth < max_depth {
-                collect_tree(backend, &child, depth + 1, max_depth, nodes).await?;
+                collect_tree(backend, &child, depth + 1, max_depth, nodes, errors).await?;
             }
         }
         Ok(())
     })
 }
 
-/// Renders tree nodes with box-drawing connectors.
-fn render_tree_human(root: &str, nodes: &[TreeNode]) -> String {
+/// Renders tree nodes with box-drawing connectors, followed by one
+/// `error:` line per skipped subtree.
+fn render_tree_human(root: &str, nodes: &[TreeNode], errors: &[WalkDiagnostic]) -> String {
     let mut output = format!("{root}\n");
     let mut ancestors: Vec<bool> = Vec::new();
     for node in nodes {
@@ -398,6 +462,9 @@ fn render_tree_human(root: &str, nodes: &[TreeNode]) -> String {
         ancestors.truncate(node.depth);
         ancestors.push(node.last);
     }
+    for diagnostic in errors {
+        output.push_str(&format!("error: {}: {}\n", diagnostic.path, diagnostic.error));
+    }
     output
 }
 
@@ -405,20 +472,37 @@ fn render_tree_human(root: &str, nodes: &[TreeNode]) -> String {
 ///
 /// `depth` counts generations of descendants: `0` lists only direct children,
 /// `1` also lists grandchildren, and so on. Symlinks are not followed. The JSON
-/// form uses the common envelope with a `result` of `{root, nodes, total}`.
+/// form uses the common envelope with a `result` of `{root, nodes, total,
+/// errors}`.
+///
+/// Unreadable subtrees no longer abort the walk (audit M-14): they are
+/// recorded in `errors` (and as `error:` lines in human output), the
+/// partial listing is still emitted, and the command returns
+/// [`CliError::Partial`] carrying the first subtree error so the exit
+/// code is non-zero. A root that itself cannot be read is a plain
+/// error with no listing.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for an unparsable path, [`CliError::NotFound`]
-/// for a missing directory and [`CliError::PermissionDenied`] when a subtree
-/// cannot be read.
+/// for a missing directory and [`CliError::PermissionDenied`] when the
+/// root cannot be read; subtree failures arrive as
+/// [`CliError::Partial`].
 pub async fn run_tree(path: &str, depth: usize, json: bool) -> Result<String, CliError> {
     let root = VfsPath::parse(path)?;
     let backend = LocalBackend::new();
     let mut nodes = Vec::new();
-    collect_tree(&backend, &root, 0, depth, &mut nodes).await?;
+    let mut errors: WalkErrors = Vec::new();
+    collect_tree(&backend, &root, 0, depth, &mut nodes, &mut errors).await?;
 
-    if json {
+    let diagnostics: Vec<WalkDiagnostic> = errors
+        .iter()
+        .map(|(diagnostic, _)| WalkDiagnostic {
+            path: diagnostic.path.clone(),
+            error: diagnostic.error.clone(),
+        })
+        .collect();
+    let output = if json {
         render_command_json(
             "tree",
             false,
@@ -426,10 +510,15 @@ pub async fn run_tree(path: &str, depth: usize, json: bool) -> Result<String, Cl
                 root: root.as_str().to_owned(),
                 total: nodes.len(),
                 nodes,
+                errors: diagnostics,
             },
-        )
+        )?
     } else {
-        Ok(render_tree_human(root.as_str(), &nodes))
+        render_tree_human(root.as_str(), &nodes, &diagnostics)
+    };
+    match errors.into_iter().next() {
+        Some((_, first)) => Err(CliError::with_output(output, first)),
+        None => Ok(output),
     }
 }
 
@@ -499,25 +588,46 @@ struct DuRow {
 struct DuResult {
     /// Root that was measured.
     root: String,
-    /// Bytes counted under the root.
+    /// Bytes counted under the root (a lower bound when `errors` is
+    /// non-empty: unreadable subtrees contribute nothing).
     total: u64,
     /// Directories ordered by descending size, then by path.
     entries: Vec<DuRow>,
+    /// Subtrees that could not be read and were skipped.
+    errors: Vec<WalkDiagnostic>,
 }
 
 /// Recursively sums file sizes and records one row per visited directory.
+///
+/// As in [`collect_tree`], only a failure to read the root itself
+/// propagates; unreadable subtrees are recorded and skipped so their
+/// siblings still count (audit M-14).
 fn du_walk<'a>(
     backend: &'a LocalBackend,
     path: &'a VfsPath,
     depth: usize,
     max_depth: usize,
     rows: &'a mut Vec<DuRow>,
+    errors: &'a mut WalkErrors,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, CliError>> + 'a>> {
     Box::pin(async move {
         if depth > max_depth {
             return Ok(0);
         }
-        let mut entries = backend.read_dir(path).await?;
+        let mut entries = match backend.read_dir(path).await {
+            Ok(entries) => entries,
+            Err(error) if depth == 0 => return Err(CliError::from(error)),
+            Err(error) => {
+                errors.push((
+                    WalkDiagnostic {
+                        path: path.as_str().to_owned(),
+                        error: error.to_string(),
+                    },
+                    CliError::from(error),
+                ));
+                return Ok(0);
+            }
+        };
         sort_entries(&mut entries);
         let mut total = 0u64;
         for entry in entries {
@@ -525,7 +635,8 @@ fn du_walk<'a>(
                 EntryKind::File => total = total.saturating_add(entry.size),
                 EntryKind::Dir if depth < max_depth => {
                     let child = child_path(path, &entry.name);
-                    let subtotal = du_walk(backend, &child, depth + 1, max_depth, rows).await?;
+                    let subtotal =
+                        du_walk(backend, &child, depth + 1, max_depth, rows, errors).await?;
                     total = total.saturating_add(subtotal);
                     rows.push(DuRow {
                         path: child.as_str().to_owned(),
@@ -544,18 +655,26 @@ fn du_walk<'a>(
 ///
 /// `depth` has the same meaning as in [`run_tree`]. `top` limits the number of
 /// rows; `0` means no limit. The JSON form uses the common envelope with a
-/// `result` of `{root, total, entries}`.
+/// `result` of `{root, total, entries, errors}`.
+///
+/// Unreadable subtrees are skipped and reported in `errors` (and as
+/// `error:` lines in human output) instead of aborting the measurement
+/// (audit M-14); the partial result is still emitted and the command
+/// returns [`CliError::Partial`] with the first subtree error, so the
+/// walker exit code is non-zero and `total` is then a lower bound.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for an unparsable path, [`CliError::NotFound`]
-/// for a missing directory and [`CliError::PermissionDenied`] when a subtree
-/// cannot be read.
+/// for a missing directory and [`CliError::PermissionDenied`] when the
+/// root cannot be read; subtree failures arrive as
+/// [`CliError::Partial`].
 pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<String, CliError> {
     let root = VfsPath::parse(path)?;
     let backend = LocalBackend::new();
     let mut rows = Vec::new();
-    let total = du_walk(&backend, &root, 0, depth, &mut rows).await?;
+    let mut errors: WalkErrors = Vec::new();
+    let total = du_walk(&backend, &root, 0, depth, &mut rows, &mut errors).await?;
     rows.push(DuRow {
         path: root.as_str().to_owned(),
         size: total,
@@ -570,7 +689,14 @@ pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<
         rows.truncate(top);
     }
 
-    if json {
+    let diagnostics: Vec<WalkDiagnostic> = errors
+        .iter()
+        .map(|(diagnostic, _)| WalkDiagnostic {
+            path: diagnostic.path.clone(),
+            error: diagnostic.error.clone(),
+        })
+        .collect();
+    let output = if json {
         render_command_json(
             "du",
             false,
@@ -578,14 +704,22 @@ pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<
                 root: root.as_str().to_owned(),
                 total,
                 entries: rows,
+                errors: diagnostics,
             },
-        )
+        )?
     } else {
         let mut output = String::new();
         for row in &rows {
             output.push_str(&format!("{:>12} {}\n", row.size, row.path));
         }
-        Ok(output)
+        for diagnostic in &diagnostics {
+            output.push_str(&format!("error: {}: {}\n", diagnostic.path, diagnostic.error));
+        }
+        output
+    };
+    match errors.into_iter().next() {
+        Some((_, first)) => Err(CliError::with_output(output, first)),
+        None => Ok(output),
     }
 }
 
@@ -611,6 +745,15 @@ struct FindLine<'a> {
 /// With `jsonl`, each match is one JSON object carrying `path`, `name` and
 /// `score`; otherwise one `path<TAB>name<TAB>score` line is printed per match.
 ///
+/// Roots are searched independently: a root that fails (missing,
+/// unreadable, invalid) no longer discards the matches already found
+/// under earlier roots — they are still emitted (valid JSON Lines in
+/// `jsonl` mode) and the command returns [`CliError::Partial`] with
+/// the first root's error, so the exit code is non-zero (audit M-14).
+/// Failures *inside* a root are still all-or-nothing: `find_names`
+/// walks in `sovera-search`, which aborts on its first unreadable
+/// subtree and returns no partial matches for that root.
+///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for an invalid pattern or path,
@@ -630,9 +773,26 @@ pub async fn run_find(
     }
     let backend = LocalBackend::new();
     let mut output = String::new();
+    let mut first_error: Option<CliError> = None;
     for root in roots {
-        let path = VfsPath::parse(root)?;
-        for found in find_names(&backend, &path, pattern, glob, max_depth).await? {
+        let found = match VfsPath::parse(root).map_err(CliError::from) {
+            Ok(path) => match find_names(&backend, &path, pattern, glob, max_depth).await {
+                Ok(found) => found,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(CliError::from(error));
+                    }
+                    continue;
+                }
+            },
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        for found in found {
             if jsonl {
                 output.push_str(&json_line(&FindLine {
                     schema_version: SCHEMA_VERSION,
@@ -651,7 +811,10 @@ pub async fn run_find(
             }
         }
     }
-    Ok(output)
+    match first_error {
+        Some(error) => Err(CliError::with_output(output, error)),
+        None => Ok(output),
+    }
 }
 
 /// One JSON Lines record emitted by [`run_grep`].
@@ -672,6 +835,11 @@ struct GrepLine<'a> {
 /// and directories deeper than `max_depth` are skipped. With `jsonl`, each
 /// match is one JSON object carrying `path`, `line`, `column` and `text`;
 /// otherwise one `path:line:column:text` line is printed per match.
+///
+/// Unlike `tree`/`du`, an unreadable subtree inside the root still
+/// aborts the search with no partial matches: the walk lives in
+/// `sovera-search`, which returns no partial results on error (audit
+/// M-14 residual, owned by that crate).
 ///
 /// # Errors
 ///
@@ -821,6 +989,12 @@ fn render_mutation_human(dry_run: bool, result: &MutationResult) -> String {
 }
 
 /// Executes (or previews) a plan built from `plan`, mapping errors to CLI errors.
+///
+/// Per-action failures recorded in the journal do not abort the plan
+/// (later actions still run), but they must not exit 0 either (audit
+/// H-15): the full human/JSON result is still rendered, then returned
+/// as [`CliError::Partial`] with an [`CliError::Io`] summary so scripts
+/// see a non-zero status (exit 3) alongside the per-action detail.
 async fn perform_plan(
     plan: OperationPlan,
     dry_run: bool,
@@ -842,7 +1016,11 @@ async fn perform_plan(
                 engine.set_hooks(vec![Arc::new(ExtensionHooks::new(Arc::clone(&manager)))]);
             }
             Err(error) => {
-                eprintln!(
+                // Best-effort diagnostic only: a broken stderr must
+                // never panic the command (audit M-12).
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "warning: extension hooks unavailable ({error}); proceeding without them"
                 );
             }
@@ -850,10 +1028,22 @@ async fn perform_plan(
         Some(engine.execute(plan.clone()).await?)
     };
     let result = summarise_plan(&plan, journal.as_ref());
-    if json {
-        render_command_json(command, dry_run, &result)
+    let output = if json {
+        render_command_json(command, dry_run, &result)?
     } else {
-        Ok(render_mutation_human(dry_run, &result))
+        render_mutation_human(dry_run, &result)
+    };
+    if result.failed.is_empty() {
+        Ok(output)
+    } else {
+        Err(CliError::with_output(
+            output,
+            CliError::Io(format!(
+                "{command}: {} of {} operation(s) failed",
+                result.failed.len(),
+                result.planned
+            )),
+        ))
     }
 }
 
@@ -1013,6 +1203,12 @@ async fn load_checksums(path: &str) -> Result<Vec<Hash>, CliError> {
 /// `name` and (when relevant) `status`; otherwise standard `<hex>  <name>`
 /// checksum lines are emitted via `render_checksum_line`.
 ///
+/// Verification honesty (audit H-15): when `verify_file` is supplied,
+/// a `mismatch` — or a file with no checksum entry of the right
+/// algorithm at all — still emits every record, but the command then
+/// returns [`CliError::Partial`] (exit 3) instead of success, so a
+/// failed verification can never read as a clean run in scripts.
+///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for an unknown algorithm or malformed checksum
@@ -1033,6 +1229,7 @@ pub async fn run_hash(
 
     let backend = LocalBackend::new();
     let mut output = String::new();
+    let mut failures = 0usize;
     for path in paths {
         let vpath = VfsPath::parse(path)?;
         let reader = backend.open_read(&vpath).await?;
@@ -1055,6 +1252,11 @@ pub async fn run_hash(
                     }
                 })
         });
+        // In verify mode anything but an explicit `ok` is a failure:
+        // a mismatch, or no checksum entry to compare against at all.
+        if expected.is_some() && status != Some("ok") {
+            failures += 1;
+        }
 
         if jsonl {
             output.push_str(&json_line(&HashLine {
@@ -1076,7 +1278,17 @@ pub async fn run_hash(
             output.push('\n');
         }
     }
-    Ok(output)
+    if failures > 0 {
+        Err(CliError::with_output(
+            output,
+            CliError::Io(format!(
+                "hash verification failed for {failures} of {} file(s)",
+                paths.len()
+            )),
+        ))
+    } else {
+        Ok(output)
+    }
 }
 
 /// One JSON Lines record emitted by [`run_verify`].
@@ -1100,6 +1312,11 @@ struct VerifyLine<'a> {
 /// `jsonl`, each record carries `path`, `algorithm`, `expected`, `actual`,
 /// `ok` and `status`; otherwise `OK`/`FAIL`/`MISSING` lines are printed.
 ///
+/// Honesty contract (audit H-15): every entry is still reported, but
+/// if any entry is not `ok` the command returns
+/// [`CliError::Partial`] (exit 3) carrying the full output — a failed
+/// verification never exits 0.
+///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for an unsafe name or malformed checksum file,
@@ -1110,6 +1327,7 @@ pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<Strin
     let checksums = load_checksums(hashfile).await?;
     let backend = LocalBackend::new();
     let mut output = String::new();
+    let mut failures = 0usize;
 
     for expected in &checksums {
         let name = expected.name.as_deref().ok_or_else(|| {
@@ -1141,6 +1359,9 @@ pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<Strin
             Err(error) => return Err(CliError::from(error)),
         };
         let ok = status == "ok";
+        if !ok {
+            failures += 1;
+        }
 
         if jsonl {
             output.push_str(&json_line(&VerifyLine {
@@ -1162,7 +1383,17 @@ pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<Strin
             output.push_str(&format!("{label} {}\n", target.as_str()));
         }
     }
-    Ok(output)
+    if failures > 0 {
+        Err(CliError::with_output(
+            output,
+            CliError::Io(format!(
+                "verification failed for {failures} of {} entr(ies)",
+                checksums.len()
+            )),
+        ))
+    } else {
+        Ok(output)
+    }
 }
 
 #[cfg(test)]
@@ -1208,12 +1439,16 @@ mod tests {
             document["schema_version"].as_u64(),
             Some(u64::from(SCHEMA_VERSION))
         );
+        assert_eq!(document["command"], "ls");
+        assert_eq!(document["dry_run"], false);
         assert_eq!(
-            document["root"],
+            document["result"]["root"],
             VfsPath::parse(&root).expect("valid root").as_str()
         );
 
-        let entries = document["entries"].as_array().expect("entries array");
+        let entries = document["result"]["entries"]
+            .as_array()
+            .expect("entries array");
         assert_eq!(entries.len(), 2, "hidden entry is filtered out");
 
         assert_eq!(entries[0]["name"], "alpha.txt");
@@ -1236,7 +1471,7 @@ mod tests {
 
         let visible = run_ls(&root, false, true).await.expect("list succeeds");
         let visible: serde_json::Value = serde_json::from_str(&visible).expect("valid JSON");
-        let names: Vec<&str> = visible["entries"]
+        let names: Vec<&str> = visible["result"]["entries"]
             .as_array()
             .expect("entries")
             .iter()
@@ -1246,7 +1481,7 @@ mod tests {
 
         let all = run_ls(&root, true, true).await.expect("list succeeds");
         let all: serde_json::Value = serde_json::from_str(&all).expect("valid JSON");
-        let names: Vec<&str> = all["entries"]
+        let names: Vec<&str> = all["result"]["entries"]
             .as_array()
             .expect("entries")
             .iter()
@@ -1633,9 +1868,15 @@ mod command_tests {
         assert_eq!(record["expected"], record["actual"]);
 
         std::fs::write(directory.path().join("abc.txt"), b"tampered").expect("tamper file");
-        let output = run_verify(&root, &checksum_file, true)
+        // Mismatch is reported in-band but must not exit 0 (audit H-15):
+        // the full record is carried by CliError::Partial, exit 3.
+        let error = run_verify(&root, &checksum_file, true)
             .await
-            .expect("second verify succeeds");
+            .expect_err("tampered verify must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
         let record: serde_json::Value =
             serde_json::from_str(output.trim_end()).expect("valid JSONL");
         assert_eq!(record["ok"], false);
@@ -1657,6 +1898,200 @@ mod command_tests {
         .expect_err("invalid policy must fail");
         assert!(matches!(error, CliError::Usage(_)));
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn mutation_journal_failures_exit_nonzero_with_output_preserved() {
+        // Audit H-15: a failed action is reported in-band *and* the
+        // status is non-zero; the human/JSON output is not discarded.
+        let directory = temp_dir();
+        let missing = child(&directory, "missing.txt");
+        let destination = as_string(&directory);
+
+        let error = run_cp(
+            std::slice::from_ref(&missing),
+            &destination,
+            "overwrite",
+            false,
+            true,
+        )
+        .await
+        .expect_err("copy of a missing source must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["command"], "cp");
+        assert_eq!(document["result"]["planned"], 1);
+        assert_eq!(document["result"]["completed"], 0);
+        assert_eq!(document["result"]["failed"].as_array().expect("failed").len(), 1);
+
+        let error = run_cp(
+            std::slice::from_ref(&missing),
+            &destination,
+            "overwrite",
+            false,
+            false,
+        )
+        .await
+        .expect_err("human copy of a missing source must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        assert!(output.contains("FAIL "), "{output}");
+        assert!(output.contains("failed 1"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn hash_verify_mismatch_and_unmatched_entries_fail() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("abc.txt"), b"abc").expect("write file");
+        let file = child(&directory, "abc.txt");
+
+        // Wrong digest for abc.txt: status mismatch, exit 3, record kept.
+        let mut wrong = hash_bytes(b"different", Algorithm::Sha256);
+        wrong.name = Some("abc.txt".to_owned());
+        let checksum_file = child(&directory, "SHA256SUMS");
+        std::fs::write(
+            &checksum_file,
+            format!("{}\n", render_checksum_line(&wrong)),
+        )
+        .expect("write checksum file");
+        let error = run_hash(&[file.clone()], "sha256", Some(&checksum_file), true)
+            .await
+            .expect_err("mismatched hash must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert_eq!(record["status"], "mismatch");
+
+        // No entry for the file at all: also a verification failure.
+        let mut other = hash_bytes(b"abc", Algorithm::Sha256);
+        other.name = Some("other.txt".to_owned());
+        std::fs::write(
+            &checksum_file,
+            format!("{}\n", render_checksum_line(&other)),
+        )
+        .expect("rewrite checksum file");
+        let error = run_hash(&[file], "sha256", Some(&checksum_file), true)
+            .await
+            .expect_err("unmatched hash must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert!(record["status"].is_null());
+    }
+
+    #[tokio::test]
+    async fn verify_missing_entry_fails_with_output_preserved() {
+        let directory = temp_dir();
+        let root = as_string(&directory);
+        let mut expected = hash_bytes(b"abc", Algorithm::Sha256);
+        expected.name = Some("ghost.txt".to_owned());
+        let checksum_file = child(&directory, "SHA256SUMS");
+        std::fs::write(
+            &checksum_file,
+            format!("{}\n", render_checksum_line(&expected)),
+        )
+        .expect("write checksum file");
+
+        let error = run_verify(&root, &checksum_file, true)
+            .await
+            .expect_err("missing verified file must fail");
+        assert_eq!(error.exit_code(), 3);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        let record: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("valid JSONL");
+        assert_eq!(record["ok"], false);
+        assert_eq!(record["status"], "missing");
+    }
+
+    #[tokio::test]
+    async fn find_keeps_earlier_root_matches_when_a_later_root_fails() {
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("alpha.rs"), b"fn main() {}\n").expect("write rs");
+        let good = as_string(&directory);
+        let missing = child(&directory, "does-not-exist");
+
+        let error = run_find("*.rs", &[good, missing], true, 1, true)
+            .await
+            .expect_err("a missing root must fail the command");
+        assert_eq!(error.exit_code(), 6);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        // JSONL stays valid line by line, with the good root's match.
+        let names: Vec<&str> = output
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).expect("valid JSONL");
+                record["name"].as_str().expect("name")
+            })
+            .collect();
+        assert_eq!(names, ["alpha.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tree_and_du_skip_unreadable_subtrees() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = temp_dir();
+        std::fs::write(directory.path().join("visible.txt"), b"abc").expect("write visible");
+        let secret = directory.path().join("secret");
+        std::fs::create_dir(&secret).expect("create secret dir");
+        std::fs::write(secret.join("inner.txt"), b"hidden").expect("write inner");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod secret dir");
+        // A privileged test runner can still read mode-000 dirs; there
+        // is then no unreadable subtree to exercise, so skip quietly.
+        if std::fs::read_dir(&secret).is_ok() {
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755))
+                .expect("restore secret dir");
+            return;
+        }
+
+        let root = as_string(&directory);
+        let tree_result = run_tree(&root, 2, true).await;
+        let du_result = run_du(&root, 2, 0, true).await;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755))
+            .expect("restore secret dir");
+
+        let tree_error = tree_result.expect_err("tree must report the unreadable subtree");
+        assert_eq!(tree_error.exit_code(), 4);
+        let CliError::Partial { output, .. } = tree_error else {
+            panic!("expected partial tree output, got {tree_error:?}");
+        };
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        let errors = document["result"]["errors"].as_array().expect("errors array");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0]["path"].as_str().expect("path").ends_with("secret"));
+        let nodes = document["result"]["nodes"].as_array().expect("nodes array");
+        assert!(
+            nodes.iter().any(|node| node["name"] == "visible.txt"),
+            "readable siblings must still be listed: {nodes:?}"
+        );
+
+        let du_error = du_result.expect_err("du must report the unreadable subtree");
+        assert_eq!(du_error.exit_code(), 4);
+        let CliError::Partial { output, .. } = du_error else {
+            panic!("expected partial du output, got {du_error:?}");
+        };
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["result"]["errors"].as_array().expect("errors").len(), 1);
+        // The unreadable subtree contributes nothing: total is the
+        // visible file only.
+        assert_eq!(document["result"]["total"], 3);
     }
 
     #[test]

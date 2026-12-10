@@ -13,6 +13,21 @@
 //! backend bug let an unsafe name through; in practice A's mount guard
 //! already refuses unsafe entries before indexing. Symlink entries are
 //! listed but never materialised (counted as skipped on extract).
+//!
+//! Extraction additionally (audit H-14/M-16): streams every entry to
+//! disk through the backend's capped readers instead of buffering whole
+//! entries in memory, enforces a total-bytes budget across the whole
+//! extraction, resolves containment against the canonicalised
+//! destination (refusing symlink components anywhere under it, not just
+//! lexical `..`), preflights every entry — names, containment, budget
+//! and overwrite conflicts — before writing anything, and refuses to
+//! overwrite existing files unless the caller passes `--overwrite`.
+//! A failure mid-extraction is reported with the counts completed so
+//! far and never as a success summary. Residual limit: containment is
+//! checked component-by-component with `std` metadata, so a local
+//! attacker swapping a component for a symlink between the check and
+//! the create/write (TOCTOU) is not excluded; that needs no-follow
+//! opens in the filesystem layer.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +35,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use sovera_archive::{ArchiveBackend, ArchiveError, ArchiveRegistry};
 use sovera_vfs::{EntryKind, VfsBackend, VfsPath};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::{CliError, render_command_json};
 
@@ -56,6 +71,8 @@ struct ArchiveExtractResult {
     extracted: usize,
     skipped: usize,
     bytes: u64,
+    /// Existing files replaced under `--overwrite`.
+    overwritten: usize,
 }
 
 /// Maps archive errors through the VFS error table A already maintains, so
@@ -180,48 +197,329 @@ pub async fn run_archive_list(file: &str, json: bool) -> Result<String, CliError
     }
 }
 
-/// `sovera archive extract <local-file> <dest-dir>`.
+/// Total uncompressed-bytes budget for one extraction: the archive
+/// mount's own total cap, re-enforced here against claimed sizes in
+/// preflight and against bytes actually streamed (audit H-14), so a
+/// lying backend header cannot put more than this many bytes on disk.
+fn extract_total_budget() -> u64 {
+    sovera_archive::Limits::default().max_total_uncompressed_bytes
+}
+
+/// Refuses a claimed extraction total above [`extract_total_budget`].
+fn ensure_within_extract_budget(claimed_total: u64) -> Result<(), CliError> {
+    let budget = extract_total_budget();
+    if claimed_total > budget {
+        return Err(CliError::Io(format!(
+            "extraction refused: {claimed_total} uncompressed bytes exceeds the \
+             total extraction budget of {budget} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `target` (lexically under `dest`, via [`safe_join`])
+/// stays under the canonicalised destination: every existing component
+/// below the destination must not be a symbolic link, and an existing
+/// target must canonicalise inside the destination (audit M-16 — the
+/// pre-seeded symlink escape that purely lexical checks miss).
+fn ensure_contained(canonical_dest: &Path, dest: &Path, target: &Path) -> Result<(), CliError> {
+    let relative = target.strip_prefix(dest).map_err(|_| {
+        CliError::Usage(format!(
+            "archive entry path '{}' escapes the destination",
+            target.display()
+        ))
+    })?;
+    let mut current = canonical_dest.to_path_buf();
+    for component in relative.components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "archive entry path '{}' escapes the destination",
+                    target.display()
+                )));
+            }
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(CliError::Usage(format!(
+                    "archive entry path '{}' passes through a symbolic link \
+                     in the destination ('{}')",
+                    target.display(),
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(CliError::Io(format!("{}: {error}", current.display())));
+            }
+        }
+    }
+    if current.exists() {
+        let canonical = std::fs::canonicalize(&current)
+            .map_err(|error| CliError::Io(format!("{}: {error}", current.display())))?;
+        if !canonical.starts_with(canonical_dest) {
+            return Err(CliError::Usage(format!(
+                "archive entry path '{}' escapes the destination",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `target` (a directory at or below `dest`) component by
+/// component, refusing symbolic-link or non-directory components
+/// instead of following them the way `create_dir_all` would.
+fn ensure_dir_path(canonical_dest: &Path, dest: &Path, target: &Path) -> Result<(), CliError> {
+    let relative = target.strip_prefix(dest).map_err(|_| {
+        CliError::Usage(format!(
+            "archive entry path '{}' escapes the destination",
+            target.display()
+        ))
+    })?;
+    let mut current = canonical_dest.to_path_buf();
+    for component in relative.components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "archive entry path '{}' escapes the destination",
+                    target.display()
+                )));
+            }
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(CliError::Usage(format!(
+                    "archive entry path '{}' passes through a symbolic link \
+                     in the destination ('{}')",
+                    target.display(),
+                    current.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(CliError::Io(format!(
+                    "{}: exists and is not a directory",
+                    current.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|error| CliError::Io(format!("{}: {error}", current.display())))?;
+            }
+            Err(error) => {
+                return Err(CliError::Io(format!("{}: {error}", current.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wraps a mid-extraction failure with its partial-progress summary,
+/// so a late error is never reported as the success document (audit
+/// M-16: no silent partial results).
+fn stopped_at(inner: &str, error: CliError, extracted: usize, bytes: u64) -> CliError {
+    CliError::Io(format!(
+        "extraction stopped at '{inner}': {error} \
+         (extracted {extracted} file(s), {bytes} bytes so far; \
+         the destination may hold a partial tree)"
+    ))
+}
+
+/// One preflighted extraction step.
+struct PlannedEntry {
+    inner: String,
+    kind: EntryKind,
+    target: PathBuf,
+    size: u64,
+    replace_existing: bool,
+}
+
+/// `sovera archive extract <local-file> <dest-dir> [--overwrite]`.
 ///
-/// Creates `dest` when missing and copies every regular file entry under
-/// it, creating parent directories. Directory entries create directories;
+/// Creates `dest` when missing and copies every regular file entry
+/// under it, streaming each entry to disk within a total-bytes budget
+/// (see the module docs). Directory entries create directories;
 /// symlink and other non-file entries are skipped (counted, never
-/// materialised). Every entry name passes [`safe_join`] before any write.
-pub async fn run_archive_extract(file: &str, dest: &str, json: bool) -> Result<String, CliError> {
+/// materialised). Every entry is preflighted — safe name, canonical
+/// containment, budget, overwrite conflicts — before anything is
+/// written; without `overwrite` an existing destination file is a
+/// refusal, never a silent truncation.
+pub async fn run_archive_extract(
+    file: &str,
+    dest: &str,
+    overwrite: bool,
+    json: bool,
+) -> Result<String, CliError> {
     let (mount, backend) = mount_backend(file).await?;
     let dest_path = Path::new(dest);
     std::fs::create_dir_all(dest_path).map_err(|error| CliError::Io(format!("{dest}: {error}")))?;
+    let canonical_dest = std::fs::canonicalize(dest_path)
+        .map_err(|error| CliError::Io(format!("{dest}: {error}")))?;
 
     let root = VfsPath::archive(mount.oid(), "");
     let mut collected = Vec::new();
     collect_entries(&backend, &root, "", &mut collected).await?;
 
-    let mut extracted = 0usize;
-    let mut skipped = 0usize;
-    let mut total_bytes = 0u64;
+    // Preflight: fail before writing anything when a name escapes, a
+    // component is a planted symlink, the claimed total breaches the
+    // budget, or a target file already exists without `--overwrite`.
+    let mut planned_entries: Vec<PlannedEntry> = Vec::with_capacity(collected.len());
+    let mut claimed_total = 0u64;
     for (inner, entry) in &collected {
         let target = safe_join(dest_path, inner)?;
+        ensure_contained(&canonical_dest, dest_path, &target)?;
+        let mut replace_existing = false;
         match entry.kind {
+            EntryKind::File => {
+                claimed_total = claimed_total.saturating_add(entry.size);
+                match std::fs::symlink_metadata(&target) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        return Err(CliError::Io(format!(
+                            "{}: cannot overwrite a directory with a file entry",
+                            target.display()
+                        )));
+                    }
+                    Ok(_) => {
+                        if !overwrite {
+                            return Err(CliError::Usage(format!(
+                                "refusing to overwrite existing file '{}' \
+                                 (pass --overwrite to replace it)",
+                                target.display()
+                            )));
+                        }
+                        replace_existing = true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(CliError::Io(format!("{}: {error}", target.display())));
+                    }
+                }
+            }
+            EntryKind::Dir => match std::fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(CliError::Io(format!(
+                        "{}: exists and is not a directory",
+                        target.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CliError::Io(format!("{}: {error}", target.display())));
+                }
+            },
+            _ => {}
+        }
+        planned_entries.push(PlannedEntry {
+            inner: inner.clone(),
+            kind: entry.kind.clone(),
+            target,
+            size: entry.size,
+            replace_existing,
+        });
+    }
+    ensure_within_extract_budget(claimed_total)?;
+
+    let mut extracted = 0usize;
+    let mut skipped = 0usize;
+    let mut overwritten = 0usize;
+    let mut total_bytes = 0u64;
+    for planned in &planned_entries {
+        match planned.kind {
             EntryKind::Dir => {
-                std::fs::create_dir_all(&target)
-                    .map_err(|error| CliError::Io(format!("{}: {error}", target.display())))?;
+                ensure_dir_path(&canonical_dest, dest_path, &planned.target)
+                    .map_err(|error| stopped_at(&planned.inner, error, extracted, total_bytes))?;
             }
             EntryKind::File => {
-                let mut reader = backend
-                    .open_read(&VfsPath::archive(mount.oid(), inner))
-                    .await?;
-                let mut data = Vec::new();
-                reader
-                    .read_to_end(&mut data)
-                    .await
-                    .map_err(|error| CliError::Io(format!("{inner}: {error}")))?;
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| CliError::Io(format!("{}: {error}", parent.display())))?;
+                if let Some(parent) = planned.target.parent() {
+                    ensure_dir_path(&canonical_dest, dest_path, parent).map_err(|error| {
+                        stopped_at(&planned.inner, error, extracted, total_bytes)
+                    })?;
                 }
-                std::fs::write(&target, &data)
-                    .map_err(|error| CliError::Io(format!("{}: {error}", target.display())))?;
+                let reader = backend
+                    .open_read(&VfsPath::archive(mount.oid(), &planned.inner))
+                    .await
+                    .map_err(|error| {
+                        stopped_at(
+                            &planned.inner,
+                            CliError::from(error),
+                            extracted,
+                            total_bytes,
+                        )
+                    })?;
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true);
+                if planned.replace_existing {
+                    options.create(true).truncate(true);
+                } else {
+                    // Exclusive create: preflight said the path was
+                    // absent, and this keeps it that way even if a
+                    // file races in afterwards.
+                    options.create_new(true);
+                }
+                let mut output = options.open(&planned.target).await.map_err(|error| {
+                    stopped_at(
+                        &planned.inner,
+                        CliError::Io(format!("{}: {error}", planned.target.display())),
+                        extracted,
+                        total_bytes,
+                    )
+                })?;
+                // Stream, never buffer: read at most one byte past the
+                // claimed size (and past the remaining budget), then
+                // require the exact claimed size, so an understated
+                // header cannot write past its claim unnoticed.
+                let remaining = extract_total_budget().saturating_sub(total_bytes);
+                let limit = planned.size.min(remaining).saturating_add(1);
+                let mut limited = reader.take(limit);
+                let copied = tokio::io::copy(&mut limited, &mut output).await;
+                let copied = match copied {
+                    Ok(copied) => copied,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&planned.target);
+                        return Err(stopped_at(
+                            &planned.inner,
+                            CliError::Io(format!("{}: {error}", planned.inner)),
+                            extracted,
+                            total_bytes,
+                        ));
+                    }
+                };
+                if let Err(error) = output.flush().await {
+                    let _ = std::fs::remove_file(&planned.target);
+                    return Err(stopped_at(
+                        &planned.inner,
+                        CliError::Io(format!("{}: {error}", planned.target.display())),
+                        extracted,
+                        total_bytes,
+                    ));
+                }
+                if copied != planned.size {
+                    let _ = std::fs::remove_file(&planned.target);
+                    return Err(stopped_at(
+                        &planned.inner,
+                        CliError::Io(format!(
+                            "entry size mismatch: archive claims {} bytes, \
+                             extraction wrote {copied}",
+                            planned.size
+                        )),
+                        extracted,
+                        total_bytes,
+                    ));
+                }
                 extracted += 1;
-                total_bytes = total_bytes.saturating_add(data.len() as u64);
+                total_bytes = total_bytes.saturating_add(copied);
+                if planned.replace_existing {
+                    overwritten += 1;
+                }
             }
             _ => skipped += 1,
         }
@@ -233,13 +531,14 @@ pub async fn run_archive_extract(file: &str, dest: &str, json: bool) -> Result<S
         extracted,
         skipped,
         bytes: total_bytes,
+        overwritten,
     };
     if json {
         render_command_json("archive.extract", false, &result)
     } else {
         Ok(format!(
-            "extracted {} file(s) ({} bytes, {} skipped) to {}\n",
-            result.extracted, result.bytes, result.skipped, result.dest
+            "extracted {} file(s) ({} bytes, {} skipped, {} overwritten) to {}\n",
+            result.extracted, result.bytes, result.skipped, result.overwritten, result.dest
         ))
     }
 }
@@ -248,7 +547,10 @@ pub async fn run_archive_extract(file: &str, dest: &str, json: bool) -> Result<S
 mod tests {
     use std::path::Path;
 
-    use super::{run_archive_extract, run_archive_list, safe_join};
+    use super::{
+        ensure_within_extract_budget, extract_total_budget, run_archive_extract, run_archive_list,
+        safe_join,
+    };
     use crate::CliError;
 
     /// Writes a stored-entry ZIP fixture with the real `zip` crate writer,
@@ -321,7 +623,7 @@ mod tests {
         assert_eq!(entries[0]["size"], 5);
         assert_eq!(entries[2]["size"], 6);
 
-        let extracted = run_archive_extract(&zip, dest_str, true)
+        let extracted = run_archive_extract(&zip, dest_str, false, true)
             .await
             .expect("extract succeeds");
         let document: serde_json::Value = serde_json::from_str(&extracted).expect("valid JSON");
@@ -343,7 +645,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let zip = write_traversal_fixture(&dir);
         let dest = dir.path().join("out");
-        let error = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), false)
+        let error = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), false, false)
             .await
             .expect_err("traversal entry must be rejected");
         assert!(matches!(error, CliError::Usage(_)), "{error:?}");
@@ -359,6 +661,87 @@ mod tests {
             .expect_err("missing archive must fail");
         assert!(matches!(error, CliError::NotFound(_)), "{error:?}");
         assert_eq!(error.exit_code(), 6);
+    }
+
+    #[tokio::test]
+    async fn extract_refuses_existing_files_before_writing_anything() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip = write_fixture(
+            &dir,
+            "sample.zip",
+            &[("a.txt", b"hello"), ("dir/b.txt", b"world!")],
+        );
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(dest.join("dir")).expect("create dest dir");
+        std::fs::write(dest.join("dir/b.txt"), b"keep me").expect("pre-existing file");
+
+        let error = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), false, true)
+            .await
+            .expect_err("existing target must be refused without --overwrite");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        // Preflight runs before any write: even the uncontested first
+        // entry must not have been extracted.
+        assert!(!dest.join("a.txt").exists());
+        assert_eq!(
+            std::fs::read(dest.join("dir/b.txt")).expect("read pre-existing"),
+            b"keep me".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_with_overwrite_replaces_existing_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip = write_fixture(
+            &dir,
+            "sample.zip",
+            &[("a.txt", b"hello"), ("dir/b.txt", b"world!")],
+        );
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).expect("create dest");
+        std::fs::write(dest.join("a.txt"), b"old").expect("pre-existing file");
+
+        let extracted = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), true, true)
+            .await
+            .expect("overwrite extract succeeds");
+        let document: serde_json::Value = serde_json::from_str(&extracted).expect("valid JSON");
+        assert_eq!(document["result"]["extracted"], 2);
+        assert_eq!(document["result"]["overwritten"], 1);
+        assert_eq!(
+            std::fs::read(dest.join("a.txt")).expect("read a"),
+            b"hello".to_vec()
+        );
+        assert_eq!(
+            std::fs::read(dest.join("dir/b.txt")).expect("read b"),
+            b"world!".to_vec()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extract_refuses_symlinked_destination_components() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip = write_fixture(&dir, "linked.zip", &[("link/evil.txt", b"pwned")]);
+        let dest = dir.path().join("out");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&dest).expect("create dest");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::os::unix::fs::symlink(&outside, dest.join("link")).expect("plant symlink");
+
+        let error = run_archive_extract(&zip, dest.to_str().expect("UTF-8"), false, true)
+            .await
+            .expect_err("symlinked component must be refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert!(!outside.join("evil.txt").exists());
+    }
+
+    #[test]
+    fn extract_budget_refuses_overclaimed_totals() {
+        let budget = extract_total_budget();
+        assert!(ensure_within_extract_budget(budget).is_ok());
+        let error = ensure_within_extract_budget(budget + 1)
+            .expect_err("over-budget claim must be refused");
+        assert!(matches!(error, CliError::Io(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 3);
     }
 
     #[test]

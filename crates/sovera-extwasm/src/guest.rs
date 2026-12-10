@@ -43,9 +43,9 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 use wasmtime::{Cache, CacheConfig, Config, Engine, Linker, Module, Store};
-use wasmtime_wasi::WasiCtxBuilder;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::WasiCtxBuilder;
 
 /// Epoch ticker cadence; 50 ticks therefore span ~5 seconds.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
@@ -161,7 +161,8 @@ impl GuestRuntime {
                 config.cache(Some(cache));
             }
             Err(error) => {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr().lock(),
                     "sovera-extwasm: module cache unavailable ({error}); continuing without it"
                 );
             }
@@ -173,14 +174,13 @@ impl GuestRuntime {
         let ticker_engine = engine.clone();
         let ticker = std::thread::Builder::new()
             .name("sovera-extwasm-epoch".to_string())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(EPOCH_TICK);
-                    ticker_engine.increment_epoch();
-                }
+            .spawn(move || loop {
+                std::thread::sleep(EPOCH_TICK);
+                ticker_engine.increment_epoch();
             });
         if let Err(error) = ticker {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "sovera-extwasm: cannot start epoch ticker ({error}); \
                  epoch deadlines rely on the host kill backstop"
             );
@@ -270,8 +270,10 @@ impl GuestRuntime {
             Ok(()) => parse_final_stdout(stdout, stderr).map(InvokeOutcome::Result),
             Err(error) => {
                 // wasi libc surfaces a normal guest exit as proc_exit(0),
-                // which wasmtime-wasi reports as I32Exit(0).
-                match exit_status(&format!("{error:#}")) {
+                // which wasmtime-wasi reports as a typed I32Exit(0) in
+                // the error chain — classified by type, never by
+                // matching the formatted error text (audit M-17).
+                match i32_exit_status(&error) {
                     Some(0) => parse_final_stdout(stdout, stderr).map(InvokeOutcome::Result),
                     Some(99) => parse_host_call_stdout(stdout, stderr),
                     _ => Err(classify_error(&error, &stderr_tail(stderr))),
@@ -395,40 +397,44 @@ fn parse_host_call_stdout(
     })
 }
 
-/// Map a wasmtime failure to the wire error: `proc_exit(status)` becomes
-/// an exit-status message with the stderr tail, an epoch-deadline trap
-/// (reported as `wasm trap: interrupt` by wasmtime 51) becomes exactly
-/// `"timeout"`, anything else is a trap with the tail.
+/// Map a wasmtime failure to the wire error: a typed
+/// `proc_exit(status)` becomes an exit-status message with the stderr
+/// tail, a typed epoch-deadline `Trap::Interrupt` becomes exactly
+/// `"timeout"`, anything else is a trap with the tail. Classification
+/// is by error *type* (`downcast_ref` searches the chain), never by
+/// searching formatted error text, so a wasmtime rewording cannot
+/// silently break the protocol-v2 wire contract (audit M-17).
 fn classify_error(error: &wasmtime::Error, stderr_tail: &str) -> GuestError {
-    let chain = format!("{error:#}");
-    if let Some(status) = exit_status(&chain) {
+    if let Some(status) = i32_exit_status(error) {
         return GuestError::Failed(with_tail(
             format!("guest exited with status {status}"),
             stderr_tail,
         ));
     }
-    let lowered = chain.to_ascii_lowercase();
-    if lowered.contains("epoch") || lowered.contains("wasm trap: interrupt") {
+    if is_epoch_interrupt(error) {
         return GuestError::Timeout;
     }
-    GuestError::Failed(with_tail(format!("guest trap: {chain}"), stderr_tail))
+    GuestError::Failed(with_tail(format!("guest trap: {error:#}"), stderr_tail))
 }
 
-/// Extract a `proc_exit` status from a formatted error chain
-/// (`"Exited with i32 exit status N"`, the `I32Exit` display text).
-/// String matching on the anyhow chain avoids depending on how wasmtime
-/// wraps the `I32Exit` error at each layer.
-fn exit_status(chain: &str) -> Option<i32> {
-    let marker = "Exited with i32 exit status ";
-    let after = chain.rsplit(marker).next()?;
-    if after == chain {
-        return None;
-    }
-    let digits: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    digits.parse().ok()
+/// Extracts a `proc_exit` status from the typed `I32Exit` error in
+/// the chain (`wasmtime_wasi::I32Exit`, the error wasmtime-wasi
+/// returns for the guest's `proc_exit` syscall). `downcast_ref`
+/// searches the whole chain, so wrapper layers do not matter.
+fn i32_exit_status(error: &wasmtime::Error) -> Option<i32> {
+    error
+        .downcast_ref::<wasmtime_wasi::I32Exit>()
+        .map(|exit| exit.0)
+}
+
+/// Whether the failure is wasmtime's epoch-deadline interrupt trap.
+/// Epoch expiry is raised internally as `Trap::Interrupt`, so this
+/// stays typed if the trap's display text ever changes.
+fn is_epoch_interrupt(error: &wasmtime::Error) -> bool {
+    matches!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(wasmtime::Trap::Interrupt)
+    )
 }
 
 /// Last [`STDERR_TAIL_BYTES`] of captured guest stderr, lossily decoded.
@@ -445,5 +451,65 @@ fn with_tail(message: String, tail: &str) -> String {
         message
     } else {
         format!("{message}: {tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_error, i32_exit_status, is_epoch_interrupt, GuestError};
+
+    /// Version-pinned regression tests for the typed classification
+    /// (audit M-17): each real wasmtime error shape is constructed
+    /// directly, so a wasmtime rewording of display text can never
+    /// silently reclassify exits again — the types are what is tested.
+    #[test]
+    fn i32_exit_status_reads_typed_exit_codes() {
+        let plain: wasmtime::Error = wasmtime::format_err!(wasmtime_wasi::I32Exit(99));
+        assert_eq!(i32_exit_status(&plain), Some(99));
+
+        let zero: wasmtime::Error = wasmtime::format_err!(wasmtime_wasi::I32Exit(0));
+        assert_eq!(i32_exit_status(&zero), Some(0));
+
+        let negative: wasmtime::Error = wasmtime::format_err!(wasmtime_wasi::I32Exit(-3));
+        assert_eq!(i32_exit_status(&negative), Some(-3));
+
+        // Wrapped in context (as call machinery does), the typed
+        // lookup still finds the exit in the chain.
+        let wrapped = wasmtime::format_err!(wasmtime_wasi::I32Exit(99)).context("guest run");
+        assert_eq!(i32_exit_status(&wrapped), Some(99));
+        assert!(!is_epoch_interrupt(&wrapped));
+    }
+
+    #[test]
+    fn epoch_interrupt_is_typed_not_textual() {
+        let error: wasmtime::Error = wasmtime::Trap::Interrupt.into();
+        assert!(is_epoch_interrupt(&error));
+        assert_eq!(i32_exit_status(&error), None);
+        assert!(matches!(classify_error(&error, ""), GuestError::Timeout));
+        assert_eq!(GuestError::Timeout.to_string(), "timeout");
+    }
+
+    #[test]
+    fn other_traps_are_not_exits_or_timeouts() {
+        let error: wasmtime::Error = wasmtime::format_err!("wasm trap: some other reason");
+        assert_eq!(i32_exit_status(&error), None);
+        assert!(!is_epoch_interrupt(&error));
+        match classify_error(&error, "tail") {
+            GuestError::Failed(message) => {
+                assert!(message.contains("guest trap"), "{message}");
+                assert!(message.ends_with(": tail"), "{message}");
+            }
+            other => panic!("expected a trap failure, got {other:?}"),
+        }
+
+        // A bare exit classifies as the exit-status failure, never as
+        // a timeout or trap, even when wrapped.
+        let exit = wasmtime::format_err!(wasmtime_wasi::I32Exit(99)).context("guest run");
+        match classify_error(&exit, "") {
+            GuestError::Failed(message) => {
+                assert_eq!(message, "guest exited with status 99");
+            }
+            other => panic!("expected an exit-status failure, got {other:?}"),
+        }
     }
 }

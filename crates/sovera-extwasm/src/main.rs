@@ -23,13 +23,13 @@
 mod guest;
 
 use guest::{GuestRuntime, InvokeOutcome, InvokeParams};
-use serde_json::{Value, json};
-use sovera_ext::ExtError;
+use serde_json::{json, Value};
 use sovera_ext::protocol::{
-    HostCallFrame, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES, Request, Response,
-    read_host_call_result_frame_std, read_request_std, write_frame_std,
+    read_host_call_result_frame_std, read_request_std, write_frame_std, HostCallFrame, Request,
+    Response, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES,
 };
-use std::io::{self, Read as _};
+use sovera_ext::ExtError;
+use std::io::{self, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
 /// Exit code for extension errors, including an unavailable companion
@@ -66,20 +66,23 @@ fn entry() -> i32 {
         match arg.as_str() {
             "--help" | "-h" => help = true,
             other => {
-                eprintln!("sovera-extwasm: unknown argument {other:?}\n{USAGE}");
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "sovera-extwasm: unknown argument {other:?}\n{USAGE}"
+                );
                 return EXIT_EXTENSION_ERROR;
             }
         }
     }
     if help {
-        println!("{USAGE}");
+        let _ = writeln!(io::stdout().lock(), "{USAGE}");
         return 0;
     }
 
     let mut runtime = match GuestRuntime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("sovera-extwasm: {error}");
+            let _ = writeln!(io::stderr().lock(), "sovera-extwasm: {error}");
             return EXIT_EXTENSION_ERROR;
         }
     };
@@ -93,13 +96,19 @@ fn entry() -> i32 {
             Ok(Some(request)) => request,
             Ok(None) => return 0,
             Err(error) => {
-                eprintln!("sovera-extwasm: cannot read frame: {error}");
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "sovera-extwasm: cannot read frame: {error}"
+                );
                 return EXIT_EXTENSION_ERROR;
             }
         };
         let response = handle(&mut runtime, &mut reader, &mut writer, &request);
         if let Err(error) = write_frame_std(&mut writer, &response) {
-            eprintln!("sovera-extwasm: cannot write frame: {error}");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "sovera-extwasm: cannot write frame: {error}"
+            );
             return EXIT_EXTENSION_ERROR;
         }
     }
@@ -159,9 +168,11 @@ fn handle<R: io::Read, W: io::Write>(
         }
     };
     // Log routing metadata only: never the payload.
-    eprintln!(
+    let _ = writeln!(
+        io::stderr().lock(),
         "sovera-extwasm: invoke id={} ext={}",
-        request.id, params.ext_id
+        request.id,
+        params.ext_id
     );
 
     let original = params.payload.clone();
@@ -270,7 +281,7 @@ fn handle<R: io::Read, W: io::Write>(
 mod tests {
     use super::read_next_request;
     use serde_json::json;
-    use sovera_ext::protocol::{Request, Response, read_response_std, write_frame_std};
+    use sovera_ext::protocol::{read_response_std, write_frame_std, Request, Response};
 
     #[test]
     fn shared_std_helpers_round_trip_frames() {

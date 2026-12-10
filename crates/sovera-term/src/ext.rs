@@ -43,14 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
+use sovera_core::{scope_matches, Capability as CoreCapability, GrantStore, Store};
 use sovera_ext::{
-    Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
-    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryClient, RegistryEntry,
-    RegistryIndex, UreqTransport, install_from_index, parse_manifest, verify_index,
+    install_from_index, parse_manifest, verify_index, Capability as ExtCapability,
+    CapabilityGateway, ExtError, ExtStatus, ExtensionManager, ExtensionManifest, ExtensionTier,
+    RegistryClient, RegistryEntry, RegistryIndex, UreqTransport, PRODUCTION_REGISTRY_PUBKEY,
 };
 
-use crate::{CliError, SCHEMA_VERSION, render_command_json};
+use crate::{render_command_json, CliError};
 
 /// Directory holding user configuration and state.
 ///
@@ -985,10 +985,13 @@ fn registry_install_network_with(
 // ---------------------------------------------------------------------------
 
 /// Minimal `sovera doctor` report.
+///
+/// Serialised inside the common command envelope (audit M-15), so
+/// the JSON document is `{schema_version, command, dry_run, result}`
+/// with this struct as `result` — the envelope carries the schema
+/// version, so the report itself no longer duplicates it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
-    /// JSON envelope version; always [`SCHEMA_VERSION`] today.
-    pub schema_version: u32,
     /// `"available"` when the companion binary resolves, else `"absent"`.
     pub wasm_host: String,
     /// Resolved companion path, when available.
@@ -1040,7 +1043,6 @@ pub fn is_executable_file(path: &Path) -> bool {
 pub fn doctor_report(exe: &Path, override_path: Option<&Path>) -> DoctorReport {
     let companion = resolve_companion(exe, override_path);
     DoctorReport {
-        schema_version: SCHEMA_VERSION,
         wasm_host: if companion.is_some() {
             "available"
         } else {
@@ -1052,22 +1054,48 @@ pub fn doctor_report(exe: &Path, override_path: Option<&Path>) -> DoctorReport {
     }
 }
 
-/// `sovera doctor`. The companion is `$SOVERA_EXTWASM` when set, else the
-/// sibling of the current executable.
-pub fn run_doctor(json: bool) -> Result<String, CliError> {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sovera"));
-    let override_path = std::env::var_os("SOVERA_EXTWASM").map(PathBuf::from);
-    let report = doctor_report(&exe, override_path.as_deref());
-    if json {
-        serde_json::to_string(&report).map_err(|error| CliError::Io(error.to_string()))
+/// Renders a doctor report (JSON in the common envelope, or the
+/// human `wasm_host:` lines).
+///
+/// Exit-code honesty (audit H-15): an absent companion is a failed
+/// gate, not a successful report — the rendered output is still
+/// returned, wrapped in [`CliError::Partial`] with a
+/// [`CliError::Backend`] error (exit 5, the same mapping
+/// `ext_to_cli` gives an unavailable companion) so `sovera doctor`
+/// can gate scripts and CI. Split from [`run_doctor`] so tests can
+/// drive both outcomes with fabricated reports.
+fn render_doctor(report: &DoctorReport, json: bool) -> Result<String, CliError> {
+    let output = if json {
+        render_command_json("doctor", false, report)?
     } else {
-        Ok(format!(
+        format!(
             "wasm_host: {}\ncompanion_path: {}\nversion: {}\n",
             report.wasm_host,
             report.companion_path.as_deref().unwrap_or("-"),
             report.version
+        )
+    };
+    if report.wasm_host == "absent" {
+        Err(CliError::with_output(
+            output,
+            CliError::Backend(
+                "sovera-extwasm companion is absent (no executable companion found)".to_owned(),
+            ),
         ))
+    } else {
+        Ok(output)
     }
+}
+
+/// `sovera doctor`. The companion is `$SOVERA_EXTWASM` when set, else the
+/// sibling of the current executable. Exits 5 (via
+/// [`CliError::Partial`], output still printed) when the companion is
+/// absent, so the command can gate on companion availability.
+pub fn run_doctor(json: bool) -> Result<String, CliError> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sovera"));
+    let override_path = std::env::var_os("SOVERA_EXTWASM").map(PathBuf::from);
+    let report = doctor_report(&exe, override_path.as_deref());
+    render_doctor(&report, json)
 }
 
 #[cfg(test)]
@@ -1077,8 +1105,8 @@ mod tests {
 
     use super::{
         doctor_report, info_with, install_registry_with_pubkey, install_with, is_executable_file,
-        list_with, needs_regrant_for, resolve_companion, run_ext_registry_verify_with_pubkey,
-        toggle_with, update_with,
+        list_with, needs_regrant_for, render_doctor, resolve_companion,
+        run_ext_registry_verify_with_pubkey, toggle_with, update_with, DoctorReport,
     };
     use crate::CliError;
     use sovera_core::{Capability as CoreCapability, GrantStore, Store};
@@ -1157,24 +1185,20 @@ mod tests {
 
         let status = manager.info("dev.example.tagger").expect("status");
         assert!(status.enabled && !status.needs_regrant);
-        assert!(
-            manager
-                .gateway()
-                .grants()
-                .check_subject(
-                    "dev.example.tagger",
-                    CoreCapability::FsRead,
-                    &format!("{scope}/a.txt")
-                )
-                .expect("per-extension grant check")
-        );
-        assert!(
-            !manager
-                .gateway()
-                .grants()
-                .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
-                .expect("core grant check")
-        );
+        assert!(manager
+            .gateway()
+            .grants()
+            .check_subject(
+                "dev.example.tagger",
+                CoreCapability::FsRead,
+                &format!("{scope}/a.txt")
+            )
+            .expect("per-extension grant check"));
+        assert!(!manager
+            .gateway()
+            .grants()
+            .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
+            .expect("core grant check"));
 
         let listed = list_with(&manager, true).expect("list json");
         let document: serde_json::Value = serde_json::from_str(&listed).expect("valid JSON");
@@ -1706,7 +1730,6 @@ mod tests {
 
         // Nothing beside the fake exe and no override: absent, no path.
         let absent = doctor_report(&exe, None);
-        assert_eq!(absent.schema_version, 1);
         assert_eq!(absent.wasm_host, "absent");
         assert_eq!(absent.companion_path, None);
         assert!(!absent.version.is_empty());
@@ -1738,15 +1761,50 @@ mod tests {
     }
 
     #[test]
-    fn doctor_json_shape_is_flat() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let report = doctor_report(&dir.path().join("sovera"), None);
-        let document: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&report).expect("serialise"))
-                .expect("valid JSON");
+    fn doctor_json_is_enveloped_and_absent_companion_fails() {
+        // Absent: report still produced (enveloped like every other
+        // command, audit M-15) but the status is the backend failure
+        // (exit 5) carried by CliError::Partial (audit H-15).
+        let absent = DoctorReport {
+            wasm_host: "absent".to_owned(),
+            companion_path: None,
+            version: "test-version".to_owned(),
+        };
+        let error = render_doctor(&absent, true).expect_err("absent companion must fail");
+        assert_eq!(error.exit_code(), 5);
+        let CliError::Partial { output, .. } = error else {
+            panic!("expected partial output, got {error:?}");
+        };
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
         assert_eq!(document["schema_version"], 1);
-        assert_eq!(document["wasm_host"], "absent");
-        assert_eq!(document["companion_path"], serde_json::Value::Null);
-        assert!(document["version"].is_string());
+        assert_eq!(document["command"], "doctor");
+        assert_eq!(document["dry_run"], false);
+        assert_eq!(document["result"]["wasm_host"], "absent");
+        assert_eq!(
+            document["result"]["companion_path"],
+            serde_json::Value::Null
+        );
+        assert_eq!(document["result"]["version"], "test-version");
+        assert!(
+            document["result"]["schema_version"].is_null(),
+            "the envelope carries the schema version, not the result"
+        );
+
+        let human_error = render_doctor(&absent, false).expect_err("absent human must fail");
+        let CliError::Partial { output, .. } = human_error else {
+            panic!("expected partial output, got {human_error:?}");
+        };
+        assert!(output.contains("wasm_host: absent"), "{output}");
+
+        // Available: plain success with the same envelope.
+        let present = DoctorReport {
+            wasm_host: "available".to_owned(),
+            companion_path: Some("/opt/sovera-extwasm".to_owned()),
+            version: "test-version".to_owned(),
+        };
+        let output = render_doctor(&present, true).expect("available doctor succeeds");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["result"]["wasm_host"], "available");
+        assert_eq!(document["result"]["companion_path"], "/opt/sovera-extwasm");
     }
 }

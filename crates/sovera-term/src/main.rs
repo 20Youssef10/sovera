@@ -12,11 +12,13 @@
 //! scriptable commands, the `ext`/`doctor`/`archive` commands and the two
 //! terminal commands ([`Command::Tui`] and [`Command::Pick`]) are dispatched
 //! without inspecting stdin, so no existing subcommand ever opens a TUI.
-//! When no subcommand is present, stdin decides:
-//! an interactive terminal launches the full-screen TUI at the current
-//! directory, while a pipe or redirect keeps the historical scriptable
-//! behaviour — help on stderr and exit status 2, which the non-TTY CI smoke
-//! test relies on.
+//! When no subcommand is present, both ends decide: only when stdin
+//! *and* stdout are interactive terminals does the full-screen TUI
+//! launch at the current directory; a pipe or redirect on either end
+//! keeps the historical scriptable behaviour — help on stderr and
+//! exit status 2, which the non-TTY CI smoke test relies on (audit
+//! M-13: escape codes must never be written into a redirected
+//! stdout). The explicit `tui` subcommand applies the same guard.
 
 use std::error::Error;
 use std::io::IsTerminal;
@@ -499,6 +501,11 @@ enum ArchiveAction {
         /// Destination directory (created when missing).
         dest: String,
 
+        /// Replace existing files in the destination. Without this flag
+        /// extraction refuses to overwrite anything (audit M-16).
+        #[arg(long)]
+        overwrite: bool,
+
         /// Emit the versioned JSON document instead of human-readable lines.
         #[arg(long)]
         json: bool,
@@ -510,17 +517,19 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let Some(command) = cli.command else {
-        // No subcommand: an interactive stdin opens the TUI at the current
-        // directory; a pipe/redirect keeps the scriptable behaviour (help on
-        // stderr, usage status 2) so CI's non-TTY smoke test is unaffected.
-        if std::io::stdin().is_terminal() {
+        // No subcommand: only a terminal on *both* stdin and stdout
+        // opens the TUI at the current directory (audit M-13); any
+        // pipe/redirect keeps the scriptable behaviour (help on stderr,
+        // usage status 2) so CI's non-TTY smoke test is unaffected and
+        // no escape codes land in a redirected stream.
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             return launch_tui(".");
         }
         let mut help = Cli::command().render_help().to_string();
         if !help.ends_with('\n') {
             help.push('\n');
         }
-        eprint!("{help}");
+        print_stderr_text(&help);
         return ExitCode::from(2);
     };
 
@@ -632,9 +641,12 @@ async fn main() -> ExitCode {
         Command::Doctor { json } => emit(run_doctor(json)),
         Command::Archive { action } => match action {
             ArchiveAction::List { file, json } => emit(run_archive_list(&file, json).await),
-            ArchiveAction::Extract { file, dest, json } => {
-                emit(run_archive_extract(&file, &dest, json).await)
-            }
+            ArchiveAction::Extract {
+                file,
+                dest,
+                overwrite,
+                json,
+            } => emit(run_archive_extract(&file, &dest, overwrite, json).await),
         },
         Command::Tui { path } => launch_tui(&path),
         Command::Pick { multi, dir } => run_pick(multi, dir),
@@ -647,6 +659,15 @@ async fn main() -> ExitCode {
 /// Every successful outcome (`Quit`, `Cancelled`, `Continue` or `Selected`)
 /// ends the invocation cleanly with status 0.
 fn launch_tui(path: &str) -> ExitCode {
+    // The full-screen UI needs a real terminal on both ends: with
+    // stdout redirected it would write escape codes into the target
+    // file/pipe instead of a display (audit M-13). Applies to the
+    // explicit `tui` subcommand and the bare-`sovera` launch alike.
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return emit_err(CliError::Usage(
+            "the TUI requires a terminal on stdin and stdout".to_owned(),
+        ));
+    }
     let root = match VfsPath::parse(path) {
         Ok(root) => root,
         Err(error) => return emit_err(CliError::from(error)),
@@ -672,10 +693,12 @@ fn run_pick(multi: bool, dir: bool) -> ExitCode {
     match outcome {
         Ok(Some(paths)) if !paths.is_empty() => {
             let shown = if multi { &paths[..] } else { &paths[..1] };
+            let mut text = String::new();
             for path in shown {
-                println!("{}", path.as_str());
+                text.push_str(path.as_str());
+                text.push('\n');
             }
-            ExitCode::SUCCESS
+            write_stdout(&text)
         }
         Ok(_) => ExitCode::from(1),
         Err(error) => emit_tui_error(&error),
@@ -683,19 +706,57 @@ fn run_pick(multi: bool, dir: bool) -> ExitCode {
 }
 
 /// Prints a successful result or maps a failure onto the stable exit-code table.
+///
+/// A [`CliError::Partial`] still prints its (complete) output first,
+/// then the inner error, exiting with the inner code — failures that
+/// are reported in-band (journal failures, verification mismatches,
+/// diagnostics) keep their output but never exit 0 (audit H-15).
 fn emit(result: Result<String, CliError>) -> ExitCode {
     match result {
-        Ok(output) => {
-            print!("{output}");
-            ExitCode::SUCCESS
+        Ok(output) => write_stdout(&output),
+        Err(CliError::Partial { output, error }) => {
+            let written = write_stdout(&output);
+            if written == ExitCode::SUCCESS {
+                emit_err(*error)
+            } else {
+                written
+            }
         }
         Err(error) => emit_err(error),
     }
 }
 
+/// Writes `text` to a locked stdout without ever panicking (audit
+/// M-12): a consumer that closed the pipe early (`| head -1`) is a
+/// quiet [`CliError::Io`] exit (3) with no panic message; any other
+/// write failure is reported through the usual error path.
+fn write_stdout(text: &str) -> ExitCode {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut locked = stdout.lock();
+    match locked
+        .write_all(text.as_bytes())
+        .and_then(|()| locked.flush())
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => exit_code(3),
+        Err(error) => emit_err(CliError::Io(format!("writing stdout: {error}"))),
+    }
+}
+
+/// Writes `text` to stderr, ignoring every failure: diagnostics must
+/// never panic, even when stderr itself is a closed pipe (audit M-12).
+fn print_stderr_text(text: &str) {
+    use std::io::Write as _;
+    let stderr = std::io::stderr();
+    let mut locked = stderr.lock();
+    let _ = locked.write_all(text.as_bytes());
+    let _ = locked.flush();
+}
+
 /// Prints a [`CliError`] and converts its stable code into a process status.
 fn emit_err(error: CliError) -> ExitCode {
-    eprintln!("{error}");
+    print_stderr_text(&format!("{error}\n"));
     exit_code(error.exit_code())
 }
 
@@ -711,7 +772,7 @@ fn emit_tui_outcome(result: Result<TuiOutcome, TuiError>) -> ExitCode {
 /// Prints a TUI failure and maps it onto the stable CLI exit-code table.
 fn emit_tui_error(error: &TuiError) -> ExitCode {
     let cli_error = tui_to_cli_error(error);
-    eprintln!("{cli_error}");
+    print_stderr_text(&format!("{cli_error}\n"));
     exit_code(cli_error.exit_code())
 }
 
