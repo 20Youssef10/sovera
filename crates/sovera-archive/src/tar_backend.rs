@@ -4,21 +4,26 @@
 //! Tar driver with gz/xz/zst/bz2 outer compression (ADR-0017 D3).
 //!
 //! Indexing is a sequential scan recording each entry's raw header offset;
-//! compressed streams cannot be seeked, so `read_entry` re-scans from the
-//! start to the matching path. That is the documented O(n) read path for tar
-//! (ADR-0017 D2). Uncompressed tar could seek by offset, but one code path
-//! for every codec keeps the semantics identical.
+//! compressed streams cannot be seeked, so reads re-scan from the start
+//! to the recorded header offset. That is the documented O(n) read path
+//! for tar (ADR-0017 D2). Matching by offset (not name) is what makes
+//! duplicate names read the index-winning last occurrence. Uncompressed
+//! tar could seek by offset, but one code path for every codec keeps the
+//! semantics identical. Entry names must be valid UTF-8: lossy decoding
+//! can collapse distinct names onto one index entry, so non-UTF-8 names
+//! refuse the mount with [`ArchiveError::UnsafeEntry`].
 
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::mpsc::SyncSender;
 
 use tar::{Archive, Builder, EntryType, Header};
 
-use crate::guard::{Limits, normalize_entry_name, validate_entry_name};
+use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
-use crate::{ArchiveError, ArchiveFormat, FormatDriver, read_capped};
+use crate::{read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver};
 
 /// Outer compression of a tar stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +84,10 @@ impl TarDriver {
         let file = File::open(source)?;
         let reader: Box<dyn Read + Send> = match self.codec {
             TarCodec::Plain => Box::new(file),
-            TarCodec::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+            // MultiGzDecoder decodes concatenated members; a plain
+            // GzDecoder reads only the first and can silently truncate
+            // multi-member .tar.gz files (audit M-26).
+            TarCodec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
             TarCodec::Xz => Box::new(xz2::read::XzDecoder::new(file)),
             TarCodec::Zstd => Box::new(zstd::stream::read::Decoder::new(file)?),
             TarCodec::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
@@ -109,6 +117,58 @@ fn write_tar<W: Write>(writer: W, entries: &[WriteEntry]) -> Result<(), ArchiveE
     Ok(())
 }
 
+/// Producer thread body for [`FormatDriver::open_entry_read`]: scans to
+/// the recorded header offset (the last occurrence for duplicate names),
+/// then sends counted chunks. Stops quietly if the consumer goes away.
+fn produce_tar_entry(
+    codec: TarCodec,
+    source: &Path,
+    entry: &ArchiveEntry,
+    tx: &SyncSender<io::Result<Vec<u8>>>,
+) -> Result<(), ArchiveError> {
+    use std::io::Read as _;
+    let driver = TarDriver { codec };
+    let reader = driver.reader(source)?;
+    let mut archive = Archive::new(reader);
+    for candidate in archive.entries()? {
+        let mut candidate = candidate?;
+        if candidate.raw_header_position() != entry.offset {
+            continue;
+        }
+        let raw_bytes = candidate.path_bytes().into_owned();
+        let raw_name = String::from_utf8(raw_bytes).map_err(|error| {
+            ArchiveError::UnsafeEntry(format!(
+                "entry name is not valid UTF-8: {:?}",
+                String::from_utf8_lossy(error.as_bytes())
+            ))
+        })?;
+        if normalize_entry_name(&raw_name) != entry.inner {
+            return Err(ArchiveError::Io(format!(
+                "indexed tar entry '{}' at offset {} now names {raw_name:?} \
+                 (archive changed on disk?)",
+                entry.inner, entry.offset
+            )));
+        }
+        let mut counting = CountingReader::new(&mut candidate, entry.size);
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            let n = counting.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if tx.send(Ok(chunk[..n].to_vec())).is_err() {
+                return Ok(()); // consumer dropped the reader
+            }
+        }
+        counting.finish()?;
+        return Ok(());
+    }
+    Err(ArchiveError::Io(format!(
+        "indexed tar entry '{}' at offset {} not found (archive changed on disk?)",
+        entry.inner, entry.offset
+    )))
+}
+
 impl FormatDriver for TarDriver {
     fn format(&self) -> ArchiveFormat {
         self.codec.format()
@@ -121,8 +181,24 @@ impl FormatDriver for TarDriver {
         for (count, entry) in archive.entries()?.enumerate() {
             limits.check_entry_count(count + 1)?;
             let entry = entry?;
-            let raw_name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+            // Strict UTF-8 (audit M-26): lossy decoding collapses
+            // distinct non-UTF-8 names onto the same index entry.
+            let raw_bytes = entry.path_bytes().into_owned();
+            let raw_name = String::from_utf8(raw_bytes).map_err(|error| {
+                ArchiveError::UnsafeEntry(format!(
+                    "entry name is not valid UTF-8: {:?}",
+                    String::from_utf8_lossy(error.as_bytes())
+                ))
+            })?;
             validate_entry_name(&raw_name)?;
+            let inner = normalize_entry_name(&raw_name);
+            if inner.is_empty() {
+                index
+                    .warnings
+                    .push(format!("skipped tar entry with empty name {raw_name:?}"));
+                continue;
+            }
+            limits.check_entry_size(entry.size())?;
             let kind = match entry.header().entry_type() {
                 EntryType::Directory => ArchiveEntryKind::Dir,
                 EntryType::Symlink | EntryType::Link => ArchiveEntryKind::Symlink,
@@ -136,7 +212,7 @@ impl FormatDriver for TarDriver {
                 .filter(|mtime| *mtime > 0)
                 .map(|mtime| mtime as i64);
             index.insert(ArchiveEntry {
-                inner: normalize_entry_name(&raw_name),
+                inner,
                 kind,
                 size: entry.size(),
                 modified,
@@ -148,21 +224,57 @@ impl FormatDriver for TarDriver {
         Ok(index)
     }
 
-    fn read_entry(&self, source: &Path, entry: &ArchiveEntry) -> Result<Vec<u8>, ArchiveError> {
-        let reader = self.reader(source)?;
-        let mut archive = Archive::new(reader);
-        for candidate in archive.entries()? {
-            let mut candidate = candidate?;
-            let raw_name = String::from_utf8_lossy(&candidate.path_bytes()).into_owned();
-            if normalize_entry_name(&raw_name) == entry.inner {
-                return read_capped(&mut candidate, entry.size);
-            }
+    fn read_entry(
+        &self,
+        source: &Path,
+        entry: &ArchiveEntry,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        if entry.size > max_bytes {
+            return Err(ArchiveError::BombLimit(format!(
+                "entry of {} bytes exceeds the buffered-read limit of {max_bytes} bytes",
+                entry.size
+            )));
         }
-        Err(ArchiveError::NotFound(entry.inner.clone()))
+        // The producer scans to the recorded header offset, so duplicate
+        // names read the last (index-winning) occurrence, not the first
+        // name match (audit H-4).
+        let stream = self.open_entry_read(source, entry)?;
+        read_capped_limited(stream, entry.size, max_bytes)
+    }
+
+    fn open_entry_read(
+        &self,
+        source: &Path,
+        entry: &ArchiveEntry,
+    ) -> Result<Box<dyn Read + Send>, ArchiveError> {
+        let (tx, rx) = ChannelReader::channel();
+        let source = source.to_path_buf();
+        let entry = entry.clone();
+        let codec = self.codec;
+        std::thread::Builder::new()
+            .name("sovera-tar-entry".to_owned())
+            .spawn(move || {
+                if let Err(error) = produce_tar_entry(codec, &source, &entry, &tx) {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )));
+                }
+            })
+            .map_err(|error| {
+                ArchiveError::Io(format!("spawn tar entry producer thread: {error}"))
+            })?;
+        Ok(Box::new(ChannelReader::new(rx)))
+    }
+
+    fn supports_streaming_read(&self) -> bool {
+        true
     }
 
     fn write_archive(&self, dest: &Path, entries: &[WriteEntry]) -> Result<(), ArchiveError> {
-        let file = File::create(dest)?;
+        // create_new: never write through a pre-planted symlink at dest.
+        let file = OpenOptions::new().write(true).create_new(true).open(dest)?;
         match self.codec {
             TarCodec::Plain => write_tar(file, entries)?,
             TarCodec::Gzip => {
@@ -231,11 +343,18 @@ mod tests {
         let y = index.lookup("x/y.bin").expect("y entry");
         assert_eq!(y.kind, ArchiveEntryKind::File);
         assert_eq!(
-            driver.read_entry(&path, y).expect("read y"),
+            driver
+                .read_entry(&path, y, Limits::default().max_entry_bytes)
+                .expect("read y"),
             vec![7u8; 5000]
         );
         let a = index.lookup("a.txt").expect("a entry");
-        assert_eq!(driver.read_entry(&path, a).expect("read a"), b"alpha");
+        assert_eq!(
+            driver
+                .read_entry(&path, a, Limits::default().max_entry_bytes)
+                .expect("read a"),
+            b"alpha"
+        );
     }
 
     #[test]
@@ -288,5 +407,137 @@ mod tests {
                 path.display()
             ),
         }
+    }
+
+    /// Hand-builds a one-entry plain tar with raw name bytes (the Builder
+    /// will not emit non-UTF-8 or traversal names).
+    fn crafted_tar(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[0..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u64 = header.iter().map(|&byte| u64::from(byte)).sum();
+        let chksum = format!("{sum:06o}");
+        header[148..154].copy_from_slice(chksum.as_bytes());
+        header[154] = 0;
+        header[155] = b' ';
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(data);
+        bytes.resize(bytes.len() + (512 - bytes.len() % 512), 0);
+        bytes.extend_from_slice(&[0u8; 1024]);
+        bytes
+    }
+
+    #[test]
+    fn tar_duplicate_names_read_the_last_occurrence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dup.tar");
+        let driver = TarDriver {
+            codec: TarCodec::Plain,
+        };
+        let entries = vec![
+            WriteEntry {
+                name: "a.txt".into(),
+                data: b"first".to_vec(),
+                is_dir: false,
+            },
+            WriteEntry {
+                name: "a.txt".into(),
+                data: b"second-longer".to_vec(),
+                is_dir: false,
+            },
+        ];
+        driver
+            .write_archive(&path, &entries)
+            .expect("write dup tar");
+        let index = driver.index(&path, &Limits::default()).expect("index");
+        assert_eq!(index.entries.len(), 1);
+        let entry = index.lookup("a.txt").expect("a entry");
+        assert_eq!(
+            driver
+                .read_entry(&path, entry, Limits::default().max_entry_bytes)
+                .expect("read last"),
+            b"second-longer"
+        );
+        // Buffered cap refuses before buffering; index-time cap too.
+        assert!(matches!(
+            driver.read_entry(&path, entry, 3),
+            Err(ArchiveError::BombLimit(_))
+        ));
+        let tight = Limits {
+            max_entry_bytes: 3,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            driver.index(&path, &tight),
+            Err(ArchiveError::BombLimit(_))
+        ));
+    }
+
+    #[test]
+    fn tar_index_rejects_non_utf8_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nonutf8.tar");
+        std::fs::write(&path, crafted_tar(&[0xFF, b'.', b't', b'x', b't'], b"data"))
+            .expect("write crafted tar");
+        let driver = TarDriver {
+            codec: TarCodec::Plain,
+        };
+        match driver.index(&path, &Limits::default()) {
+            Err(ArchiveError::UnsafeEntry(_)) => {}
+            other => panic!("expected UnsafeEntry for non-UTF-8 name, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tar_gzip_reads_multi_member_streams() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain_path = dir.path().join("plain.tar");
+        let plain = TarDriver {
+            codec: TarCodec::Plain,
+        };
+        plain
+            .write_archive(
+                &plain_path,
+                &[WriteEntry {
+                    name: "a.txt".into(),
+                    data: b"multi-member".to_vec(),
+                    is_dir: false,
+                }],
+            )
+            .expect("write plain tar");
+        let tar_bytes = std::fs::read(&plain_path).expect("plain tar bytes");
+        // Two concatenated gzip members whose decompressed concatenation
+        // is the tar stream; a single-member decoder would truncate it.
+        let split = tar_bytes.len() / 2;
+        let mut gzipped = Vec::new();
+        for part in [&tar_bytes[..split], &tar_bytes[split..]] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(part).expect("gzip part");
+            gzipped.extend_from_slice(&encoder.finish().expect("finish gzip"));
+        }
+        let path = dir.path().join("multi.tar.gz");
+        std::fs::write(&path, gzipped).expect("write multi-member gzip");
+        let driver = TarDriver {
+            codec: TarCodec::Gzip,
+        };
+        let index = driver.index(&path, &Limits::default()).expect("index");
+        let entry = index.lookup("a.txt").expect("a entry");
+        assert_eq!(
+            driver
+                .read_entry(&path, entry, Limits::default().max_entry_bytes)
+                .expect("read a"),
+            b"multi-member"
+        );
     }
 }

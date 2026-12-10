@@ -8,18 +8,21 @@
 //! Repacking recompresses untouched entries with deflate rather than copying
 //! their compressed bytes; byte-for-byte compressed identity is not promised.
 
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::mpsc::SyncSender;
 
-use zip::CompressionMethod;
 use zip::read::ZipArchive;
 use zip::write::{SimpleFileOptions, ZipWriter};
+use zip::CompressionMethod;
 
-use crate::guard::{Limits, normalize_entry_name, validate_entry_name};
+use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
-use crate::{ArchiveError, ArchiveFormat, FormatDriver, civil_to_unix, read_capped};
+use crate::{
+    civil_to_unix, read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver,
+};
 
 /// ZIP container driver.
 pub(crate) struct ZipDriver;
@@ -34,6 +37,43 @@ impl From<zip::result::ZipError> for ArchiveError {
             ArchiveError::Io(detail)
         }
     }
+}
+
+/// Producer thread body for [`FormatDriver::open_entry_read`]: owns the
+/// archive and entry stream together (the stream borrows the archive),
+/// sends counted chunks, and stops quietly if the consumer goes away.
+fn produce_zip_entry(
+    source: &Path,
+    entry: &ArchiveEntry,
+    tx: &SyncSender<io::Result<Vec<u8>>>,
+) -> Result<(), ArchiveError> {
+    use std::io::Read as _;
+    let file = File::open(source)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut zip_file = archive.by_index(entry.offset as usize)?;
+    if zip_file.encrypted() {
+        return Err(ArchiveError::Encrypted);
+    }
+    let raw_name = zip_file.name()?.into_owned();
+    if normalize_entry_name(&raw_name) != entry.inner {
+        return Err(ArchiveError::Io(format!(
+            "indexed zip entry '{}' at index {} now names {raw_name:?} (archive changed on disk?)",
+            entry.inner, entry.offset
+        )));
+    }
+    let mut counting = CountingReader::new(&mut zip_file, entry.size);
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = counting.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if tx.send(Ok(chunk[..n].to_vec())).is_err() {
+            return Ok(()); // consumer dropped the reader
+        }
+    }
+    counting.finish()?;
+    Ok(())
 }
 
 fn codec_label(method: CompressionMethod) -> String {
@@ -68,6 +108,15 @@ impl FormatDriver for ZipDriver {
                 // zip 9.x: name() decodes (UTF-8/CP437) and can fail.
                 let raw_name = file.name()?.into_owned();
                 validate_entry_name(&raw_name)?;
+                let inner = normalize_entry_name(&raw_name);
+                if inner.is_empty() {
+                    // Names like "." or "./" normalise to the root: skip
+                    // with a warning instead of indexing a phantom entry.
+                    index
+                        .warnings
+                        .push(format!("skipped zip entry with empty name {raw_name:?}"));
+                    continue;
+                }
                 let kind = if file.is_symlink() {
                     ArchiveEntryKind::Symlink
                 } else if file.is_dir() {
@@ -86,7 +135,7 @@ impl FormatDriver for ZipDriver {
                     )
                 });
                 ArchiveEntry {
-                    inner: normalize_entry_name(&raw_name),
+                    inner,
                     kind,
                     size: file.size(),
                     modified,
@@ -95,23 +144,62 @@ impl FormatDriver for ZipDriver {
                     read_only: false,
                 }
             };
+            limits.check_entry_size(entry.size)?;
             index.insert(entry);
         }
         Ok(index)
     }
 
-    fn read_entry(&self, source: &Path, entry: &ArchiveEntry) -> Result<Vec<u8>, ArchiveError> {
-        let file = File::open(source)?;
-        let mut archive = ZipArchive::new(file)?;
-        let mut zip_file = archive.by_index(entry.offset as usize)?;
-        if zip_file.encrypted() {
-            return Err(ArchiveError::Encrypted);
+    fn read_entry(
+        &self,
+        source: &Path,
+        entry: &ArchiveEntry,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        // Refuse before opening anything when the buffered cap bites.
+        if entry.size > max_bytes {
+            return Err(ArchiveError::BombLimit(format!(
+                "entry of {} bytes exceeds the buffered-read limit of {max_bytes} bytes",
+                entry.size
+            )));
         }
-        read_capped(&mut zip_file, entry.size)
+        // Reads by central-directory index (the recorded locator), which
+        // is the last occurrence for duplicate names (index last-wins).
+        let stream = self.open_entry_read(source, entry)?;
+        read_capped_limited(stream, entry.size, max_bytes)
+    }
+
+    fn open_entry_read(
+        &self,
+        source: &Path,
+        entry: &ArchiveEntry,
+    ) -> Result<Box<dyn io::Read + Send>, ArchiveError> {
+        let (tx, rx) = ChannelReader::channel();
+        let source = source.to_path_buf();
+        let entry = entry.clone();
+        std::thread::Builder::new()
+            .name("sovera-zip-entry".to_owned())
+            .spawn(move || {
+                if let Err(error) = produce_zip_entry(&source, &entry, &tx) {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )));
+                }
+            })
+            .map_err(|error| {
+                ArchiveError::Io(format!("spawn zip entry producer thread: {error}"))
+            })?;
+        Ok(Box::new(ChannelReader::new(rx)))
+    }
+
+    fn supports_streaming_read(&self) -> bool {
+        true
     }
 
     fn write_archive(&self, dest: &Path, entries: &[WriteEntry]) -> Result<(), ArchiveError> {
-        let file = File::create(dest)?;
+        // create_new: never write through a pre-planted symlink at dest.
+        let file = OpenOptions::new().write(true).create_new(true).open(dest)?;
         let mut writer = ZipWriter::new(file);
         let file_options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -133,10 +221,10 @@ impl FormatDriver for ZipDriver {
 #[cfg(test)]
 mod tests {
     use super::ZipDriver;
-    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::index::ArchiveEntryKind;
     use crate::write::WriteEntry;
+    use crate::FormatDriver;
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
 
@@ -173,7 +261,9 @@ mod tests {
         let blob = index.lookup("dir/blob.bin").expect("blob entry");
         assert_eq!(blob.kind, ArchiveEntryKind::File);
         assert_eq!(blob.codec, "deflate");
-        let read_back = ZipDriver.read_entry(&path, blob).expect("read blob");
+        let read_back = ZipDriver
+            .read_entry(&path, blob, Limits::default().max_entry_bytes)
+            .expect("read blob");
         assert_eq!(hash(&read_back), hash(&payload));
 
         // The archive is also a plain zip for other readers.
@@ -212,8 +302,57 @@ mod tests {
         let entry = index.lookup("raw.txt").expect("entry");
         assert_eq!(entry.codec, "store");
         assert_eq!(
-            ZipDriver.read_entry(&path, entry).expect("read"),
+            ZipDriver
+                .read_entry(&path, entry, Limits::default().max_entry_bytes)
+                .expect("read"),
             b"stored bytes"
         );
+    }
+
+    #[test]
+    fn zip_duplicate_names_read_the_last_occurrence() {
+        // Duplicate policy (crate-wide): index keeps the last occurrence
+        // and the reader follows its central-directory locator to it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dup.zip");
+        let entries = vec![
+            WriteEntry {
+                name: "a.txt".into(),
+                data: b"first".to_vec(),
+                is_dir: false,
+            },
+            WriteEntry {
+                name: "a.txt".into(),
+                data: b"second-longer".to_vec(),
+                is_dir: false,
+            },
+        ];
+        ZipDriver
+            .write_archive(&path, &entries)
+            .expect("write dup zip");
+        let index = ZipDriver.index(&path, &Limits::default()).expect("index");
+        assert_eq!(index.entries.len(), 1);
+        let entry = index.lookup("a.txt").expect("a entry");
+        assert_eq!(entry.size, b"second-longer".len() as u64);
+        assert_eq!(
+            ZipDriver
+                .read_entry(&path, entry, Limits::default().max_entry_bytes)
+                .expect("read last"),
+            b"second-longer"
+        );
+        // Buffered reads refuse entries over the cap before buffering.
+        assert!(matches!(
+            ZipDriver.read_entry(&path, entry, 3),
+            Err(crate::ArchiveError::BombLimit(_))
+        ));
+        // Index-time per-entry cap refuses header-claimed sizes early.
+        let tight = Limits {
+            max_entry_bytes: 3,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            ZipDriver.index(&path, &tight),
+            Err(crate::ArchiveError::BombLimit(_))
+        ));
     }
 }

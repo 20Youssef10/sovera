@@ -6,22 +6,28 @@
 //! Paths are `sovera://archive/<oid>[/<inner>]`; the oid must equal this
 //! mount's id or the operation is [`VfsError::Unsupported`]. Directories are
 //! synthesised from entry prefixes, so containers without explicit directory
-//! records (most tars) list naturally. Reads buffer the whole entry in the
-//! blocking pool and hand back a cursor — a deliberate M5 tradeoff documented
-//! in the crate docs. Writes, removals, renames and copies are journaled
-//! repacks (see [`crate::write`]); read-only formats refuse them all.
-//! Symlinks surface as metadata only and are never followed: opening one for
-//! reading or writing is unsupported.
+//! records (most tars) list naturally. `open_read` streams where the driver
+//! can (zip/tar/iso) via a bounded producer channel fed from the blocking
+//! pool; drivers that only expose whole-entry reads (7z/rar) and the
+//! internal copy/rename paths buffer under the mount's buffered-read cap
+//! and refuse larger entries with a typed limit error (audit H3/M-8).
+//! Writes, removals, renames and copies are journaled repacks (see
+//! [`crate::write`]); read-only formats refuse them all. Symlinks surface
+//! as metadata only and are never followed: opening one for reading or
+//! writing is unsupported.
 
 use std::collections::HashSet;
+use std::io::{self, Read};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use sovera_vfs::{
     BackendCaps, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath,
     WatchLevel,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::guard::{normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind};
@@ -69,7 +75,10 @@ impl ArchiveBackend {
         }
     }
 
-    /// Runs a repack on the blocking pool and installs the rebuilt index.
+    /// Runs a repack on the blocking pool. `repack` installs the rebuilt
+    /// index itself while holding the mount write lock, so there is no
+    /// window between swap and install for a concurrent writer to race
+    /// (audit H-5); installing again here would reopen it.
     async fn apply_repack(
         &self,
         upserts: Vec<WriteEntry>,
@@ -77,26 +86,35 @@ impl ArchiveBackend {
     ) -> Result<(), VfsError> {
         let mount = Arc::clone(&self.mount);
         let removals = removals.clone();
-        let index = tokio::task::spawn_blocking(move || repack(&mount, upserts, &removals))
+        tokio::task::spawn_blocking(move || repack(&mount, upserts, &removals))
             .await
             .map_err(|error| VfsError::Io(format!("repack task failed: {error}")))?
             .map_err(VfsError::from)?;
-        self.mount.replace_index(index);
         Ok(())
     }
 
-    /// Reads one indexed file entry fully, on the blocking pool.
-    async fn read_entry_bytes(&self, entry: &ArchiveEntry) -> Result<Vec<u8>, VfsError> {
+    /// Reads one indexed file entry fully, on the blocking pool, refusing
+    /// entries over `max_bytes` before buffering (the copy/rename paths
+    /// must materialise entries for the repack write API).
+    async fn read_entry_bytes(
+        &self,
+        entry: &ArchiveEntry,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.mount
+            .verify_source_unchanged()
+            .map_err(VfsError::from)?;
         let entry = entry.clone();
         let expected = entry.size;
         let inner_name = entry.inner.clone();
         let source = self.mount.source_path().to_path_buf();
         let format = self.mount.format();
-        let bytes =
-            tokio::task::spawn_blocking(move || driver_for(format).read_entry(&source, &entry))
-                .await
-                .map_err(|error| VfsError::Io(format!("read task failed: {error}")))?
-                .map_err(VfsError::from)?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            driver_for(format).read_entry(&source, &entry, max_bytes)
+        })
+        .await
+        .map_err(|error| VfsError::Io(format!("read task failed: {error}")))?
+        .map_err(VfsError::from)?;
         if bytes.len() as u64 != expected {
             return Err(VfsError::Io(format!(
                 "{inner_name}: entry size mismatch (indexed {expected}, read {})",
@@ -104,6 +122,113 @@ impl ArchiveBackend {
             )));
         }
         Ok(bytes)
+    }
+}
+
+/// AsyncRead over a blocking entry stream: a producer task reads
+/// 32 KiB chunks on the blocking pool and forwards them through a
+/// bounded channel (4 chunks), so streamed entries are never buffered
+/// whole in memory. Dropping the reader fails the producer's next send
+/// and ends it.
+struct EntryStreamReader {
+    receiver: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    position: usize,
+    errored: bool,
+}
+
+impl EntryStreamReader {
+    fn new(stream: Box<dyn Read + Send>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
+        tokio::spawn(async move {
+            let mut stream = stream;
+            loop {
+                let step = tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let item = match stream.read(&mut buf) {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some(Ok(buf))
+                        }
+                        Err(error) => Some(Err(error)),
+                    };
+                    (stream, item)
+                })
+                .await;
+                match step {
+                    Ok((_returned, None)) => {
+                        break;
+                    }
+                    Ok((returned, Some(Ok(chunk)))) => {
+                        stream = returned;
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break; // consumer dropped the reader
+                        }
+                    }
+                    Ok((_returned, Some(Err(error)))) => {
+                        let _ = tx.send(Err(error)).await;
+                        break;
+                    }
+                    Err(join_error) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("entry stream task failed: {join_error}"),
+                            )))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            receiver: rx,
+            current: Vec::new(),
+            position: 0,
+            errored: false,
+        }
+    }
+}
+
+impl AsyncRead for EntryStreamReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.position < self.current.len() {
+                let available = &self.current[self.position..];
+                let n = buf.remaining().min(available.len());
+                let copied: Vec<u8> = available[..n].to_vec();
+                buf.put_slice(&copied);
+                self.position += n;
+                if self.position >= self.current.len() {
+                    self.current.clear();
+                    self.position = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if self.errored {
+                return Poll::Ready(Ok(()));
+            }
+            match self.receiver.poll_recv(cx) {
+                Poll::Ready(Some(Ok(chunk))) if !chunk.is_empty() => {
+                    self.current = chunk;
+                    self.position = 0;
+                }
+                // The producer never sends empty chunks; if one arrives,
+                // poll again (which may register the waker and pend).
+                Poll::Ready(Some(Ok(_))) => continue,
+                Poll::Ready(Some(Err(error))) => {
+                    self.errored = true;
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -199,10 +324,19 @@ impl VfsBackend for ArchiveBackend {
         }
         let mut upserts = Vec::new();
         if recursive {
-            // Materialise every missing ancestor as an explicit dir entry.
+            // Materialise every missing ancestor as an explicit dir entry,
+            // refusing to replace a file ancestor with a directory
+            // (audit M-3: the walk must stop at a non-directory entry).
             let mut chain: Vec<String> = Vec::new();
             let mut current = parent.clone();
             while !current.is_empty() && !index.is_dir_path(&current) {
+                if let Some(ancestor) = index.lookup(&current)
+                    && ancestor.kind != ArchiveEntryKind::Dir
+                {
+                    return Err(VfsError::Io(format!(
+                        "{path}: ancestor {current} is not a directory"
+                    )));
+                }
                 chain.push(current.clone());
                 current = parent_of(&current);
             }
@@ -267,7 +401,26 @@ impl VfsBackend for ArchiveBackend {
         if affected.is_empty() && !index.is_dir_path(&from_inner) {
             return Err(VfsError::NotFound(from.to_string()));
         }
-        let mut removals = HashSet::new();
+        // The destination must not end up as both a file and a directory
+        // prefix (audit M-2): file<->directory renames are refused, and
+        // a same-kind destination subtree is cleared by the repack.
+        let source_is_dir = index.is_dir_path(&from_inner)
+            && !matches!(
+                index.lookup(&from_inner).map(|e| e.kind),
+                Some(ArchiveEntryKind::File)
+            );
+        let dest_is_dir = index.is_dir_path(&to_inner);
+        let dest_is_file = matches!(
+            index.lookup(&to_inner).map(|e| e.kind),
+            Some(ArchiveEntryKind::File)
+        );
+        if source_is_dir && dest_is_file {
+            return Err(VfsError::Io(format!("{to}: destination is a file")));
+        }
+        if !source_is_dir && dest_is_dir {
+            return Err(VfsError::Io(format!("{to}: is a directory")));
+        }
+        let mut removals = subtree_names(&index, &to_inner);
         let mut upserts = Vec::new();
         for entry in &affected {
             removals.insert(entry.inner.clone());
@@ -280,7 +433,9 @@ impl VfsBackend for ArchiveBackend {
                     is_dir: true,
                 }),
                 _ => {
-                    let data = self.read_entry_bytes(entry).await?;
+                    let data = self
+                        .read_entry_bytes(entry, self.mount.limits().max_buffered_entry_bytes)
+                        .await?;
                     upserts.push(WriteEntry {
                         name: new_name,
                         data,
@@ -315,7 +470,10 @@ impl VfsBackend for ArchiveBackend {
         }
 
         let existing = index.lookup(&to_inner).cloned();
-        if index.is_dir_path(&to_inner) && existing.is_none() {
+        // Any directory destination (explicit or synthesised, with or
+        // without children) is refused: copying a file onto it must not
+        // leave a file and a directory coexisting at one path (audit M-2).
+        if index.is_dir_path(&to_inner) {
             return Err(VfsError::Io(format!("{to}: is a directory")));
         }
         let target_inner = match (existing, policy) {
@@ -341,7 +499,24 @@ impl VfsBackend for ArchiveBackend {
             }
         };
 
-        let data = self.read_entry_bytes(&source).await?;
+        // Refuse a copy that would breach the total cap before reading
+        // or repacking anything.
+        let replaced_size = index
+            .lookup(&target_inner)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        let projected_total = index
+            .total_uncompressed()
+            .saturating_sub(replaced_size)
+            .saturating_add(source.size);
+        self.mount
+            .limits()
+            .check_total_uncompressed(projected_total)
+            .map_err(VfsError::from)?;
+        let removals = subtree_names(&index, &target_inner);
+        let data = self
+            .read_entry_bytes(&source, self.mount.limits().max_buffered_entry_bytes)
+            .await?;
         let copied = data.len() as u64;
         self.apply_repack(
             vec![WriteEntry {
@@ -349,7 +524,7 @@ impl VfsBackend for ArchiveBackend {
                 data,
                 is_dir: false,
             }],
-            &HashSet::new(),
+            &removals,
         )
         .await?;
         Ok(copied)
@@ -375,7 +550,33 @@ impl VfsBackend for ArchiveBackend {
                 )));
             }
         }
-        let bytes = self.read_entry_bytes(entry).await?;
+        let limits = self.mount.limits().clone();
+        limits
+            .check_entry_size(entry.size)
+            .map_err(VfsError::from)?;
+        self.mount
+            .verify_source_unchanged()
+            .map_err(VfsError::from)?;
+        let format = self.mount.format();
+        if driver_for(format).supports_streaming_read() {
+            // Stream: a blocking producer thread feeds 32 KiB chunks
+            // through the driver channel reader; the async producer
+            // task forwards them over a bounded channel. The whole
+            // entry is never buffered (audit H3).
+            let entry = entry.clone();
+            let source = self.mount.source_path().to_path_buf();
+            let stream =
+                tokio::task::spawn_blocking(move || driver_for(format).open_entry_read(&source, &entry))
+                    .await
+                    .map_err(|error| VfsError::Io(format!("open task failed: {error}")))?
+                    .map_err(VfsError::from)?;
+            return Ok(Box::new(EntryStreamReader::new(stream)));
+        }
+        // The driver only exposes whole-entry reads (7z/rar): buffer
+        // under the buffered cap, refused before buffering past it.
+        let bytes = self
+            .read_entry_bytes(entry, limits.max_buffered_entry_bytes)
+            .await?;
         // std::io::Cursor<Vec<u8>> implements tokio's AsyncRead under the
         // workspace tokio `io-util` feature.
         Ok(Box::new(std::io::Cursor::new(bytes)))

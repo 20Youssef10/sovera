@@ -26,12 +26,24 @@
 //! Every entry read is counted through [`guard::CountingReader`] and must
 //! produce exactly the indexed size. Mounts refuse unsafe entry names
 //! (absolute, `..`, drive letters, NUL, backslash traversal), more than
-//! [`guard::Limits::max_entries`] entries, and decompression bombs
-//! (uncompressed > 100x compressed *and* > 1 GiB).
+//! [`guard::Limits::max_entries`] entries, an entry claiming more than
+//! [`guard::Limits::max_entry_bytes`], a total uncompressed size over
+//! [`guard::Limits::max_total_uncompressed_bytes`], and — above
+//! [`guard::Limits::bomb_min_bytes`] uncompressed — a total over
+//! [`guard::Limits::max_ratio`]x the compressed size. Those thresholds
+//! are independent: any one breach refuses the mount (audit H3).
 //!
-//! Reading an entry buffers it fully in memory before handing back a cursor;
-//! that is the deliberate M5 tradeoff (no streaming pipe out of the blocking
-//! pool) and is documented on [`ArchiveBackend`].
+//! `open_read` streams entries where the driver can produce a blocking
+//! byte stream (zip, tar, iso) through a bounded producer channel; it
+//! never buffers the whole entry. Drivers whose libraries only expose a
+//! whole-entry read (7z, RAR) and the internal copy/rename/repack paths,
+//! whose write API takes whole entries, buffer instead — capped at
+//! [`guard::Limits::max_buffered_entry_bytes`] (or the per-entry cap for
+//! repack) with the limit enforced during accumulation and refused
+//! before any allocation sized by the header. Duplicate entry names
+//! resolve last-wins in the index, and every reader reads the winning
+//! occurrence by its recorded locator (zip/7z/rar index, tar header
+//! offset, iso extent offset), never the first name match.
 
 #![forbid(unsafe_code)]
 
@@ -51,8 +63,9 @@ pub use guard::Limits;
 pub use index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 pub use mount::{ArchiveMount, ArchiveRegistry};
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 
 use sha2::{Digest, Sha256};
 use sovera_vfs::VfsError;
@@ -190,7 +203,48 @@ pub(crate) trait FormatDriver: Send + Sync {
 
     /// Reads one indexed file entry fully into memory, counted against the
     /// indexed size so a size mismatch is an error.
-    fn read_entry(&self, source: &Path, entry: &IndexEntryView) -> Result<Vec<u8>, ArchiveError>;
+    ///
+    /// `max_bytes` bounds the accumulation: an entry whose indexed size
+    /// exceeds it is refused with [`ArchiveError::BombLimit`] before any
+    /// bytes are read (drivers must not allocate from the header-claimed
+    /// size), and a decoder producing more than the indexed size is an
+    /// error. The entry read is the occurrence recorded in the index
+    /// (identified by [`IndexEntryView::offset`]), which for duplicate
+    /// names is the last occurrence.
+    fn read_entry(
+        &self,
+        source: &Path,
+        entry: &IndexEntryView,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ArchiveError>;
+
+    /// Opens a blocking streaming reader over one indexed entry's
+    /// *uncompressed* bytes, counted against the indexed size.
+    ///
+    /// The default serves entries whose driver library exposes only a
+    /// whole-entry read (7z, RAR): it buffers via
+    /// [`FormatDriver::read_entry`] capped at the indexed size and
+    /// returns a cursor. Such drivers must report
+    /// [`FormatDriver::supports_streaming_read`] as `false` so callers
+    /// apply the buffered-read cap instead of treating the cursor as a
+    /// stream. Streaming drivers (zip, tar, iso) override this and
+    /// produce bytes chunk by chunk. The returned reader must error
+    /// (not silently end) when the produced total differs from the
+    /// indexed size.
+    fn open_entry_read(
+        &self,
+        source: &Path,
+        entry: &IndexEntryView,
+    ) -> Result<Box<dyn Read + Send>, ArchiveError> {
+        let bytes = self.read_entry(source, entry, entry.size)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
+
+    /// Whether [`FormatDriver::open_entry_read`] truly streams instead
+    /// of buffering the whole entry.
+    fn supports_streaming_read(&self) -> bool {
+        false
+    }
 
     /// Writes a complete new archive to `dest` from `entries`.
     ///
@@ -234,16 +288,93 @@ pub(crate) fn oid_from_bytes(bytes: &[u8]) -> String {
     oid
 }
 
-/// Reads `reader` to the end, capped at exactly `expected` bytes.
+/// Reads `reader` to the end, capped at exactly `expected` bytes and at
+/// most `max_bytes` accumulated bytes.
 ///
-/// Any shortfall or surplus is an error (ADR-0017 D3: every read counted via
-/// [`CountingReader`], size mismatch = error).
-pub(crate) fn read_capped(reader: impl Read, expected: u64) -> Result<Vec<u8>, ArchiveError> {
+/// The `max_bytes` refusal happens *before* anything is read or
+/// allocated from the (attacker-controlled) `expected` size, and the
+/// accumulation itself is chunk-bounded through [`CountingReader`], so
+/// an over-producing decoder can never grow the buffer past `max_bytes`
+/// (audit H3/M-8). Any shortfall or surplus against `expected` is an
+/// error (ADR-0017 D3: size mismatch = error).
+pub(crate) fn read_capped_limited(
+    reader: impl Read,
+    expected: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArchiveError> {
+    if expected > max_bytes {
+        return Err(ArchiveError::BombLimit(format!(
+            "entry of {expected} bytes exceeds the buffered-read limit of {max_bytes} bytes"
+        )));
+    }
     let mut counting = CountingReader::new(reader, expected);
     let mut bytes = Vec::new();
-    counting.read_to_end(&mut bytes)?;
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        // CountingReader caps production at `expected` (<= max_bytes),
+        // so this accumulation is bounded by max_bytes throughout.
+        let n = counting.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
     counting.finish()?;
     Ok(bytes)
+}
+
+/// A blocking [`Read`] fed by a producer thread over a bounded channel.
+///
+/// Drivers whose entry streams borrow their archive (zip `ZipFile`, tar
+/// `Entry`) cannot hand back an owned reader directly; instead a
+/// producer thread owns the archive and stream together, sends chunks
+/// of at most 32 KiB over a bounded channel, and this reader serves
+/// them. Dropping the reader ends the producer at its next send. An
+/// error item from the producer surfaces as this reader's `Err`.
+pub(crate) struct ChannelReader {
+    receiver: Receiver<io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    position: usize,
+}
+
+impl ChannelReader {
+    /// Builds a reader over `receiver` (chunks are served in order).
+    pub(crate) fn new(receiver: Receiver<io::Result<Vec<u8>>>) -> Self {
+        Self {
+            receiver,
+            current: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// The bounded channel pair for a producer thread (capacity 4
+    /// chunks, so the producer is at most ~128 KiB ahead of the reader).
+    pub(crate) fn channel() -> (
+        std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>,
+        Receiver<io::Result<Vec<u8>>>,
+    ) {
+        std::sync::mpsc::sync_channel(4)
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.position >= self.current.len() {
+            match self.receiver.recv() {
+                Ok(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.position = 0;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(0),
+            }
+        }
+        let available = &self.current[self.position..];
+        let n = buf.len().min(available.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.position += n;
+        Ok(n)
+    }
 }
 
 /// Days-from-civil (Howard Hinnant's algorithm) converted to Unix seconds.
@@ -275,7 +406,7 @@ pub(crate) fn civil_to_unix(
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchiveFormat, civil_to_unix, oid_from_bytes};
+    use super::{ArchiveError, ArchiveFormat, civil_to_unix, oid_from_bytes, read_capped_limited};
 
     #[test]
     fn oid_is_32_lowercase_hex_chars() {
@@ -293,6 +424,30 @@ mod tests {
         assert_eq!(civil_to_unix(1970, 1, 1, 0, 0, 0), 0);
         assert_eq!(civil_to_unix(1980, 1, 1, 0, 0, 0), 315_532_800);
         assert_eq!(civil_to_unix(2024, 1, 1, 12, 30, 15), 1_704_112_215);
+    }
+
+    #[test]
+    fn capped_read_refuses_before_buffering_past_the_limit() {
+        // Indexed size over the buffered limit: refused up front.
+        assert!(matches!(
+            read_capped_limited(&b"hello"[..], 5, 4),
+            Err(ArchiveError::BombLimit(_))
+        ));
+        // At the limit: served exactly.
+        assert_eq!(
+            read_capped_limited(&b"hello"[..], 5, 5).expect("at limit"),
+            b"hello"
+        );
+        // Over-producing decoder: counted mismatch, not a silent grow.
+        assert!(matches!(
+            read_capped_limited(&b"hello!"[..], 5, 64),
+            Err(ArchiveError::Io(_))
+        ));
+        // Short decoder: counted mismatch.
+        assert!(matches!(
+            read_capped_limited(&b"hi"[..], 5, 64),
+            Err(ArchiveError::Io(_))
+        ));
     }
 
     #[test]

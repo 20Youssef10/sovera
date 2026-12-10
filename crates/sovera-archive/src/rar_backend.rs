@@ -67,13 +67,21 @@ mod imp {
                 }
                 let raw_name = header.filename.to_string_lossy().replace('\\', "/");
                 validate_entry_name(&raw_name)?;
+                let inner = normalize_entry_name(&raw_name);
+                if inner.is_empty() {
+                    index
+                        .warnings
+                        .push(format!("skipped rar entry with empty name {raw_name:?}"));
+                    continue;
+                }
+                limits.check_entry_size(header.unpacked_size)?;
                 let kind = if header.is_directory() {
                     ArchiveEntryKind::Dir
                 } else {
                     ArchiveEntryKind::File
                 };
                 index.insert(ArchiveEntry {
-                    inner: normalize_entry_name(&raw_name),
+                    inner,
                     kind,
                     size: header.unpacked_size,
                     modified: dos_to_unix(header.file_time),
@@ -85,21 +93,58 @@ mod imp {
             Ok(index)
         }
 
-        fn read_entry(&self, source: &Path, entry: &ArchiveEntry) -> Result<Vec<u8>, ArchiveError> {
+        fn read_entry(
+            &self,
+            source: &Path,
+            entry: &ArchiveEntry,
+            max_bytes: u64,
+        ) -> Result<Vec<u8>, ArchiveError> {
+            // Refuse before the (whole-entry allocating) unrar read.
+            if entry.size > max_bytes {
+                return Err(ArchiveError::BombLimit(format!(
+                    "entry of {} bytes exceeds the buffered-read limit of {max_bytes} bytes",
+                    entry.size
+                )));
+            }
             let mut archive = unrar::Archive::new(source)
                 .open_for_processing()
                 .map_err(map_error)?;
+            // Read by recorded position (the listing index), so duplicate
+            // names read the last, index-winning occurrence (audit H-4).
+            let mut position: u64 = 0;
             loop {
                 let Some(current) = archive.read_header().map_err(map_error)? else {
                     return Err(ArchiveError::NotFound(entry.inner.clone()));
                 };
-                let raw_name = current
-                    .entry()
-                    .filename
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if normalize_entry_name(&raw_name) == entry.inner && !current.entry().is_directory()
-                {
+                let is_target = position == entry.offset;
+                position += 1;
+                if is_target {
+                    if current.entry().is_directory() {
+                        return Err(ArchiveError::Io(format!(
+                            "indexed rar entry '{}' at position {} is a directory",
+                            entry.inner, entry.offset
+                        )));
+                    }
+                    let raw_name = current
+                        .entry()
+                        .filename
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if normalize_entry_name(&raw_name) != entry.inner {
+                        return Err(ArchiveError::Io(format!(
+                            "indexed rar entry '{}' at position {} now names {raw_name:?} \
+                             (archive changed on disk?)",
+                            entry.inner, entry.offset
+                        )));
+                    }
+                    if current.entry().unpacked_size != entry.size {
+                        return Err(ArchiveError::Io(format!(
+                            "entry size mismatch: index promised {} bytes, \
+                             header claims {} bytes",
+                            entry.size,
+                            current.entry().unpacked_size
+                        )));
+                    }
                     let (data, _rest) = current.read().map_err(map_error)?;
                     if data.len() as u64 != entry.size {
                         return Err(ArchiveError::Io(format!(
@@ -143,6 +188,7 @@ mod stub {
             &self,
             _source: &Path,
             _entry: &ArchiveEntry,
+            _max_bytes: u64,
         ) -> Result<Vec<u8>, ArchiveError> {
             Err(ArchiveError::UnsupportedFormat(MESSAGE.to_owned()))
         }
@@ -162,6 +208,11 @@ mod tests {
     // builder with a `rar a` CLI-produced sample.rar fixture.
     #[cfg(feature = "rar")]
     fn build_rar4_store(name: &str, data: &[u8]) -> Vec<u8> {
+        build_rar4_store_multi(&[(name, data)])
+    }
+
+    #[cfg(feature = "rar")]
+    fn build_rar4_store_multi(entries: &[(&str, &[u8])]) -> Vec<u8> {
         fn crc32(bytes: &[u8]) -> u32 {
             let mut table = [0u32; 256];
             for (i, slot) in table.iter_mut().enumerate() {
@@ -203,25 +254,27 @@ mod tests {
         // MAIN_HEAD (0x73), HEAD_SIZE=13: 6 reserved body bytes
         // (RESERVED1 u16 + RESERVED2 u32, both zero).
         bytes.extend(block(0x73, 0x0000, &[0u8; 6]));
-        // FILE_HEAD (0x74), HEAD_FLAGS=0x0000, HEAD_SIZE = 7 + 25 + name_len:
-        // PACK_SIZE(4), UNP_SIZE(4), HOST_OS(1)=2 (Unix), FILE_CRC(4),
-        // FTIME(4)=0, UNP_VER(1)=0x1D, METHOD(1)=0x30 (store),
-        // NAME_SIZE(2), ATTR(4)=0, filename bytes (no NUL terminator).
-        let mut body: Vec<u8> = Vec::new();
-        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        body.push(2);
-        body.extend_from_slice(&crc32(data).to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.push(0x1D);
-        body.push(0x30);
-        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(name.as_bytes());
-        debug_assert_eq!(body.len(), 25 + name.len());
-        bytes.extend(block(0x74, 0x0000, &body));
-        // Stored payload follows the file header immediately.
-        bytes.extend_from_slice(data);
+        for (name, data) in entries {
+            // FILE_HEAD (0x74), HEAD_FLAGS=0x0000, HEAD_SIZE = 7 + 25 + name_len:
+            // PACK_SIZE(4), UNP_SIZE(4), HOST_OS(1)=2 (Unix), FILE_CRC(4),
+            // FTIME(4)=0, UNP_VER(1)=0x1D, METHOD(1)=0x30 (store),
+            // NAME_SIZE(2), ATTR(4)=0, filename bytes (no NUL terminator).
+            let mut body: Vec<u8> = Vec::new();
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.push(2);
+            body.extend_from_slice(&crc32(data).to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.push(0x1D);
+            body.push(0x30);
+            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            debug_assert_eq!(body.len(), 25 + name.len());
+            bytes.extend(block(0x74, 0x0000, &body));
+            // Stored payload follows the file header immediately.
+            bytes.extend_from_slice(data);
+        }
         // END_ARCH_HEAD (0x7B), HEAD_SIZE=7, empty body.
         bytes.extend(block(0x7B, 0x0000, &[]));
         bytes
@@ -230,9 +283,9 @@ mod tests {
     #[cfg(feature = "rar")]
     #[test]
     fn rar_driver_lists_and_reads_hand_built_store_archive() {
-        use crate::FormatDriver;
         use crate::guard::Limits;
         use crate::rar_backend::RarDriver;
+        use crate::FormatDriver;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sample.rar");
@@ -244,17 +297,51 @@ mod tests {
             .expect("index rar");
         let entry = index.lookup("hello.txt").expect("hello entry");
         assert_eq!(entry.size, 10);
-        let data = RarDriver.read_entry(&path, entry).expect("read rar entry");
+        let data = RarDriver
+            .read_entry(&path, entry, Limits::default().max_entry_bytes)
+            .expect("read rar entry");
         assert_eq!(data, b"hello rar\n");
+        // Buffered cap refuses before UnRAR allocates the entry.
+        assert!(matches!(
+            RarDriver.read_entry(&path, entry, 3),
+            Err(crate::ArchiveError::BombLimit(_))
+        ));
+    }
+
+    #[cfg(feature = "rar")]
+    #[test]
+    fn rar_duplicate_names_read_the_last_occurrence() {
+        use crate::guard::Limits;
+        use crate::rar_backend::RarDriver;
+        use crate::FormatDriver;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dup.rar");
+        std::fs::write(
+            &path,
+            build_rar4_store_multi(&[("a.txt", b"first"), ("a.txt", b"second-longer")]),
+        )
+        .expect("write rar fixture");
+        let index = RarDriver
+            .index(&path, &Limits::default())
+            .expect("index rar");
+        assert_eq!(index.entries.len(), 1);
+        let entry = index.lookup("a.txt").expect("a entry");
+        assert_eq!(
+            RarDriver
+                .read_entry(&path, entry, Limits::default().max_entry_bytes)
+                .expect("read last"),
+            b"second-longer"
+        );
     }
 
     #[test]
     fn rar_stub_refuses_without_the_feature() {
         #[cfg(not(feature = "rar"))]
         {
-            use crate::FormatDriver;
             use crate::guard::Limits;
             use crate::rar_backend::RarDriver;
+            use crate::FormatDriver;
 
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("sample.rar");

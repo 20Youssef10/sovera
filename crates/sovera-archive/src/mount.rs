@@ -19,9 +19,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::SystemTime;
 
 use tokio::task;
 
@@ -33,6 +35,24 @@ use crate::{ArchiveBackend, ArchiveError, ArchiveFormat, driver_for, oid_from_by
 /// 1; mounting inside a depth-3 mount is refused.
 pub const MAX_DEPTH: u32 = 3;
 
+/// Per-process counter making each nested materialisation directory
+/// unique (`<oid>-<pid>-<n>`), so a stale temp file from an earlier
+/// process never blocks a fresh mount.
+static NESTED_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `(length, modified)` of a mount's source file when its index was
+/// built; compared on later reads/repacks so an externally replaced
+/// archive fails loudly instead of serving wrong-entry reads from a
+/// stale index (audit M-29).
+type SourceStamp = (u64, Option<SystemTime>);
+
+/// Snapshot stamp for `path`, if it can be stat'ed.
+fn stamp_for(path: &Path) -> Option<SourceStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.len(), metadata.modified().ok()))
+}
+
 /// One mounted archive: its index, source location and warning log.
 pub struct ArchiveMount {
     oid: String,
@@ -42,6 +62,14 @@ pub struct ArchiveMount {
     warnings: Vec<String>,
     depth: u32,
     limits: Limits,
+    /// Stamp of the source as indexed; refreshed by `replace_index`,
+    /// invalidated when a post-swap reindex fails (index then describes
+    /// no known file and reads must fail until remount).
+    source_stamp: Mutex<Option<SourceStamp>>,
+    /// Serialises repacks of this mount (snapshot to index install), so
+    /// concurrent writers cannot lose updates or install an index
+    /// describing the wrong archive (audit H-5).
+    write_lock: Mutex<()>,
 }
 
 impl ArchiveMount {
@@ -85,12 +113,56 @@ impl ArchiveMount {
             .clone()
     }
 
-    /// Replaces the index after a successful repack.
+    /// Replaces the index after a successful repack and refreshes the
+    /// source stamp to the file the new index was built from.
     pub(crate) fn replace_index(&self, index: ArchiveIndex) {
         *self
             .index
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = index;
+        *self
+            .source_stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stamp_for(&self.source_path);
+    }
+
+    /// Acquires this mount's write lock (held across a whole repack:
+    /// snapshot, swap and index install).
+    pub(crate) fn lock_writes(&self) -> MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Fails if the source file no longer matches the stamp taken when
+    /// the current index was built (externally replaced or modified, or
+    /// a post-swap reindex failed and the stamp was invalidated).
+    pub(crate) fn verify_source_unchanged(&self) -> Result<(), ArchiveError> {
+        let recorded = *self
+            .source_stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match recorded {
+            Some(recorded) if stamp_for(&self.source_path) == Some(recorded) => Ok(()),
+            Some(_) => Err(ArchiveError::Io(format!(
+                "archive source {} changed on disk since mount; remount required",
+                self.source_path.display()
+            ))),
+            None => Err(ArchiveError::Io(format!(
+                "archive source {} has no valid mount stamp; remount required",
+                self.source_path.display()
+            ))),
+        }
+    }
+
+    /// Invalidates the source stamp (used when a repack swapped the
+    /// source file but reindexing it failed, so the mounted index
+    /// describes no current file).
+    pub(crate) fn invalidate_source_stamp(&self) {
+        *self
+            .source_stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// The guard limits this mount was indexed under.
@@ -160,6 +232,7 @@ impl ArchiveRegistry {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let oid = oid_from_bytes(canonical.as_os_str().as_encoded_bytes());
         if let Some(existing) = self.resolve(&oid) {
+            existing.verify_source_unchanged()?;
             return Ok(existing);
         }
 
@@ -192,6 +265,7 @@ impl ArchiveRegistry {
         oid_bytes.extend_from_slice(inner.as_bytes());
         let oid = oid_from_bytes(&oid_bytes);
         if let Some(existing) = self.resolve(&oid) {
+            existing.verify_source_unchanged()?;
             return Ok(existing);
         }
 
@@ -205,24 +279,55 @@ impl ArchiveRegistry {
                 "nested mount entry {inner} is not a file"
             )));
         }
+        parent.verify_source_unchanged()?;
         let parent_source = parent.source_path().to_path_buf();
         let format = parent.format();
-        let bytes =
-            task::spawn_blocking(move || driver_for(format).read_entry(&parent_source, &entry))
-                .await
-                .map_err(join_error)??;
+        // Materialisation buffers the entry, so the buffered-read cap
+        // applies; larger nested archives are refused, not buffered.
+        let max_bytes = parent.limits().max_buffered_entry_bytes;
+        let bytes = task::spawn_blocking(move || {
+            driver_for(format).read_entry(&parent_source, &entry, max_bytes)
+        })
+        .await
+        .map_err(join_error)??;
 
+        let unique_dir = format!(
+            "{oid}-{}-{}",
+            std::process::id(),
+            NESTED_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let dir = std::env::temp_dir()
             .join("sovera-archive-nested")
-            .join(&oid);
+            .join(unique_dir);
         std::fs::create_dir_all(&dir)?;
+        // Refuse a pre-planted symlinked temp directory escaping the
+        // temp root, and create the file with create_new (0600 on Unix)
+        // instead of writing through a predictable path (audit H-10/M7).
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let canonical_dir = std::fs::canonicalize(&dir)?;
+        if !canonical_dir.starts_with(&canonical_temp) {
+            return Err(ArchiveError::Io(format!(
+                "nested archive temp directory {} escapes the temp root",
+                dir.display()
+            )));
+        }
         let file_name = inner
             .rsplit('/')
             .next()
             .filter(|name| !name.is_empty())
             .unwrap_or("archive.bin");
         let source_path = dir.join(file_name);
-        std::fs::write(&source_path, &bytes)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp_file = options.open(&source_path)?;
+        temp_file.write_all(&bytes)?;
+        drop(temp_file);
 
         let format = detect_format(&source_path)?;
         let limits = parent.limits().clone();
@@ -274,8 +379,10 @@ async fn index_blocking(
     .map_err(join_error)?
 }
 
-/// Mount-time limit enforcement: entry count and the bomb rule against the
-/// compressed source size.
+/// Mount-time limit enforcement: entry count and the separate bomb
+/// thresholds (absolute total cap, then ratio above its floor) against
+/// the compressed source size. Per-entry sizes were already refused
+/// during indexing, before any entry bytes are read.
 fn enforce_limits(
     source: &Path,
     index: &ArchiveIndex,
@@ -305,6 +412,7 @@ fn checked_mount(
     }
     let warnings = index.warnings.clone();
     let mount = Arc::new(ArchiveMount {
+        source_stamp: Mutex::new(stamp_for(&source_path)),
         oid,
         source_path,
         format,
@@ -312,6 +420,7 @@ fn checked_mount(
         warnings,
         depth,
         limits,
+        write_lock: Mutex::new(()),
     });
     Ok(registry.register(mount))
 }
@@ -328,17 +437,26 @@ pub(crate) fn index_archive(
     Ok(index)
 }
 
-/// Deletes `*.sovera-tmp-*` journal leftovers beside `source`.
+/// Deletes this source's own `*.sovera-tmp-*` journal leftovers beside
+/// `source`: only names starting with `<file name>.sovera-tmp-` (the
+/// journal naming scheme in [`crate::write`]) are removed, never an
+/// unrelated user file that merely mentions the marker (audit H-9).
 fn clean_orphan_temps(source: &Path) {
     let Some(parent) = source.parent() else {
         return;
     };
+    let Some(stem) = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!("{stem}.sovera-tmp-");
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().contains(".sovera-tmp-") {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -543,5 +661,37 @@ mod tests {
         assert_eq!(m3.depth(), 3);
         let too_deep = registry.mount_nested(m3.oid(), "l4.zip").await;
         assert!(matches!(too_deep, Err(crate::ArchiveError::DepthExceeded)));
+    }
+
+    #[test]
+    fn enforce_limits_refuses_total_over_the_absolute_cap() {
+        use super::enforce_limits;
+        use crate::guard::Limits;
+        use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("claims.zip");
+        std::fs::write(&path, b"x").expect("write placeholder");
+        let mut index = ArchiveIndex::new();
+        index.insert(ArchiveEntry {
+            inner: "a.bin".to_owned(),
+            kind: ArchiveEntryKind::File,
+            size: 100,
+            modified: None,
+            codec: "test".to_owned(),
+            offset: 0,
+            read_only: false,
+        });
+        // Ratio is 100x over a 1-byte file — over the ratio threshold —
+        // and the tightened total cap refuses it independently anyway.
+        let tight_total = Limits {
+            max_total_uncompressed_bytes: 50,
+            bomb_min_bytes: 0,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            enforce_limits(&path, &index, &tight_total),
+            Err(crate::ArchiveError::BombLimit(_))
+        ));
     }
 }

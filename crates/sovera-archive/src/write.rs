@@ -190,11 +190,20 @@ fn remove_file_retries(path: &Path) {
 }
 
 /// Rebuilds the mount's archive with `upserts` applied and `removals`
-/// excluded, returning the rebuilt index for the caller to install.
+/// excluded, installing the rebuilt index itself before returning it.
 ///
-/// Untouched file entries are copied through the format driver (recompressed
-/// in the driver's default codec). Upserted names replace same-named
-/// originals. Runs synchronously; async callers use `spawn_blocking`.
+/// The mount write lock is held across snapshot, swap and index install
+/// so concurrent repacks cannot lose updates or install an index
+/// describing the wrong archive (audit H-5), and the source stamp is
+/// verified first so an externally replaced archive fails loudly
+/// (audit M-29). If reindexing fails after the swap, the stamp is
+/// invalidated: the write has committed on disk, but subsequent reads
+/// fail until remount instead of serving the stale index (audit M-5).
+///
+/// Untouched file entries are copied through the format driver
+/// (recompressed in the driver's default codec), each read bounded by
+/// the per-entry cap. Upserted names replace same-named originals. Runs
+/// synchronously; async callers use `spawn_blocking`.
 pub(crate) fn repack(
     mount: &ArchiveMount,
     upserts: Vec<WriteEntry>,
@@ -206,18 +215,30 @@ pub(crate) fn repack(
             mount.format().as_str()
         )));
     }
+    // Held until return: serialises snapshot -> swap -> reindex ->
+    // install against other repacks of this mount.
+    let _write_guard = mount.lock_writes();
+    mount.verify_source_unchanged()?;
     let source = mount.source_path().to_path_buf();
     let dest = temp_archive_path(&source, mount.oid());
 
     // Free-space probe first (ADR-0017 risks): creating the journal file
     // fails fast with NoSpace instead of after copying everything.
-    match std::fs::File::create(&dest) {
+    // create_new refuses a pre-planted symlink at the predictable temp
+    // name; the probe is then removed so the driver's own create_new
+    // output create is the exclusive one (audit M-4).
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+    {
         Ok(probe) => drop(probe),
         Err(error) if error.kind() == io::ErrorKind::StorageFull => {
             return Err(ArchiveError::NoSpace);
         }
         Err(error) => return Err(io_context("create repack temp", &dest, error)),
     }
+    let _ = std::fs::remove_file(&dest);
 
     let driver = driver_for(mount.format());
     let upsert_names: HashSet<&str> = upserts.iter().map(|e| e.name.as_str()).collect();
@@ -236,13 +257,15 @@ pub(crate) fn repack(
                 // Each read_entry opens and drops its own source handle(s)
                 // before returning, so no source reader is alive when the
                 // swap runs below.
-                let data = driver.read_entry(&source, &entry).map_err(|error| {
-                    with_context(
-                        &format!("read entry `{}` from", entry.inner),
-                        &source,
-                        error,
-                    )
-                })?;
+                let data = driver
+                    .read_entry(&source, &entry, mount.limits().max_entry_bytes)
+                    .map_err(|error| {
+                        with_context(
+                            &format!("read entry `{}` from", entry.inner),
+                            &source,
+                            error,
+                        )
+                    })?;
                 entries.push(WriteEntry {
                     name: entry.inner,
                     data,
@@ -280,8 +303,16 @@ pub(crate) fn repack(
         fsync_dir(parent);
     }
 
-    index_archive(&source, mount.format(), mount.limits())
-        .map_err(|error| with_context("index rewritten archive", &source, error))
+    match index_archive(&source, mount.format(), mount.limits()) {
+        Ok(index) => {
+            mount.replace_index(index.clone());
+            Ok(index)
+        }
+        Err(error) => {
+            mount.invalidate_source_stamp();
+            Err(with_context("index rewritten archive", &source, error))
+        }
+    }
 }
 
 /// The async writer behind `VfsBackend::open_write` for archive mounts.
@@ -309,6 +340,33 @@ pub(crate) struct PendingWrite {
     committed: bool,
 }
 
+/// Reads a journal temp file, refusing to accumulate more than
+/// `max_bytes` (the caller derives the budget from the per-entry and
+/// total caps before the file is read).
+fn read_journal_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| io_context("read journal temp", path, error))?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|error| io_context("read journal temp", path, error))?;
+        if n == 0 {
+            break;
+        }
+        if data.len() as u64 + n as u64 > max_bytes {
+            return Err(ArchiveError::BombLimit(format!(
+                "written entry in {} exceeds the limit of {max_bytes} bytes",
+                path.display()
+            )));
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    Ok(data)
+}
+
 impl PendingWrite {
     /// Creates the journal temp file for a new entry write.
     ///
@@ -319,7 +377,10 @@ impl PendingWrite {
         inner_name: String,
     ) -> Result<Self, ArchiveError> {
         let temp_path = temp_archive_path(mount.source_path(), mount.oid());
-        let file = std::fs::File::create(&temp_path)
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
             .map_err(|error| io_context("create journal temp", &temp_path, error))?;
         Ok(Self {
             file: Some(file),
@@ -339,9 +400,22 @@ impl PendingWrite {
                 .map_err(|error| io_context("sync journal temp", &self.temp_path, error))?;
             drop(file);
         }
-        let data = std::fs::read(&self.temp_path)
-            .map_err(|error| io_context("read journal temp", &self.temp_path, error))?;
-        let index = repack(
+        // Budget the journal read from the mount caps before reading:
+        // the new entry must fit the per-entry cap and keep the archive
+        // total under its cap (net of any entry it replaces).
+        let limits = self.mount.limits().clone();
+        let snapshot = self.mount.snapshot();
+        let replaced = snapshot
+            .lookup(&self.inner_name)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        let budget = limits
+            .max_total_uncompressed_bytes
+            .saturating_sub(snapshot.total_uncompressed().saturating_sub(replaced))
+            .min(limits.max_entry_bytes);
+        let data = read_journal_capped(&self.temp_path, budget)?;
+        // repack installs the rebuilt index under the write lock.
+        repack(
             &self.mount,
             vec![WriteEntry {
                 name: self.inner_name.clone(),
@@ -350,7 +424,6 @@ impl PendingWrite {
             }],
             &HashSet::new(),
         )?;
-        self.mount.replace_index(index);
         let _ = std::fs::remove_file(&self.temp_path);
         Ok(())
     }
@@ -391,11 +464,16 @@ impl AsyncWrite for PendingWrite {
         {
             return Poll::Ready(Err(error));
         }
-        this.committed = true;
         // commit() syncs and synchronously closes the journal writer before
-        // reading it back and running the repack (see commit()).
+        // reading it back and running the repack (see commit()). Only a
+        // successful commit marks the writer committed: a failed commit
+        // must stay retryable rather than report success on the next
+        // shutdown poll (audit M-6).
         match this.commit() {
-            Ok(()) => Poll::Ready(Ok(())),
+            Ok(()) => {
+                this.committed = true;
+                Poll::Ready(Ok(()))
+            }
             Err(error) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 error.to_string(),

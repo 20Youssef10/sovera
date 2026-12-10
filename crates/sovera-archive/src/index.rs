@@ -7,9 +7,15 @@
 //! trailing slash on directories). Directories exist in two forms: explicit
 //! directory entries recorded by the container, and synthesised directories
 //! implied by file prefixes (`a/b/c.txt` implies `a` and `a/b`). Duplicate
-//! names keep the last occurrence and record a warning.
+//! names — including distinct raw names that collide after normalisation
+//! (`a//b` vs `a/b`, `./a` vs `a`) — keep the last occurrence and record a
+//! warning. That is the crate-wide duplicate policy: the surviving
+//! entry's [`ArchiveEntry::offset`] locator identifies the winning
+//! occurrence, and every driver reads by that locator, so the bytes
+//! served are always the last occurrence's, never the first name match
+//! (audit H-4/M8).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The kind of an indexed archive entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +71,12 @@ pub struct ArchiveIndex {
     /// Non-fatal findings from indexing (duplicate names, skipped items).
     /// Mounts surface these as [`crate::ArchiveMount`] warnings.
     pub warnings: Vec<String>,
+    /// Side index from inner path to position in `entries`, maintained by
+    /// [`ArchiveIndex::insert`] so indexing and lookup are not quadratic
+    /// in the entry count (audit H-6). `entries` is public, so lookups
+    /// verify a hit against `entries` and fall back to a scan if a caller
+    /// mutated the vector directly.
+    positions: HashMap<String, usize>,
 }
 
 impl ArchiveIndex {
@@ -74,21 +86,57 @@ impl ArchiveIndex {
     }
 
     /// Inserts `entry`, applying last-wins duplicate handling: an existing
-    /// entry with the same inner path is replaced and a warning recorded.
+    /// entry with the same inner path is replaced (keeping its position,
+    /// taking the new entry's locator) and a warning recorded. Drivers
+    /// must then read the surviving occurrence by its locator — see the
+    /// module docs for the crate-wide duplicate policy.
     pub fn insert(&mut self, entry: ArchiveEntry) {
+        // Verify the side index still describes `entries` (the vector is
+        // public); fall through to a scan if it was mutated directly.
+        if let Some(&position) = self.positions.get(&entry.inner)
+            && self
+                .entries
+                .get(position)
+                .is_some_and(|existing| existing.inner == entry.inner)
+        {
+            self.warnings.push(format!(
+                "duplicate entry '{}': last occurrence wins",
+                entry.inner
+            ));
+            self.entries[position] = entry;
+            return;
+        }
         if let Some(existing) = self.entries.iter_mut().find(|e| e.inner == entry.inner) {
             self.warnings.push(format!(
                 "duplicate entry '{}': last occurrence wins",
                 entry.inner
             ));
             *existing = entry;
+            self.rebuild_positions();
         } else {
+            self.positions.insert(entry.inner.clone(), self.entries.len());
             self.entries.push(entry);
+        }
+    }
+
+    /// Rebuilds the side index from `entries` (first occurrence wins for
+    /// position purposes; duplicates should not exist outside direct
+    /// mutation of the public vector).
+    fn rebuild_positions(&mut self) {
+        self.positions.clear();
+        for (position, entry) in self.entries.iter().enumerate() {
+            self.positions.entry(entry.inner.clone()).or_insert(position);
         }
     }
 
     /// Looks up an explicit entry by normalised inner path.
     pub fn lookup(&self, inner: &str) -> Option<&ArchiveEntry> {
+        if let Some(&position) = self.positions.get(inner)
+            && let Some(entry) = self.entries.get(position)
+            && entry.inner == inner
+        {
+            return Some(entry);
+        }
         self.entries.iter().find(|e| e.inner == inner)
     }
 
@@ -213,5 +261,21 @@ mod tests {
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.warnings.len(), 1);
         assert!(index.warnings[0].contains("a.txt"));
+    }
+
+    #[test]
+    fn duplicate_last_occurrence_supplies_the_locator() {
+        // The crate-wide policy: readers read by the surviving entry's
+        // locator, so the last occurrence's offset must replace the first.
+        let mut index = ArchiveIndex::new();
+        let mut first = entry("a.txt", ArchiveEntryKind::File, 5);
+        first.offset = 10;
+        let mut last = entry("a.txt", ArchiveEntryKind::File, 6);
+        last.offset = 20;
+        index.insert(first);
+        index.insert(last);
+        let surviving = index.lookup("a.txt").expect("entry");
+        assert_eq!(surviving.offset, 20);
+        assert_eq!(surviving.size, 6);
     }
 }
