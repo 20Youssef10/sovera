@@ -333,9 +333,11 @@ enum ExtAction {
 
     /// Install an extension from a directory (or its sovera.toml).
     ///
-    /// Grants every scoped capability in the manifest after printing them,
-    /// unless `--dry-run` is given. `--yes-grant-all` is the scripted
-    /// consent flag for that grant step.
+    /// Without `--yes-grant-all` it only prints the manifest
+    /// capabilities and installs nothing (the same print-and-stop
+    /// preview as the registry install paths); with it, the extension
+    /// is installed, every scoped manifest capability is granted and
+    /// it is enabled. `--dry-run` never installs or grants.
     Install {
         /// Source directory, or path to its sovera.toml.
         path: String,
@@ -344,7 +346,7 @@ enum ExtAction {
         #[arg(long)]
         dry_run: bool,
 
-        /// Confirm granting every manifest capability.
+        /// Grant the manifest capabilities and enable the extension.
         #[arg(long)]
         yes_grant_all: bool,
 
