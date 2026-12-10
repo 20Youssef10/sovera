@@ -462,7 +462,19 @@ jobs:
         shell: pwsh
         run: |
           $staging = (Resolve-Path staging).Path
-          makensis "-DSTAGING_DIR=$staging" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User") + ";C:\Program Files (x86)\NSIS;C:\ProgramData\chocolatey\bin"
+            $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          }
+          if ($makensis) {
+            $makensisPath = $makensis.Source
+          } elseif (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+            $makensisPath = "C:\Program Files (x86)\NSIS\makensis.exe"
+          } else {
+            throw "makensis not found in PATH or standard NSIS install locations"
+          }
+          & $makensisPath "-DSTAGING_DIR=$staging" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
           New-Item -ItemType Directory -Force installer-out | Out-Null
           Move-Item -Force Sovera-Setup.exe installer-out/
           Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256 |
