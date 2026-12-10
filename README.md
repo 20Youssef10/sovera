@@ -1,10 +1,27 @@
+<p align="center"><img src="packaging/brand/logo-icon-192.png" alt="SOVERA logo" width="128"></p>
+
 # SOVERA
 
 **One file manager for every platform: a native GUI, a terminal UI, and a scriptable CLI on a single Rust core.**
 
 SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in Rust. The terminal faces share one multi-call `sovera` binary; the GUI is a native Slint application. All three run on the same platform-agnostic core, with no webview and no store account.
 
+[![CI](https://github.com/20Youssef10/sovera/actions/workflows/ci.yml/badge.svg)](https://github.com/20Youssef10/sovera/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Rust 1.100](https://img.shields.io/badge/rust-1.100-orange.svg)](rust-toolchain.toml)
+
 > **Status: M6 — Hardening complete, with recorded waivers (pre-alpha).** The cargo-deny supply-chain gate, published performance measurements (device numbers deferred to the M7 RC under waiver M6-PERF-01), GUI internationalisation for en/de/fr/es/zh-CN plus a pseudo-locale with a frozen Rust-face string inventory, post-M5 extensions (per-extension grants, WASM guest→host callbacks, JS tier, registry transport) and prepared signing-gated packaging channels (NSIS/winget, Homebrew, signed apt/rpm repositories, Flatpak/AUR/IzzyOnDroid) are green in GitHub Actions alongside M0–M5. Publication, channel submissions, physical-device TalkBack/performance evidence and external security review remain owner handoffs. Next: M7 (GA). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
+
+## Contents
+
+- [Stack](#stack)
+- [Platforms](#platforms)
+- [Distribution](#distribution)
+- [Quick start](#quick-start)
+- [Repository layout](#repository-layout)
+- [Documentation](#documentation)
+- [Community and support](#community-and-support)
+- [License](#license)
 
 ## Stack
 
@@ -56,17 +73,26 @@ git clone https://github.com/20Youssef10/sovera.git
 cd sovera
 cargo test
 cargo run -p sovera-term -- ls . --json
+cargo run -p sovera-term -- tui .
 ```
 
-`cargo test` builds the nine portable workspace members. The GUI crates (`gui/app`, `gui/native`) and the Android targets need platform SDKs, are excluded from `default-members`, and are built in CI only.
+The `sovera-term` package builds the multi-call `sovera` binary (CLI and TUI; see `crates/sovera-term/Cargo.toml`). The desktop GUI is the `sovera-gui` package in `gui/app`; on Linux it also needs the Slint native development packages listed in [CONTRIBUTING.md](CONTRIBUTING.md), then:
+
+```sh
+cargo run -p sovera-gui --features gui
+```
+
+`cargo test` builds the portable `default-members` from the workspace manifest. The GUI crates (`gui/app`, `gui/native`), the Android cdylib (`gui/android`) and `sovera-extwasm` need platform SDKs, are excluded from `default-members`, and are built explicitly (locally with the toolchains in [CONTRIBUTING.md](CONTRIBUTING.md), and in CI).
+
+For per-crate tests, formatting and lint commands, the GUI/Android prerequisites and the CI gate list, see [CONTRIBUTING.md](CONTRIBUTING.md) (build from source).
 
 ## Repository layout
 
-`crates/` and `gui/` contain the M0 scaffold; feature code is added milestone by milestone.
+`crates/` holds the portable libraries and terminal faces; `gui/` holds the Slint desktop application, its native bridges and the Android shell. Members and `default-members` are declared in the workspace manifest.
 
 ```
 sovera/
-├── Cargo.toml                 # workspace: 9 portable crates + 2 GUI crates
+├── Cargo.toml                 # workspace members and default-members
 ├── rust-toolchain.toml        # pinned Rust 1.100.0, rustfmt + clippy
 ├── LICENSE                    # GPL-3.0
 ├── README.md
@@ -100,6 +126,18 @@ sovera/
 | [docs/roadmap.md](docs/roadmap.md) | Milestones M0-M7, GA criteria, post-GA releases |
 | [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | CI verification, commits, SPDX headers, unsafe policy, PR checklist |
 | [docs/adr/README.md](docs/adr/README.md) | Architecture decision records ADR-0001 .. ADR-0014 |
+| [docs/brand.md](docs/brand.md) | Brand identity: the mark, logo assets in `packaging/brand/` and usage rules |
+
+## Community and support
+
+| Document | Contents |
+|---|---|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build from source: prerequisites, per-crate tests, local CLI/TUI/GUI runs, CI gates, commits and pull requests |
+| [SUPPORT.md](SUPPORT.md) | Where to ask questions, the bug-report checklist, and supported versions |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Contributor Covenant 2.1, adapted, with the private reporting route |
+| [SECURITY.md](SECURITY.md) | Private vulnerability reporting via GitHub Security Advisories, supported versions and signing keys |
+
+Suspected vulnerabilities are reported privately as described in [SECURITY.md](SECURITY.md) — never in a public issue.
 
 ## License
 

@@ -56,11 +56,12 @@ fn bundled_themes_meet_wcag_contrast_for_checked_pairs() {
     let themes = bundled();
     assert_eq!(
         themes.len(),
-        2,
-        "expected the dark and light bundled themes"
+        3,
+        "expected the dark, light and high-contrast bundled themes"
     );
     assert!(themes.iter().any(|t| t.id == "sovera.dark"));
     assert!(themes.iter().any(|t| t.id == "sovera.light"));
+    assert!(themes.iter().any(|t| t.id == "sovera.high-contrast"));
 
     for theme in &themes {
         let text_ratio = contrast(&theme.tokens.fg_primary, &theme.tokens.bg_primary);

@@ -6,16 +6,25 @@ Read [architecture.md](architecture.md) for the crate you are changing and [adr/
 
 ## Verification
 
-**CI is the verification gate.** The GitHub Actions workflows are the only place the full matrix runs, and they are what a pull request is judged on. Do not treat a local run as sufficient evidence. The workflow names below describe the target layout, established during M0.
+**CI is the verification gate.** The GitHub Actions workflows are the only place the full matrix runs, and they are what a pull request is judged on. Do not treat a local run as sufficient evidence. The jobs below are the ids in [`ci.yml`](../.github/workflows/ci.yml), which is the source of truth if this table drifts.
 
 | Workflow | What it verifies | Blocking |
 |---|---|---|
-| `core` | Formatting, clippy with warnings denied, unit and integration tests, dependency audit, coverage, on the Tier-1 host targets | Yes, on every PR |
-| `faces` | TUI snapshot matrix, Slint in-process end-to-end and visual tests, AccessKit tree assertions, CLI golden JSON, companion protocol fuzzing | Yes, on touched paths |
-| `mobile` | Android build and emulator smoke tests; TalkBack journeys at release gates. iOS builds are nightly and never blocking | Android is release-blocking from M4 |
-| `matrix-full` | All Tier-1 and Tier-2 targets, including cross-compilation and QEMU smoke | Nightly; issues are filed automatically |
-| `bench` | Performance budgets and trend data | Nightly and release branches |
-| `release` | Signed artifacts, SBOM, checksums, installers and package-manager manifests | Tags |
+| `core` | Formatting, clippy with warnings denied, unit/integration and doc tests, on the Tier-1 host matrix, plus an Apple Silicon cross-check | Yes, on every PR |
+| `smoke` | CLI JSON contracts (`ls`, `ext list`, `doctor`, `archive list`) and exit code 6 for a missing path | Yes — needs `core` |
+| `gui-spike` | Slint headless spike, GUI clippy and tests (AccessKit tree assertions, snapshots, budgets, scripted actions), preview renderer tests | Yes on touched GUI paths — needs `core` |
+| `i18n` | Pseudo-locale generation, string-freeze and catalogue-coverage check, GUI tests with bundled translations and under the pseudo locale | Yes on touched GUI paths — needs `core` |
+| `packaging` | Packaging validation: shell/YAML lint, Homebrew/AUR/winget renderer dry-runs, deb/rpm dry-runs, NSIS compile smoke | Yes, on every PR |
+| `docs` | Link check (lychee, offline) over `README.md` and `docs/` | Yes — needs `core` |
+| `budgets` | Absolute performance budgets P-C1/P-C2/P-F1/P-H1 | Yes — needs `core` |
+| `security` | `cargo-deny check advisories licenses bans sources` over the locked graph (`deny.toml`) | Yes, on every PR; blocks merge on failure |
+| `budgets-published` | Published M6 budget measurements (listing, search, copy, preview, contrast, extension invoke, companion size) | Yes — needs `core` |
+| `tui` | TUI snapshot, key, pty and budget tests, plus clippy with warnings denied (Ubuntu) | Yes — needs `core` |
+| `extwasm` | `sovera-extwasm` companion tests and release build, Rust WASM examples, TypeScript example build | Yes — needs `core` |
+| `archives-rar` | `sovera-archive` tests with the `rar` feature | Yes — needs `core` |
+| `android-contract` | Android a11y/SAF/JNI facade seams on the host, including the `saf` feature conformance suite | Yes — needs `core` |
+| `android-build` | Three per-ABI APKs (arm64-v8a, armeabi-v7a, x86_64) via NDK cross-compile and Gradle | Yes for Android work — needs `core`, `android-contract` |
+| `android-ui` | Emulator (API 35) UI tree/label/role smoke and mobile budget harness; tree/labels/roles only, never spoken output | Yes — needs `core`, `android-build` |
 
 ### Local loop
 
@@ -29,7 +38,7 @@ cargo test
 
 `cargo` uses `default-members` from the workspace manifest, which excludes `gui/app` and `gui/native`. The CI `core` job runs the equivalent checks across the workspace.
 
-**Do not attempt local GUI or Android builds.** They require the Slint desktop toolchain, Android NDK, JNI and platform SDKs, and they are built in CI. If a change touches `gui/` or a mobile bridge, say so in the pull request and let CI exercise it.
+**GUI and Android builds need extra toolchains.** They require the Slint desktop toolchain, Android NDK, JNI and platform SDKs; install them as the relevant job in [`ci.yml`](../.github/workflows/ci.yml) does, which is the source of truth for exact versions and packages. If a change touches `gui/` or a mobile bridge, say so in the pull request and let CI exercise it.
 
 ## Commits
 
@@ -123,7 +132,7 @@ Copy this into the pull request description:
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo test`
 - [ ] New or changed behavior has a test
-- [ ] CI workflows expected to run: core / faces / mobile / bench
+- [ ] CI jobs expected to run (ids from `ci.yml`, see the Verification table above): core / smoke / gui-spike / i18n / packaging / docs / budgets / security / budgets-published / tui / extwasm / archives-rar / android-contract / android-build / android-ui, as applicable
 
 ## Risk
 - [ ] Performance budget impact assessed
@@ -141,7 +150,7 @@ Copy this into the pull request description:
 - Update [roadmap.md](roadmap.md) only when milestone scope or exit criteria change; the roadmap is a commitment, not a scratchpad.
 - Put user-facing instructions in the README or a dedicated guide, with runnable examples.
 - Mark any example that has not been executed as illustrative.
-- Use American spelling and API names (`color`, not `colour`) for consistency with the code and the ADRs.
+- Use British English in prose (behaviour, licence as a noun, organisation) and keep API names and identifiers in their code spelling (for example `color`) where the code uses them.
 
 ## Reporting defects
 

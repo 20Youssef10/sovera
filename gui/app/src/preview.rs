@@ -17,8 +17,10 @@ use crate::FileRow;
 
 /// Canonical M3 tokens, carried in `sovera-theme`'s schema.
 ///
-/// `sovera_theme::bundled()` still carries the M0 seed values; ADR-0015 fixes
-/// the M3 values recorded in `docs/design.md`, so the GUI supplies those here.
+/// Canonical M3 tokens, carried in `sovera-theme`'s schema.
+///
+/// `sovera_theme::bundled()` now returns these same M3 values (ADR-0015,
+/// `docs/design.md`); the GUI still supplies them here for its own wiring.
 pub fn theme_tokens(id: &str) -> Option<ThemeTokens> {
     let tokens = match id {
         "sovera.light" => ThemeTokens {

@@ -1,9 +1,15 @@
-name: Release (prepare only — NOT published)
+name: Release
 
-# ADR-0016 D7 / owner decision: this workflow PREPARES a release bundle only.
-# It never runs `gh release create`, never creates or pushes a tag, and never
-# uses a gh-release/softprops action. Publication requires explicit owner
-# approval and a separate, manually authorised step (docs/m4-acceptance.md §4).
+# Owner decision 2026-12-10 (supersedes the M4/M6 prepare-only rule): this
+# workflow BUILDS all artefacts, SIGNS with every credential that exists, and
+# PUBLISHES a GitHub Release when dispatched with publish=true. The default
+# stays publish=false (prepare only); the orchestrator/owner dispatches with
+# publish=true for a real release. The first public release is
+# 0.1.0-alpha.1, published as a GitHub PRE-RELEASE (see the publish step).
+#
+# workflow_dispatch ONLY — deliberately no tag trigger: the publish step
+# creates the tag at the dispatch SHA, and a tag trigger risks an accidental
+# publish from a stray tag push.
 #
 # Four GA platforms = Windows, macOS, Linux and Android (ADR-0014). Three
 # desktop host archives plus three per-ABI Android APKs form the bundle.
@@ -18,7 +24,7 @@ on:
         required: false
         default: '0.1.0-alpha.1'
       publish:
-        description: 'Publish a GitHub Release at the end (default false = prepare only, owner decision M4/M6)'
+        description: 'Publish a GitHub Release at the end (default false = prepare only; owner requested publish capability 2026-12-10 — first public release 0.1.0-alpha.1 publishes as a pre-release)'
         type: boolean
         required: false
         default: false
@@ -28,8 +34,11 @@ on:
 permissions:
   contents: read
 
+# Per-version group: two dispatches for the same version queue instead of
+# racing to create the same tag/release (cancel-in-progress stays false so a
+# publish already running is never cancelled halfway).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-v${{ inputs.version }}
   cancel-in-progress: false
 
 env:
@@ -37,6 +46,77 @@ env:
   ANDROID_NDK_VERSION: "30.0.16248370"
 
 jobs:
+  # Cheap fail-first gate: validate the version input and, under
+  # publish=true, require every signing secret a signed publish needs.
+  # Presence BOOLEANS only — secret values are never printed. Under
+  # publish=false, missing secrets are warnings and the prepare-only run
+  # continues. GPG_PASSPHRASE is reported but NOT required: the local apt
+  # key was verified passphrase-less on 2026-12-10 (single empty-passphrase
+  # loopback sign test in a throwaway homedir), so no passphrase secret is
+  # set and the apt/rpm jobs sign with the empty default.
+  preflight:
+    name: preflight (version + signing-secret presence)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: version input '${VERSION}' is invalid; expected format ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+          echo "Version input valid: ${VERSION} (tag v${VERSION})."
+          case "$VERSION" in
+            *-* ) echo "Pre-release version (contains '-'): gh release create will pass --prerelease." ;;
+            * )   echo "Stable version: gh release create will not pass --prerelease." ;;
+          esac
+
+      - name: Signing-secret presence (names and booleans only)
+        env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -uo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_KEYSTORE_SHA256 REGISTRY_ED25519_PEM GPG_SIGNING_KEY GPG_PASSPHRASE; do
+            if [ -n "${!name:-}" ]; then
+              echo "${name} present=true"
+            else
+              echo "${name} present=false"
+            fi
+          done
+          required="ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_KEYSTORE_SHA256 REGISTRY_ED25519_PEM GPG_SIGNING_KEY"
+          missing=""
+          for name in $required; do
+            if [ -z "${!name:-}" ]; then
+              missing="${missing} ${name}"
+            fi
+          done
+          {
+            echo "### Release preflight (publish=${PUBLISH_INPUT})"
+            echo
+            echo "Required-under-publish secrets missing:${missing:- none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISH_INPUT" = "true" ]; then
+            if [ -n "$missing" ]; then
+              echo "ERROR: publish=true but required signing secrets are absent:${missing}" >&2
+              echo "Refusing to build or publish an unsigned release. Set the named repository secrets first (see docs/release-signing.md)." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "All required signing secrets present under publish=true."
+          else
+            echo "publish=false: missing signing secrets are warnings only (prepare-only run continues; affected artefacts stay unsigned as noted)."
+          fi
+
   # ADR-0016 D7: desktop archives (tar.gz / zip) for the three host targets.
   # Plain `cargo build --release` output, NOT cargo-dist: dist-workspace.toml
   # stays intent-only at M4 and no unverified dist flags are invented here.
@@ -45,6 +125,7 @@ jobs:
   desktop-archives:
     name: desktop (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    needs: preflight
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -205,6 +286,7 @@ jobs:
   android-apks:
     name: android-apks (signed when secrets present)
     runs-on: ubuntu-latest
+    needs: preflight
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -551,6 +633,7 @@ jobs:
 
       - name: Detect GPG signing secret
         env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
@@ -558,6 +641,10 @@ jobs:
           if [ -n "$GPG_SIGNING_KEY" ]; then
             echo "HAVE_GPG=true" >> "$GITHUB_ENV"
             echo "GPG_SIGNING_KEY present: apt repo will be signed (fingerprint must match the pinned value)."
+          elif [ "${PUBLISH_INPUT:-false}" = "true" ]; then
+            echo "ERROR: publish=true but GPG_SIGNING_KEY is absent; a signed apt repository is required for a published release." >&2
+            echo "GPG_SIGNING_KEY absent under publish=true: failing apt-repo instead of skipping it." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           else
             echo "HAVE_GPG=false" >> "$GITHUB_ENV"
             echo "GPG_SIGNING_KEY absent: apt-repo signing skipped (no repository artefact)." >> "$GITHUB_STEP_SUMMARY"
@@ -628,10 +715,15 @@ jobs:
 
       - name: Detect GPG signing secret
         env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
         run: |
           if [ -n "$GPG_SIGNING_KEY" ]; then
             echo "HAVE_GPG=true" >> "$GITHUB_ENV"
+          elif [ "${PUBLISH_INPUT:-false}" = "true" ]; then
+            echo "ERROR: publish=true but GPG_SIGNING_KEY is absent; a signed rpm repository is required for a published release." >&2
+            echo "GPG_SIGNING_KEY absent under publish=true: failing rpm-repo instead of skipping it." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           else
             echo "HAVE_GPG=false" >> "$GITHUB_ENV"
             echo "GPG_SIGNING_KEY absent: rpm-repo signing skipped (no repository artefact)." >> "$GITHUB_STEP_SUMMARY"
@@ -753,12 +845,15 @@ jobs:
           fi
 
   # Final bundle: artefacts are promoted unchanged from the jobs above (no
-  # rebuild per environment). Exactly one artefact is uploaded to this run:
-  # sovera-<version>-prepared. NO publication step exists by design.
+  # rebuild per environment). Exactly one artefact bundle is uploaded to this
+  # run: sovera-<version>-prepared. Publication happens only in the final
+  # publish-gated step below (inputs.publish == true). apt-repo and rpm-repo
+  # are needed here so a signing failure in either blocks publication; when
+  # publish=false and GPG is absent those jobs succeed as gated no-ops.
   prepare-release:
-    name: prepare-release bundle (NO PUBLICATION unless publish input)
+    name: prepare-release bundle (publishes only when publish input is true)
     runs-on: ubuntu-latest
-    needs: [desktop-archives, android-apks, installer, linux-packages]
+    needs: [desktop-archives, android-apks, installer, linux-packages, apt-repo, rpm-repo]
     # Sole job elevated: the final publish step (gated on inputs.publish)
     # may create the GitHub Release. Every other job stays contents: read.
     permissions:
@@ -777,15 +872,54 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           PUBLISH_INPUT: ${{ inputs.publish }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_SHA256: ${{ secrets.ANDROID_KEYSTORE_SHA256 }}
+          REGISTRY_ED25519_PEM: ${{ secrets.REGISTRY_ED25519_PEM }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
         run: |
           set -euo pipefail
           {
-            echo "# SOVERA ${VERSION} (PREPARED — NOT PUBLISHED)"
+            is_prerelease=false
+            case "$VERSION" in *-*) is_prerelease=true ;; esac
+            if [ "$is_prerelease" = "true" ]; then
+              echo "# SOVERA v${VERSION} — pre-release"
+            else
+              echo "# SOVERA v${VERSION}"
+            fi
             echo
-            echo "Publish input: ${PUBLISH_INPUT} (a Release is created only when it is explicitly true)."
-            echo "Artefacts were built in GitHub Actions and promoted unchanged."
-            echo "Publication requires explicit owner approval; this workflow creates no tag unless publish is true."
+            if [ "$is_prerelease" = "true" ]; then
+              echo "> **Pre-release — not a GA release.** This is a public alpha/preview build for evaluation (first public release v${VERSION}, owner decision 2026-12-10), published as a GitHub pre-release. The known waivers and open items below apply to this build; do not treat it as a generally available release."
+              echo
+            fi
+            echo "Publish input: ${PUBLISH_INPUT} (a Release is created only when it is explicitly true; this workflow creates the tag \`v${VERSION}\` at the dispatch commit only in that case)."
+            echo "Artefacts were built in GitHub Actions and promoted unchanged (no per-environment rebuild)."
             echo "Built from commit ${GITHUB_SHA} in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+            echo
+            echo "## Highlights"
+            echo
+            echo "- (Placeholder — highlights to be completed by the release owner.)"
+            echo
+            echo "## Signing"
+            echo
+            if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ] && [ -n "${ANDROID_KEYSTORE_SHA256:-}" ]; then
+              echo "- Android APKs: signed with the GA keystore certificate CN=SOVERA GA."
+            else
+              echo "- Android APKs: UNSIGNED in this run (signing secrets absent)."
+            fi
+            if [ -n "${REGISTRY_ED25519_PEM:-}" ]; then
+              echo "- Artefact checksums: SHA256SUMS plus per-artefact Ed25519 .sig sidecars, signed with the registry Ed25519 key (fingerprint 79f657a2…354500e6) and verified in-workflow before publish."
+            else
+              echo "- Artefact checksums: SHA256SUMS only; no Ed25519 signatures in this run (registry key absent)."
+            fi
+            if [ -n "${GPG_SIGNING_KEY:-}" ]; then
+              echo "- apt/RPM repository trees: signed with GPG key 1C23EA459E6BE0EDD6E862D221340396B1D04F73 (fingerprint pinned and verified in-workflow)."
+            else
+              echo "- apt/RPM repository trees: absent or unsigned in this run (GPG signing key absent)."
+            fi
+            echo "- Unsigned pending accounts: macOS signing/notarisation and Windows Authenticode are not applied in this run (no Apple/Azure account secrets configured); desktop archives and .deb/.rpm package files themselves are covered only by the SHA-256/Ed25519 sidecars above, where present."
             echo
             echo "## Benchmarks (M4 mobile budgets)"
             echo
@@ -817,23 +951,56 @@ jobs:
             echo "| AccessKit tree and TalkBack bridge with CI tree assertions | crates/sovera-a11y, gui/native/src/android, ci.yml jobs android-contract and android-ui |"
             echo "| SAF backend behind the saf feature plus conformance | crates/sovera-vfs/src/saf.rs, crates/sovera-testkit, ci.yml SAF feature steps |"
             echo "| P-G2 and P-M3 budgets | docs/m4-acceptance.md section 3, packaging/mobile/budget_report.py |"
-            echo "| Prepare-only alpha artefacts | release.yml, MANIFEST.json (published = false) |"
+            echo "| Release artefacts (pre-release when the version contains '-') | release.yml, MANIFEST.json (published per dispatch input) |"
           } > release-staging/RELEASE_NOTES.md
 
           python3 - <<'PY'
-          import json, os
+          import hashlib, json, os
 
           publish = os.environ.get("PUBLISH_INPUT", "false") == "true"
+          version = os.environ["VERSION"]
+          is_prerelease = "-" in version
+          registry_signed = bool(os.environ.get("REGISTRY_ED25519_PEM"))
+          android_signed = all(os.environ.get(k) for k in (
+              "ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD",
+              "ANDROID_KEYSTORE_SHA256"))
+          gpg_signed = bool(os.environ.get("GPG_SIGNING_KEY"))
+          artefacts = []
+          for root, dirs, files in os.walk("release-staging"):
+              dirs.sort()
+              for name in sorted(files):
+                  rel = os.path.join(root, name)
+                  if rel in ("release-staging/RELEASE_NOTES.md",
+                             "release-staging/MANIFEST.json"):
+                      continue
+                  digest = hashlib.sha256()
+                  with open(rel, "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                          digest.update(chunk)
+                  artefacts.append({
+                      "path": rel.removeprefix("release-staging/"),
+                      "sha256": digest.hexdigest(),
+                      "ed25519_signed": registry_signed,
+                  })
           manifest = {
               "name": "sovera",
-              "version": os.environ["VERSION"],
-              "status": "published" if publish else "prepared-not-published",
+              "version": version,
+              "prerelease": is_prerelease,
+              "status": ("published-prerelease" if is_prerelease else "published") if publish else "prepared-not-published",
               "published": publish,
               "commit": os.environ["GITHUB_SHA"],
               "run": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
                       f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"),
               "platforms": ["windows", "macos", "linux", "android"],
               "published_by_this_workflow": publish,
+              "artefacts": artefacts,
+              "signing": {
+                  "android_apks": "ga-keystore CN=SOVERA GA" if android_signed else "unsigned",
+                  "artefact_sha256sums_ed25519": "registry key fingerprint 79f657a2…354500e6" if registry_signed else "absent",
+                  "apt_rpm_repositories_gpg": "1C23EA459E6BE0EDD6E862D221340396B1D04F73" if gpg_signed else "absent",
+                  "unsigned_pending_accounts": ["macOS signing/notarisation", "Windows Authenticode"],
+              },
               "benchmarks": {
                   "P-G2": {"target_ms": 600, "evidence": "device farm pending", "status": "OPEN"},
                   "P-M3": {"target_mb": 300, "evidence": "device farm pending", "status": "OPEN"},
@@ -854,6 +1021,12 @@ jobs:
           with open("release-staging/MANIFEST.json", "w", encoding="utf-8") as fh:
               json.dump(manifest, fh, indent=2)
               fh.write("\n")
+          with open("release-staging/RELEASE_NOTES.md", "a", encoding="utf-8") as fh:
+              fh.write("\n## Artefacts (SHA-256)\n\n")
+              fh.write("Generated in-workflow from the staged artefacts (see MANIFEST.json).\n\n")
+              fh.write("| Artefact | SHA-256 |\n| --- | --- |\n")
+              for artefact in artefacts:
+                  fh.write(f"| `{artefact['path']}` | `{artefact['sha256']}` |\n")
           PY
 
       - name: Write SHA256SUMS
@@ -894,6 +1067,10 @@ jobs:
           chmod 600 "$pem"
           pub="$RUNNER_TEMP/registry-pubkey.pem"
           openssl pkey -in "$pem" -pubout -out "$pub" >/dev/null 2>&1
+          # Public key only: staged so the verify step (and release users) can
+          # check signatures after the private key is deleted. It is signed
+          # by the loop below like every other staged file.
+          cp "$pub" release-staging/registry-ed25519-pubkey.pem
           count=0
           while IFS= read -r -d '' f; do
             openssl pkeyutl -sign -rawin -inkey "$pem" -in "$f" -out "$f.sig"
@@ -905,6 +1082,38 @@ jobs:
           rm -f "$pem" "$pub"
           echo "Ed25519-signed $count artefacts + SHA256SUMS (self-verified)." >> "$GITHUB_STEP_SUMMARY"
 
+      # Publish-path verification: SHA256SUMS must check out and every Ed25519
+      # sidecar must verify against the staged public key before anything is
+      # published. Under publish=true a missing registry key/signature fails
+      # here (preflight should already have caught it); prepare-only warns.
+      - name: Verify SHA256SUMS and Ed25519 signatures
+        env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "${HAVE_REGISTRY_KEY:-false}" != "true" ]; then
+            if [ "$PUBLISH_INPUT" = "true" ]; then
+              echo "ERROR: publish=true but REGISTRY_ED25519_PEM was absent, so there are no Ed25519 signatures to verify." >&2
+              exit 1
+            fi
+            echo "No registry key in this run: skipping signature verification (prepare-only)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          (cd release-staging && sha256sum --check SHA256SUMS)
+          pub="release-staging/registry-ed25519-pubkey.pem"
+          if [ ! -s "$pub" ]; then
+            echo "ERROR: registry public key missing from the staged bundle." >&2
+            exit 1
+          fi
+          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in release-staging/SHA256SUMS -sigfile release-staging/SHA256SUMS.sig >/dev/null
+          count=0
+          while IFS= read -r -d '' sig; do
+            target="${sig%.sig}"
+            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$target" -sigfile "$sig" >/dev/null
+            count=$((count + 1))
+          done < <(find release-staging -type f -name '*.sig' -print0 | sort -z)
+          echo "Verified SHA256SUMS plus $count Ed25519 signatures." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload the single prepared bundle
         uses: actions/upload-artifact@v4
         with:
@@ -913,15 +1122,64 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      # The ONLY publication step in this workflow (owner decision M4/M6):
-      # skipped unless the manual publish input is explicitly true.
+      # Idempotency guard: refuse to publish over an existing release/tag.
+      # The publish step repeats this check immediately before creating.
+      - name: Refuse to publish over an existing release tag
+        if: ${{ inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release v${VERSION} already exists; refusing to publish twice." >&2
+            exit 1
+          fi
+          echo "No existing release v${VERSION}; publish may proceed."
+
+      # The ONLY publication step in this workflow (owner decision
+      # 2026-12-10): skipped unless the manual publish input is explicitly
+      # true. Creates the tag v<version> at the dispatch SHA. A version with
+      # a '-' suffix (e.g. 0.1.0-alpha.1) publishes as a GitHub pre-release.
       - name: Publish GitHub Release (publish input only)
         if: ${{ inputs.publish == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          gh release create "v${{ inputs.version }}" release-staging/* \
-            --title "SOVERA ${{ inputs.version }}" \
+          tag="v${VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release ${tag} already exists; refusing to publish twice." >&2
+            exit 1
+          fi
+          prerelease_args=()
+          case "$VERSION" in
+            *-* ) prerelease_args+=(--prerelease); echo "Version ${VERSION} contains '-': publishing as a GitHub pre-release (--prerelease)." ;;
+          esac
+          # Upload every staged file except RELEASE_NOTES.md (used as the
+          # release notes). Nested checksum files can repeat a basename
+          # (e.g. linux-packages/SHA256SUMS vs the top-level SHA256SUMS);
+          # GitHub asset names must be unique, so keep the shallowest
+          # (sort order puts top-level files first) and skip duplicates.
+          declare -A seen=()
+          assets=()
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            if [ -n "${seen[$base]:-}" ]; then
+              echo "Skipping duplicate asset name '${base}' (${f}); shallowest staged copy uploads."
+              continue
+            fi
+            seen["$base"]=1
+            assets+=("$f")
+          done < <(find release-staging -type f ! -name 'RELEASE_NOTES.md' -print0 | sort -z)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "ERROR: no artefacts staged for publication." >&2
+            exit 1
+          fi
+          gh release create "$tag" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SOVERA v${VERSION}" \
             --notes-file release-staging/RELEASE_NOTES.md \
-            --target "$GITHUB_SHA"
+            --target "$GITHUB_SHA" \
+            "${prerelease_args[@]}"

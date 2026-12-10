@@ -36,24 +36,35 @@ pub struct Theme {
 /// Returns the themes shipped inside the binary.
 ///
 /// The order is the order the theme picker should present them in.
+/// Token values are the canonical M3 values fixed by ADR-0015
+/// (`docs/design.md`), matching `gui/app/src/preview.rs::theme_tokens`.
 pub fn bundled() -> Vec<Theme> {
     vec![
         Theme {
             id: String::from("sovera.dark"),
             name: String::from("Sovera Dark"),
             tokens: ThemeTokens {
-                bg_primary: String::from("#14161c"),
-                fg_primary: String::from("#e6e9f0"),
-                accent_primary: String::from("#5b9dff"),
+                bg_primary: String::from("#0b1326"),
+                fg_primary: String::from("#dae2fd"),
+                accent_primary: String::from("#06b6d4"),
             },
         },
         Theme {
             id: String::from("sovera.light"),
             name: String::from("Sovera Light"),
             tokens: ThemeTokens {
-                bg_primary: String::from("#f7f8fa"),
-                fg_primary: String::from("#1b1e26"),
-                accent_primary: String::from("#2f6fed"),
+                bg_primary: String::from("#f8f9ff"),
+                fg_primary: String::from("#0b1c30"),
+                accent_primary: String::from("#2563eb"),
+            },
+        },
+        Theme {
+            id: String::from("sovera.high-contrast"),
+            name: String::from("Sovera High Contrast"),
+            tokens: ThemeTokens {
+                bg_primary: String::from("#ffffff"),
+                fg_primary: String::from("#000000"),
+                accent_primary: String::from("#003d99"),
             },
         },
     ]
@@ -69,10 +80,11 @@ mod tests {
         let themes = bundled();
         let ids: BTreeSet<&str> = themes.iter().map(|theme| theme.id.as_str()).collect();
 
-        assert_eq!(themes.len(), 2);
+        assert_eq!(themes.len(), 3);
         assert_eq!(ids.len(), themes.len(), "theme ids must be unique");
         assert!(ids.contains("sovera.dark"));
         assert!(ids.contains("sovera.light"));
+        assert!(ids.contains("sovera.high-contrast"));
     }
 
     #[test]

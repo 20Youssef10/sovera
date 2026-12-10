@@ -1,0 +1,36 @@
+name: Question
+description: Ask how to use SOVERA or check whether something is supported — bugs and vulnerabilities have their own routes
+title: "question: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Found a defect?** Use *Bug report* instead of this form. **Suspected security vulnerability?** Report privately via GitHub Security Advisories — never in a public issue; see [SECURITY.md](https://github.com/20Youssef10/sovera/blob/main/SECURITY.md).
+
+        Before asking, check [SUPPORT.md](https://github.com/20Youssef10/sovera/blob/main/SUPPORT.md) and the [documentation index](https://github.com/20Youssef10/sovera/blob/main/docs/README.md), and search existing issues/discussions.
+  - type: dropdown
+    id: face
+    attributes:
+      label: Face you are asking about
+      options:
+        - GUI (desktop Slint app)
+        - TUI (terminal interface, `sovera tui`)
+        - CLI (`sovera` subcommands, JSON output)
+        - Android app
+        - Extension companion (`sovera-extwasm`) or extensions
+        - Packaging / installation
+        - General / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: "Be specific: what are you trying to do, on which OS/architecture, with which SOVERA version or commit."
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What have you tried?
+      description: Commands run (redacted), docs/pages checked, and what happened. Never paste passwords, tokens, API keys or credential-bearing paths.

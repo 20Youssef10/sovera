@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Support and questions
+    url: https://github.com/20Youssef10/sovera/blob/main/SUPPORT.md
+    about: Where to ask, supported versions (pre-alpha `main` only), and the bug-report checklist
+  - name: Security policy and private reporting
+    url: https://github.com/20Youssef10/sovera/blob/main/SECURITY.md
+    about: Report suspected vulnerabilities privately via GitHub Security Advisories — never in a public issue
+  - name: Documentation
+    url: https://github.com/20Youssef10/sovera/blob/main/docs/README.md
+    about: Documentation index, architecture and reading paths
+  - name: Contributing
+    url: https://github.com/20Youssef10/sovera/blob/main/CONTRIBUTING.md
+    about: Build, test, CI gates, commit style and pull-request process

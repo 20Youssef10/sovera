@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "app_id": "com.exapps.sovera",
+  "name": "SOVERA",
+  "master_svg": "logo-icon.svg",
+  "render_script": "render-icons.sh",
+  "rasteriser": "rsvg-convert (librsvg 2.60 in authoring env); fallback ImageMagick; final renders should be reproduced by this script in CI",
+  "palette": "palette.json",
+  "png": [
+    { "file": "logo-icon-1254.png", "px": 1254, "purpose": "app-icon master raster" },
+    { "file": "logo-icon-512.png", "px": 512, "purpose": "store / release listing" },
+    { "file": "logo-icon-192.png", "px": 192, "purpose": "PWA / Android legacy large" },
+    { "file": "apple-touch-icon-180.png", "px": 180, "purpose": "apple-touch-icon" },
+    { "file": "favicon-32.png", "px": 32, "purpose": "favicon (PNG)" },
+    { "file": "social-card.png", "px": "1200x630", "purpose": "social / release banner (from social-card.svg)" }
+  ],
+  "windows_ico": {
+    "file": "sovera.ico",
+    "generator": "ImageMagick (magick) multi-entry ICO",
+    "entries_px": [16, 20, 24, 32, 40, 48, 64, 128, 256],
+    "validated": "file(1) reports MS Windows icon resource, 9 icons; magick identify lists all 9 entries",
+    "note": "For web publishing the release workflow may copy this file to favicon.ico; no separate favicon.ico is authored here."
+  },
+  "macos_icns": {
+    "file": "sovera.icns",
+    "generator": "render-icons.sh assembles an ICNS container from PNG payloads with python3 stdlib (png2icns and icotool absent in authoring env; ImageMagick writes a bare PNG under an .icns name here and was rejected as a fake binary)",
+    "entries": [
+      { "type": "icp4", "px": 16 },
+      { "type": "icp5", "px": 32 },
+      { "type": "icp6", "px": 64 },
+      { "type": "ic07", "px": 128 },
+      { "type": "ic08", "px": 256 },
+      { "type": "ic09", "px": 512 },
+      { "type": "ic10", "px": 1024 }
+    ],
+    "validated": "file(1) reports Mac OS X icon; python check verified magic, entry table, per-entry PNG signatures/dimensions and total length",
+    "residual_gap": "Not yet validated with iconutil; run iconutil -c icns sovera.icns on a macOS runner in CI before shipping in a .app bundle."
+  },
+  "android": {
+    "background": { "svg": "android/ic_launcher_background.svg", "colour": "#0b1326", "token": "sovera.dark bg_primary" },
+    "foreground_svg": "android/ic_launcher_foreground.svg",
+    "note": "Adaptive layers are 108dp canvases (safe zone central 66%); legacy ic_launcher.png set is 48dp at the same densities (48/72/96/144/192 px). Deliverable sizes 48-192 are therefore present as the legacy set, and adaptive foregrounds/backgrounds use correct 108dp-derived sizes.",
+    "densities": [
+      { "dir": "android/mipmap-mdpi", "legacy_px": 48, "adaptive_px": 108 },
+      { "dir": "android/mipmap-hdpi", "legacy_px": 72, "adaptive_px": 162 },
+      { "dir": "android/mipmap-xhdpi", "legacy_px": 96, "adaptive_px": 216 },
+      { "dir": "android/mipmap-xxhdpi", "legacy_px": 144, "adaptive_px": 324 },
+      { "dir": "android/mipmap-xxxhdpi", "legacy_px": 192, "adaptive_px": 432 }
+    ],
+    "files_per_density": ["ic_launcher.png", "ic_launcher_foreground.png", "ic_launcher_background.png"]
+  }
+}

@@ -1,0 +1,98 @@
+name: Bug report
+description: Report a defect in the GUI, TUI, CLI, Android app or extension companion
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Security vulnerability?
+        **Stop, and do not use this form.** Suspected vulnerabilities are reported privately via GitHub Security Advisories (repository Security tab → "Report a vulnerability") — see [SECURITY.md](https://github.com/20Youssef10/sovera/blob/main/SECURITY.md). Never paste proof-of-concept material for a suspected vulnerability in a public issue.
+
+        ## Before you post
+        - Search existing issues first, and check you can reproduce on current `main` (see [SUPPORT.md](https://github.com/20Youssef10/sovera/blob/main/SUPPORT.md)).
+        - **Redact secrets.** Never paste passwords, tokens, API keys, cookies, signing keys, private keys, or paths containing a user name or embedded credential. Replace sensitive parts with `<redacted>` or `/home/<user>/…`.
+  - type: dropdown
+    id: face
+    attributes:
+      label: Affected face
+      description: Which part of SOVERA shows the problem? Pick the closest match.
+      options:
+        - GUI (desktop Slint app)
+        - TUI (terminal interface, `sovera tui`)
+        - CLI (`sovera` subcommands, JSON output)
+        - Android app
+        - Extension companion (`sovera-extwasm`) or extensions
+        - Packaging / installation
+        - Documentation
+        - Not sure / other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 10 / 11
+        - macOS
+        - Linux
+        - Android
+        - iOS / iPadOS (optional build)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: SOVERA version or commit
+      description: Tag if installed from a release, or `git rev-parse HEAD` for a source build. For the CLI, `sovera doctor --json` also reports the version.
+      placeholder: e.g. main @ 0123abc…, or v0.x.y
+    validations:
+      required: true
+  - type: input
+    id: os-arch
+    attributes:
+      label: OS version and architecture
+      description: For example "Ubuntu 24.04, x86_64", "Windows 11, aarch64", "Android 15 (API 35), arm64-v8a".
+      placeholder: e.g. Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: input
+    id: slint-version
+    attributes:
+      label: Slint version (GUI / Android only)
+      description: Leave blank for CLI/TUI reports. Source builds use Slint 1.19 (see `gui/app/Cargo.toml` and Cargo.lock). Packaged builds bundle Slint — write "unknown (packaged build)" rather than guessing if you do not know.
+      placeholder: e.g. 1.19, or unknown (packaged build)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal, exact steps. For CLI commands, paste the full command (with secrets and personal paths redacted).
+      placeholder: |
+        1. …
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include exit codes for CLI failures (the CLI contract uses documented exit codes) and the exact error text.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: |
+        Paste relevant output here. **Redact first:** remove passwords, tokens, API keys, cookies, signing/private keys, personal file names you do not want published, and home-directory paths containing credentials. The `doctor --json` output is a good starting point for CLI/TUI reports.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Screenshots (GUI), related issues, configuration, or anything else that helps. Remove private details from screenshots before attaching.

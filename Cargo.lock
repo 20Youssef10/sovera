@@ -155,9 +155,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.4",
@@ -838,7 +838,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -1092,7 +1092,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "rand_core 0.10.1",
 ]
 
@@ -1398,9 +1398,9 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -1710,7 +1710,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
@@ -2843,9 +2843,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hybrid-array"
-version = "0.4.15"
+version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
 ]
@@ -6560,7 +6560,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "digest 0.11.3",
 ]
 
@@ -6667,9 +6667,9 @@ dependencies = [
 
 [[package]]
 name = "siphasher"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "skia-bindings"
@@ -6925,7 +6925,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-a11y"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "accesskit",
  "serde",
@@ -6934,7 +6934,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-archive"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "bzip2",
@@ -6955,7 +6955,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-core"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "dirs",
@@ -6973,7 +6973,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-ext"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ed25519-dalek",
  "mlua",
@@ -6995,7 +6995,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-extwasm"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -7009,7 +7009,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "i-slint-backend-testing",
  "insta",
@@ -7029,7 +7029,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui-android"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "accesskit",
  "slint",
@@ -7044,7 +7044,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui-native"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -7058,7 +7058,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-hash"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
  "md-5",
@@ -7071,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-preview"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "image",
  "pdfium-render",
@@ -7083,7 +7083,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-search"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "regex",
  "sovera-vfs",
@@ -7093,7 +7093,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-term"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -7114,7 +7114,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-testkit"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "sovera-vfs",
@@ -7125,14 +7125,14 @@ dependencies = [
 
 [[package]]
 name = "sovera-theme"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sovera-tui"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "crossterm 0.28.1",
  "dirs",
@@ -7151,7 +7151,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-vfs"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "sovera-testkit",

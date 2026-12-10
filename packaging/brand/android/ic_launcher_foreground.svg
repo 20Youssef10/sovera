@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">SOVERA Android adaptive icon foreground</title>
+  <desc id="desc">Folder with S-shaped negative-space ribbon, centred in the adaptive-icon safe zone (central 66 percent) at 72 percent scale, transparent ground. Pair with the night-navy background layer.</desc>
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+  <defs>
+    <mask id="s-cut-a">
+      <rect x="0" y="0" width="512" height="512" fill="#ffffff"/>
+      <path d="M330 260 C322 241 296 231 264 233 C228 235 202 247 202 269 C202 291 230 302 262 305 C298 308 326 319 326 342 C326 365 298 377 262 377 C228 375 204 364 196 343" fill="none" stroke="#000000" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g transform="translate(256 256) scale(0.72) translate(-256 -256)">
+    <g mask="url(#s-cut-a)">
+      <rect x="100" y="128" width="136" height="88" rx="24" fill="#06b6d4"/>
+      <rect x="100" y="168" width="312" height="248" rx="36" fill="#2563eb"/>
+    </g>
+  </g>
+</svg>

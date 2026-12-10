@@ -7,6 +7,10 @@
 # Signing env (all four required to sign):
 #   ANDROID_KEYSTORE_FILE, ANDROID_KEYSTORE_PASSWORD,
 #   ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# Optional: EXPECTED_SIGNER_CN overrides the accepted signer CN pattern
+# (an extended-regex alternation fragment matched against "CN=...").
+# Defaults to the two known SOVERA signers: SOVERA Alpha|SOVERA GA.
+# Any other signer CN fails closed below.
 # Passwords are passed to apksigner with its `env:` source so they never appear
 # in process arguments or logs. set -x is deliberately never enabled here.
 set -euo pipefail
@@ -39,6 +43,9 @@ fi
 
 tools="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
 expected_digest=""
+# Empty/unset override falls back to the default (fail-closed): only the
+# alpha and GA SOVERA cert subjects are accepted unless explicitly pinned.
+expected_signer_cn="${EXPECTED_SIGNER_CN:-SOVERA Alpha|SOVERA GA}"
 
 for apk in "$raw"/*.apk; do
   name=$(basename "$apk")
@@ -73,8 +80,8 @@ for apk in "$raw"/*.apk; do
       exit 1
     fi
 
-    if ! printf '%s\n' "$verify_out" | grep -qE '^Signer #1 certificate DN: .*CN=SOVERA Alpha([[:space:]]*,|$)'; then
-      echo "ERROR: $name: signer subject CN is not 'SOVERA Alpha'." >&2
+    if ! printf '%s\n' "$verify_out" | grep -qE "^Signer #1 certificate DN: .*CN=(${expected_signer_cn})([[:space:]]*,|$)"; then
+      echo "ERROR: $name: signer subject CN does not match expected signer CN pattern '${expected_signer_cn}'." >&2
       exit 1
     fi
 

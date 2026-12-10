@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">SOVERA social card</title>
+  <desc id="desc">SOVERA app icon and wordmark on night navy, with the tagline One file manager for every platform and the README subline a native GUI, a terminal UI, and a scriptable CLI on a single Rust core.</desc>
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+  <defs>
+    <mask id="s-cut-sc">
+      <rect x="0" y="0" width="512" height="512" fill="#ffffff"/>
+      <path d="M330 260 C322 241 296 231 264 233 C228 235 202 247 202 269 C202 291 230 302 262 305 C298 308 326 319 326 342 C326 365 298 377 262 377 C228 375 204 364 196 343" fill="none" stroke="#000000" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="0" y="0" width="1200" height="630" fill="#0b1326"/>
+  <g transform="translate(84 165) scale(0.5859375)">
+    <rect x="0" y="0" width="512" height="512" rx="112" fill="#0f172a"/>
+    <g mask="url(#s-cut-sc)">
+      <rect x="100" y="128" width="136" height="88" rx="24" fill="#06b6d4"/>
+      <rect x="100" y="168" width="312" height="248" rx="36" fill="#2563eb"/>
+    </g>
+  </g>
+  <text x="452" y="296" font-family="Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="104" font-weight="700" letter-spacing="10" fill="#dae2fd">SOVERA</text>
+  <rect x="456" y="330" width="120" height="8" fill="#06b6d4"/>
+  <text x="452" y="404" font-family="Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="36" font-weight="600" fill="#dae2fd">One file manager for every platform</text>
+  <text x="452" y="458" font-family="Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="25" fill="#bcc9cd">A native GUI, a terminal UI, and a scriptable CLI<tspan x="452" dy="34">on a single Rust core.</tspan></text>
+</svg>

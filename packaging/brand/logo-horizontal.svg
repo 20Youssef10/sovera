@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 180" role="img" aria-labelledby="title desc">
+  <title id="title">SOVERA horizontal logo</title>
+  <desc id="desc">App icon followed by the SOVERA wordmark in bold Inter, ink navy on a transparent ground, for light backgrounds.</desc>
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+  <defs>
+    <mask id="s-cut-h">
+      <rect x="0" y="0" width="512" height="512" fill="#ffffff"/>
+      <path d="M330 260 C322 241 296 231 264 233 C228 235 202 247 202 269 C202 291 230 302 262 305 C298 308 326 319 326 342 C326 365 298 377 262 377 C228 375 204 364 196 343" fill="none" stroke="#000000" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g transform="translate(10 10) scale(0.3125)">
+    <rect x="0" y="0" width="512" height="512" rx="112" fill="#0b1326"/>
+    <g mask="url(#s-cut-h)">
+      <rect x="100" y="128" width="136" height="88" rx="24" fill="#06b6d4"/>
+      <rect x="100" y="168" width="312" height="248" rx="36" fill="#2563eb"/>
+    </g>
+  </g>
+  <text x="206" y="118" font-family="Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="76" font-weight="700" letter-spacing="8" fill="#0b1c30">SOVERA</text>
+</svg>

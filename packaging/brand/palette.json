@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "name": "SOVERA brand palette",
+  "app_id": "com.exapps.sovera",
+  "provenance": {
+    "canonical_source": "gui/app/src/preview.rs::theme_tokens() supplying the M3 values of docs/design.md (ADR-0015), mirrored in gui/app/ui/app.slint SoveraTheme",
+    "token_schema": "crates/sovera-theme/src/lib.rs::ThemeTokens { bg_primary, fg_primary, accent_primary }",
+    "drift_note": "crates/sovera-theme/src/lib.rs::bundled() still returns the M0 seed values (recorded under seed_values_in_sovera_theme_crate). The GUI does not consume them for the three M3 faces. Brand colours follow the canonical M3 values; aligning bundled() is flagged in docs/brand.md for the theme owner, out of scope here."
+  },
+  "themes": {
+    "sovera.light": {
+      "role": "light friendly default face (docs/design.md canonical default)",
+      "bg_primary": "#f8f9ff",
+      "fg_primary": "#0b1c30",
+      "accent_primary": "#2563eb",
+      "extended_tokens": {
+        "bg_pane": "#ffffff",
+        "bg_row_selected": "#eff6ff",
+        "border_subtle": "#e2e8f0",
+        "fg_muted": "#434655",
+        "focus_ring": "#2563eb"
+      }
+    },
+    "sovera.dark": {
+      "role": "dark Pro face (docs/design.md canonical Pro face)",
+      "bg_primary": "#0b1326",
+      "fg_primary": "#dae2fd",
+      "accent_primary": "#06b6d4",
+      "extended_tokens": {
+        "bg_pane": "#0f172a",
+        "bg_row_selected": "#164e63",
+        "border_subtle": "#334155",
+        "fg_muted": "#bcc9cd",
+        "focus_ring": "#22d3ee"
+      }
+    },
+    "sovera.high-contrast": {
+      "role": "bundled high-contrast theme shared by both faces (ADR-0015)",
+      "bg_primary": "#ffffff",
+      "fg_primary": "#000000",
+      "accent_primary": "#003d99",
+      "extended_tokens": {
+        "bg_row_selected": "#ffe680",
+        "border_subtle": "#000000",
+        "fg_muted": "#1a1a1a",
+        "focus_ring": "#000000"
+      }
+    }
+  },
+  "seed_values_in_sovera_theme_crate": {
+    "note": "M0 seeds in crates/sovera-theme/src/lib.rs::bundled(); superseded for GUI faces by canonical M3 above. Kept here so the drift is auditable, not silently overwritten.",
+    "sovera.light": { "bg_primary": "#f7f8fa", "fg_primary": "#1b1e26", "accent_primary": "#2f6fed" },
+    "sovera.dark": { "bg_primary": "#14161c", "fg_primary": "#e6e9f0", "accent_primary": "#5b9dff" }
+  },
+  "brand_colours": {
+    "sovera-blue": { "hex": "#2563eb", "token": "sovera.light accent_primary", "usage": "folder body in the primary mark; light-theme selection and links" },
+    "sovera-cyan": { "hex": "#06b6d4", "token": "sovera.dark accent_primary", "usage": "folder tab in the primary mark; dark-theme accent; social-card rule" },
+    "sovera-focus-cyan": { "hex": "#22d3ee", "token": "sovera.dark focus_ring", "usage": "reserved for dark focus affordances; not used in the logo" },
+    "sovera-night": { "hex": "#0b1326", "token": "sovera.dark bg_primary", "usage": "app-icon tile; Android adaptive background; social-card ground" },
+    "sovera-night-pane": { "hex": "#0f172a", "token": "sovera.dark bg_pane", "usage": "inner tile on the social card (tile-on-ground separation)" },
+    "sovera-ink": { "hex": "#0b1c30", "token": "sovera.light fg_primary", "usage": "wordmark on light grounds; mono-dark default colour" },
+    "sovera-paper": { "hex": "#f8f9ff", "token": "sovera.light bg_primary", "usage": "mono-light default colour (light artwork for dark grounds)" },
+    "sovera-mist": { "hex": "#dae2fd", "token": "sovera.dark fg_primary", "usage": "wordmark and tagline on dark grounds" },
+    "sovera-hc-blue": { "hex": "#003d99", "token": "sovera.high-contrast accent_primary", "usage": "high-contrast accent; not used in the primary mark" }
+  },
+  "contrast_ratios": {
+    "note": "WCAG 2.x relative-luminance ratios computed from the hex values above (python3, sRGB). fg on bg must be >= 4.5 (text) and accent on bg >= 3.0 (large/UI), per crates/sovera-theme/tests/contrast_lint.rs.",
+    "fg_primary_on_bg_primary": { "sovera.light": 16.34, "sovera.dark": 14.34, "sovera.high-contrast": 21.0 },
+    "accent_primary_on_bg_primary": { "sovera.light": 4.92, "sovera.dark": 7.62, "sovera.high-contrast": 9.87 },
+    "brand_pairs": {
+      "sovera-ink on sovera-paper (wordmark on light)": 16.34,
+      "sovera-mist on sovera-night (wordmark on dark)": 14.34,
+      "sovera-cyan on sovera-night (folder tab, social rule)": 7.62,
+      "white on sovera-blue (not used in mark)": 5.17,
+      "white on sovera-cyan (not used in mark; avoid for text)": 2.43
+    }
+  },
+  "typography": {
+    "wordmark_font_stack": "Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+    "wordmark_weight": 700,
+    "wordmark_case": "uppercase, letter-spacing approximately 0.105em (8 units at 76px in logo-horizontal.svg)",
+    "ui_font_basis": "Inter (docs/design.md; gui/app/ui/app.slint default-font-family). Technical text: JetBrains Mono."
+  },
+  "usage_rules": [
+    "Derive brand artwork from these tokens only; do not introduce unrelated hues.",
+    "The two folder tones are fixed pairings: body sovera-blue, tab sovera-cyan. Never swap them.",
+    "Mono variants use currentColor; the baked-in default colour is sovera-paper (mono-light, for dark grounds) or sovera-ink (mono-dark, for light grounds). Consumers may override via CSS color.",
+    "High-contrast contexts use the sovera.high-contrast tokens and must never rely on colour alone (docs/design.md)."
+  ]
+}

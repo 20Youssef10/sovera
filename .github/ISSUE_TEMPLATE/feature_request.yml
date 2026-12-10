@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest an improvement for the GUI, TUI, CLI, Android app or extensions
+title: "feat: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Suspected security vulnerability?** Do not describe it here — report privately via GitHub Security Advisories, see [SECURITY.md](https://github.com/20Youssef10/sovera/blob/main/SECURITY.md).
+
+        Please search existing issues first and check [docs/roadmap.md](https://github.com/20Youssef10/sovera/blob/main/docs/roadmap.md): some ideas are already scheduled, and remote/cloud backends are deliberately post-1.0 (1.1/1.2).
+  - type: dropdown
+    id: face
+    attributes:
+      label: Affected face
+      description: Which face(s) should gain this? Ideas that work in the shared core (all faces) are usually the strongest.
+      options:
+        - GUI (desktop Slint app)
+        - TUI (terminal interface, `sovera tui`)
+        - CLI (`sovera` subcommands, JSON output)
+        - Android app
+        - Extension companion (`sovera-extwasm`) or extensions
+        - All faces (shared core)
+        - Packaging / installation
+        - Documentation
+        - Not sure / other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What job or workflow is currently hard or impossible, and for whom? Describe the problem, not yet the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What would you like SOVERA to do? For CLI ideas, sketch the command and `--json` shape; for GUI ideas, sketch the interaction and keyboard/screen-reader behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or other approaches you considered and why this proposal fits better.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Related issues, roadmap items, accessibility or internationalisation considerations, or anything else relevant. Do not include secrets or credential-bearing paths.
