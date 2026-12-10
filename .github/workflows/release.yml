@@ -22,7 +22,7 @@ on:
         description: 'Version to prepare (also used in the single artefact name)'
         type: string
         required: false
-        default: '0.1.0-alpha.1'
+        default: '0.1.0-alpha.2'
       publish:
         description: 'Publish a GitHub Release at the end (default false = prepare only; owner requested publish capability 2026-12-10 — first public release 0.1.0-alpha.1 publishes as a pre-release)'
         type: boolean
@@ -126,7 +126,7 @@ jobs:
     name: desktop (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     needs: preflight
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -152,8 +152,25 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binaries (CLI + extension companion)
+      # Slint native build dependencies (Linux): mirrors ci.yml gui-spike so
+      # the GUI binary below links against fontconfig/xkbcommon/GL/Wayland.
+      - name: Install Slint native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+
+      - name: Build release binaries (CLI/TUI + extension companion)
         run: cargo build --release -p sovera-term -p sovera-extwasm --locked --target ${{ matrix.target }}
+
+      # Slint GUI binary (sovera-gui[.exe], gui/app default bin): built with
+      # the same feature and debug-info env as ci.yml gui-spike, which proves
+      # this package builds on ubuntu/windows/macos runners. Shipped in the
+      # desktop archives and the NSIS installer; .deb/.rpm stay CLI/TUI-only.
+      - name: Build release GUI binary (Slint)
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+        run: cargo build --release -p sovera-gui --features gui --locked --target ${{ matrix.target }}
 
       # Desktop code-signing stubs (ADR-0018 D1D): gated on every secret
       # being present; values are env-scoped and never printed. Absent
@@ -193,6 +210,9 @@ jobs:
           codesign --force --options runtime --timestamp \
             --sign "Developer ID Application" \
             "target/${{ matrix.target }}/release/sovera" || echo "WARN: codesign failed (stub)" >> "$GITHUB_STEP_SUMMARY"
+          codesign --force --options runtime --timestamp \
+            --sign "Developer ID Application" \
+            "target/${{ matrix.target }}/release/sovera-gui" || echo "WARN: codesign of sovera-gui failed (stub)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Detect Azure signing secrets (Windows)
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -239,6 +259,7 @@ jobs:
             /dlib "$AZURE_DLIB" /dmdf "$meta" \
             "target/${{ matrix.target }}/release/sovera.exe" \
             "target/${{ matrix.target }}/release/sovera-extwasm.exe" \
+            "target/${{ matrix.target }}/release/sovera-gui.exe" \
             || echo "WARN: Azure signtool failed (stub)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Archive binary and write SHA-256 sidecar
@@ -252,7 +273,8 @@ jobs:
           bash packaging/release/make_archive.sh \
             "target/${{ matrix.target }}/release/sovera${exe}" \
             "${{ matrix.target }}" "${{ inputs.version }}" release-out \
-            "target/${{ matrix.target }}/release/sovera-extwasm${exe}"
+            "target/${{ matrix.target }}/release/sovera-extwasm${exe}" \
+            "target/${{ matrix.target }}/release/sovera-gui${exe}"
 
       - name: Notarise macOS archive (gated, best effort stub)
         if: matrix.target == 'x86_64-apple-darwin' && env.HAVE_APPLE_SIGNING == 'true'
@@ -434,6 +456,7 @@ jobs:
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath staging -Force
           if (-not (Test-Path staging/sovera.exe)) { throw "sovera.exe missing after extract" }
           if (-not (Test-Path staging/sovera-extwasm.exe)) { throw "sovera-extwasm.exe missing after extract" }
+          if (-not (Test-Path staging/sovera-gui.exe)) { throw "sovera-gui.exe missing after extract" }
 
       - name: Ensure NSIS (makensis)
         shell: pwsh
@@ -912,9 +935,16 @@ jobs:
             echo "Artefacts were built in GitHub Actions and promoted unchanged (no per-environment rebuild)."
             echo "Built from commit ${GITHUB_SHA} in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
             echo
+            numeric_version=$(printf '%s' "$VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+            echo "Versioning: archives and binaries carry the full v${VERSION}; the .deb, .rpm and NSIS version-info use the numeric version ${numeric_version} because Debian, RPM and Windows VI version rules require a numeric form."
+            echo
             echo "## Highlights"
             echo
-            echo "- (Placeholder — highlights to be completed by the release owner.)"
+            echo "- First public pre-release of SOVERA (v${VERSION})."
+            echo "- Windows, macOS and Linux desktop archives with the terminal CLI/TUI (\`sovera\`), the Slint GUI (\`sovera-gui\`) and the \`sovera-extwasm\` companion."
+            echo "- Signed Android APKs (GA keystore, CN=SOVERA GA) for arm64-v8a, armeabi-v7a and x86_64."
+            echo "- .deb and .rpm packages (terminal faces) plus GPG-signed apt and RPM repositories."
+            echo "- SHA256SUMS with Ed25519 signatures over every artefact."
             echo
             echo "## Signing"
             echo
@@ -935,6 +965,12 @@ jobs:
             fi
             echo "- Unsigned pending accounts: macOS signing/notarisation and Windows Authenticode are not applied in this run (no Apple/Azure account secrets configured); desktop archives and .deb/.rpm package files themselves are covered only by the SHA-256/Ed25519 sidecars above, where present."
             echo
+            echo "## Platform notes"
+            echo
+            echo "- macOS ships raw binaries in the tarball (no .app bundle yet); run \`sovera-gui\` or \`sovera\` directly from the extracted archive."
+            echo "- The .deb and .rpm packages contain the terminal faces only (\`sovera\` CLI/TUI + \`sovera-extwasm\` companion); the GUI binary ships in the desktop archives."
+            echo "- Windows installs \`sovera.exe\`, \`sovera-gui.exe\` and \`sovera-extwasm.exe\` via Sovera-Setup.exe."
+            echo
             echo "## Benchmarks (M4 mobile budgets)"
             echo
             echo "| Budget | Target | Evidence | Status |"
@@ -953,7 +989,7 @@ jobs:
             echo "## Security summary"
             echo
             echo "Dependency-audit status, Android signing configuration and the security checklist are recorded in docs/m4-security.md."
-            echo "APKs are unsigned unless all five signing secrets were present in the build job; no key material is stored in this repository."
+            echo "Android signing configuration and key custody are recorded in docs/release-signing.md; no key material is stored in this repository."
             echo
             echo "## Requirement-traced changelog (M4 exit criteria)"
             echo
@@ -1179,21 +1215,67 @@ jobs:
             *-* ) prerelease_args+=(--prerelease); echo "Version ${VERSION} contains '-': publishing as a GitHub pre-release (--prerelease)." ;;
           esac
           # Upload every staged file except RELEASE_NOTES.md (used as the
-          # release notes). Nested checksum files can repeat a basename
-          # (e.g. linux-packages/SHA256SUMS vs the top-level SHA256SUMS);
-          # GitHub asset names must be unique, so keep the shallowest
-          # (sort order puts top-level files first) and skip duplicates.
+          # release notes). GitHub asset names must be unique, and staged
+          # basenames repeat across artefact dirs (apt Release/Packages per
+          # arch, duplicate .deb copies, the .rpm in linux-packages/ and
+          # rpm-repo/). Never skip a file: the first occurrence keeps the
+          # basename and later collisions upload under a slug prefix taken
+          # from their staged relative path (slashes become '-'), e.g.
+          # apt-repo/dists/bookworm/main/binary-arm64/Release uploads as
+          # apt-repo-dists-bookworm-main-binary-arm64-Release. Special case:
+          # the GPG-signed RPM under rpm-repo/ is canonical for its basename
+          # (sovera-<v>-1.x86_64.rpm); the unsigned linux-packages copy of
+          # the same basename uploads renamed unsigned-<basename> with a
+          # warning. Every rename is printed to the step summary. Files are
+          # copied into a flat upload dir because gh names assets by the
+          # basename of the path it is given.
           declare -A seen=()
-          assets=()
+          declare -A signed_bases=()
+          staged=()
           while IFS= read -r -d '' f; do
+            staged+=("$f")
+          done < <(find release-staging -type f ! -name 'RELEASE_NOTES.md' -print0 | LC_ALL=C sort -z)
+          for f in "${staged[@]}"; do
+            case "$f" in
+              release-staging/rpm-repo/*.rpm) signed_bases["$(basename "$f")"]=1 ;;
+            esac
+          done
+          upload_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$upload_dir"
+          assets=()
+          for f in "${staged[@]}"; do
             base="$(basename "$f")"
-            if [ -n "${seen[$base]:-}" ]; then
-              echo "Skipping duplicate asset name '${base}' (${f}); shallowest staged copy uploads."
-              continue
+            candidate="$base"
+            is_signed_rpm=false
+            case "$f" in
+              release-staging/rpm-repo/*.rpm) is_signed_rpm=true ;;
+            esac
+            if [ "$is_signed_rpm" = false ] && [ -n "${signed_bases[$base]:-}" ]; then
+              case "$f" in
+                *.rpm)
+                  candidate="unsigned-${base}"
+                  echo "- WARN: unsigned RPM copy $f renamed to $candidate for upload (signed rpm-repo copy uploads under canonical $base)." >> "$GITHUB_STEP_SUMMARY" ;;
+                *)
+                  rel="${f#release-staging/}"
+                  candidate="${rel//\//-}" ;;
+              esac
+            elif [ -n "${seen[$candidate]:-}" ]; then
+              rel="${f#release-staging/}"
+              candidate="${rel//\//-}"
             fi
-            seen["$base"]=1
-            assets+=("$f")
-          done < <(find release-staging -type f ! -name 'RELEASE_NOTES.md' -print0 | sort -z)
+            n=2
+            base_candidate="$candidate"
+            while [ -n "${seen[$candidate]:-}" ]; do
+              candidate="${base_candidate}-${n}"
+              n=$((n + 1))
+            done
+            if [ "$candidate" != "$base" ]; then
+              echo "- Renamed for upload: $f -> $candidate" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            seen["$candidate"]=1
+            cp "$f" "$upload_dir/$candidate"
+            assets+=("$upload_dir/$candidate")
+          done
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "ERROR: no artefacts staged for publication." >&2
             exit 1

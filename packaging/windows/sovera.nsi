@@ -1,7 +1,7 @@
 ; SOVERA Windows installer (NSIS) — per-user, no admin required.
 ;
 ; Built by the `installer` job in .github/workflows/release.yml with:
-;   makensis -DSTAGING_DIR=<dir with sovera.exe + sovera-extwasm.exe> \
+;   makensis -DSTAGING_DIR=<dir with sovera.exe + sovera-extwasm.exe + sovera-gui.exe> \
 ;            -DVERSION=<release version> -DVI_VERSION=<x.y.z.0> \
 ;            packaging/windows/sovera.nsi
 ; Output: Sovera-Setup.exe next to this script's working directory.
@@ -43,6 +43,13 @@ VIAddVersionKey "CompanyName" "SOVERA contributors"
 VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 VIAddVersionKey "FileVersion" "${VI_VERSION}"
 
+; Brand icon (committed at packaging/brand/sovera.ico). The path is relative
+; to this script's directory (packaging/windows/), so it resolves no matter
+; whether makensis is invoked from the repo root (release.yml installer job,
+; ci.yml packaging NSIS smoke) or from packaging/windows/.
+!define MUI_ICON "..\brand\sovera.ico"
+!define MUI_UNICON "..\brand\sovera.ico"
+
 !include "MUI2.nsh"
 
 !define MUI_ABORTWARNING
@@ -58,11 +65,13 @@ Section "SOVERA" SecMain
   SetOutPath "$INSTDIR"
   File "${STAGING_DIR}\sovera.exe"
   File "${STAGING_DIR}\sovera-extwasm.exe"
+  File "${STAGING_DIR}\sovera-gui.exe"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\SOVERA"
   CreateShortcut "$SMPROGRAMS\SOVERA\SOVERA.lnk" "$INSTDIR\sovera.exe"
+  CreateShortcut "$SMPROGRAMS\SOVERA\SOVERA GUI.lnk" "$INSTDIR\sovera-gui.exe"
 
   WriteRegStr HKCU "Software\SOVERA" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\SOVERA" "Version" "${VERSION}"
@@ -77,9 +86,11 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\sovera.exe"
   Delete "$INSTDIR\sovera-extwasm.exe"
+  Delete "$INSTDIR\sovera-gui.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\SOVERA\SOVERA.lnk"
+  Delete "$SMPROGRAMS\SOVERA\SOVERA GUI.lnk"
   RMDir "$SMPROGRAMS\SOVERA"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SOVERA"
   DeleteRegKey HKCU "Software\SOVERA"

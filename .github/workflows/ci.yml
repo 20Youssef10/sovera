@@ -282,6 +282,7 @@ jobs:
           New-Item -ItemType Directory -Force staging | Out-Null
           '' | Set-Content staging/sovera.exe
           '' | Set-Content staging/sovera-extwasm.exe
+          '' | Set-Content staging/sovera-gui.exe
           & $makensisPath "-DSTAGING_DIR=$((Resolve-Path staging).Path)" packaging/windows/sovera.nsi
 
   docs:

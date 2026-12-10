@@ -16,10 +16,12 @@ Source0:        sovera-%{version}.tar.gz
 BuildArch:      x86_64
 
 %description
-SOVERA is a file manager with terminal CLI, TUI and desktop faces, built
-on a shared virtual-filesystem core with a sandboxed extension host.
-This package ships the `sovera` CLI binary and the `sovera-extwasm`
-companion used by WebAssembly extensions.
+SOVERA is a file manager with terminal CLI and TUI faces, built on a
+shared virtual-filesystem core with a sandboxed extension host. This
+package ships the terminal faces only: the `sovera` CLI/TUI binary and
+the `sovera-extwasm` companion used by WebAssembly extensions. The
+Slint GUI binary (`sovera-gui`) is not in this package; it ships in the
+desktop archives on the GitHub release page.
 
 %prep
 %setup -q -c -T
