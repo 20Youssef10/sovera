@@ -23,3 +23,10 @@ tokio = { workspace = true, features = ["io-util", "time"] }
 
 [dev-dependencies]
 tokio.workspace = true
+# Archive conformance invocation (tests/archive_conformance.rs): the
+# read-only subset runs against a real ArchiveBackend mounted from a zip
+# fixture written with the zip crate. The dev-dependency cycle with
+# sovera-archive (which dev-depends on this crate for its ISO fixture) is
+# the standard Cargo pattern and only affects this crate's own tests.
+sovera-archive = { path = "../sovera-archive" }
+zip.workspace = true

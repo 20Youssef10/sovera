@@ -7,18 +7,32 @@
 //! `/nested/gamma.md`). The root directory always exists; every other path
 //! must be inserted or created before it can be listed. Entries, file bytes
 //! and directory paths live in `RwLock`-guarded collections, so operations
-//! work through `&self` and children are returned sorted by name.
+//! work through `&self`. Listings are returned in insertion order, not
+//! name order: like `LocalBackend`'s raw `readdir` order, the sequence is
+//! unspecified by the trait contract, so a caller that forgets to sort
+//! fails here just as it would against a real directory listing.
 //!
-//! File writers commit their buffered bytes on flush, shutdown or drop, so a
-//! caller that writes and then opens the same path for reading sees the new
-//! content without any extra plumbing.
+//! File writers mirror a buffered writer over a real file: `open_write`
+//! truncates or creates the entry immediately, written bytes stay in the
+//! writer's buffer until `flush` or `shutdown` publishes them, and dropping
+//! a writer with unflushed bytes discards those bytes (the truncation
+//! remains). A caller bug that forgets to flush therefore loses data here
+//! exactly as it would against `LocalBackend`.
+//!
+//! Entries created or written through this backend carry a real
+//! modification time (Unix seconds), matching `LocalBackend`'s reported
+//! mtimes instead of masking time-based logic behind `None`. Tests that
+//! need a specific timestamp can set one explicitly with
+//! [`MemoryVfs::set_modified`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_vfs::{
     BackendCaps, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath,
@@ -34,12 +48,19 @@ const MAX_RENAME_CANDIDATES: u32 = 10_000;
 /// The backend owns no OS resources and is cheap to build, which makes it the
 /// default fake for unit tests. It advertises `"memory"` as its scheme and
 /// deliberately supports neither symlinks nor hard links. There is no host
-/// recycle bin, so [`RemoveMode::Trash`] behaves like a permanent removal.
+/// recycle bin, so [`RemoveMode::Trash`] degrades to a permanent removal —
+/// documented here as the trait contract allows for backends without a
+/// recycle bin. Listings follow insertion order rather than name order (see
+/// the module docs), and entries carry real modification times that tests
+/// can override with [`Self::set_modified`].
 #[derive(Debug)]
 pub struct MemoryVfs {
     entries: Arc<RwLock<BTreeMap<String, Entry>>>,
     files: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
     dirs: Arc<RwLock<BTreeSet<String>>>,
+    /// Insertion sequence per canonical path, backing the listing order.
+    order: Arc<RwLock<BTreeMap<String, u64>>>,
+    next_order: Arc<AtomicU64>,
 }
 
 impl MemoryVfs {
@@ -51,6 +72,8 @@ impl MemoryVfs {
             entries: Arc::new(RwLock::new(BTreeMap::new())),
             files: Arc::new(RwLock::new(BTreeMap::new())),
             dirs: Arc::new(RwLock::new(dirs)),
+            order: Arc::new(RwLock::new(BTreeMap::new())),
+            next_order: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -89,6 +112,44 @@ impl MemoryVfs {
         self.write_file(path, content);
     }
 
+    /// Sets the modification time reported for `path` (Unix seconds).
+    ///
+    /// Entries otherwise carry the real clock time at creation or write,
+    /// like `LocalBackend` does. Tests for time-sensitive policies (for
+    /// example [`ConflictPolicy::Compare`]) set explicit timestamps here so
+    /// the expected outcome is seeded by the test rather than derived from
+    /// whatever the backend happens to report.
+    ///
+    /// Returns `false` when no entry exists at `path`.
+    pub fn set_modified(&self, path: &str, modified: Option<i64>) -> bool {
+        let Some(key) = canonical_key(path) else {
+            return false;
+        };
+        let Ok(mut entries) = self.entries.write() else {
+            return false;
+        };
+        match entries.get_mut(&key) {
+            Some(entry) => {
+                entry.modified = modified;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records the insertion sequence of `key` unless it already has one.
+    ///
+    /// Overwriting an existing entry keeps its original position, matching
+    /// how a real directory entry keeps its slot when its content changes.
+    fn assign_order(&self, key: &str) {
+        if let Ok(mut order) = self.order.write()
+            && !order.contains_key(key)
+        {
+            let sequence = self.next_order.fetch_add(1, Ordering::SeqCst);
+            order.insert(key.to_owned(), sequence);
+        }
+    }
+
     /// Shared insertion path for the public `&mut self` API and for the
     /// conformance [`FixtureWriter`](crate::conformance::FixtureWriter) impl,
     /// which inserts through `&self`.
@@ -105,6 +166,7 @@ impl MemoryVfs {
         if let Ok(mut entries) = self.entries.write() {
             entries.insert(key.clone(), entry);
         }
+        self.assign_order(&key);
         match kind {
             EntryKind::Dir => {
                 if let Ok(mut dirs) = self.dirs.write() {
@@ -222,24 +284,42 @@ impl VfsBackend for MemoryVfs {
 
     async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
         let key = path.as_str();
-        let Ok(entries) = self.entries.read() else {
-            return Err(VfsError::Io("memory backend lock poisoned".to_owned()));
-        };
-        let is_directory = key == "/"
-            || entries
-                .get(key)
-                .is_some_and(|entry| entry.kind == EntryKind::Dir);
-        if !is_directory {
-            return Err(VfsError::NotFound(key.to_owned()));
-        }
+        let children: Vec<(String, Entry)> = {
+            let Ok(entries) = self.entries.read() else {
+                return Err(VfsError::Io("memory backend lock poisoned".to_owned()));
+            };
+            let is_directory = key == "/"
+                || entries
+                    .get(key)
+                    .is_some_and(|entry| entry.kind == EntryKind::Dir);
+            if !is_directory {
+                return Err(VfsError::NotFound(key.to_owned()));
+            }
 
-        let mut children: Vec<Entry> = entries
-            .iter()
-            .filter(|&(child, _)| parent_of(child) == Some(key))
-            .map(|(_, entry)| entry.clone())
+            entries
+                .iter()
+                .filter(|&(child, _)| parent_of(child) == Some(key))
+                .map(|(child, entry)| (child.clone(), entry.clone()))
+                .collect()
+        };
+
+        // Insertion order, deliberately not name order: the trait leaves
+        // ordering unspecified, and a name-sorted fake would mask callers
+        // that forget to sort. Entries without a sequence (only possible
+        // for the synthetic root, which is never a child) sort last by name.
+        let sequences: BTreeMap<String, u64> = self
+            .order
+            .read()
+            .map_err(|_| VfsError::Io("memory backend lock poisoned".to_owned()))?
+            .clone();
+        let mut children: Vec<(u64, Entry)> = children
+            .into_iter()
+            .map(|(child, entry)| (sequences.get(&child).copied().unwrap_or(u64::MAX), entry))
             .collect();
-        children.sort_by_key(|entry| entry.name.clone());
-        Ok(children)
+        children.sort_by(|left, right| {
+            left.0.cmp(&right.0).then_with(|| left.1.name.cmp(&right.1.name))
+        });
+        Ok(children.into_iter().map(|(_, entry)| entry).collect())
     }
 
     async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
@@ -292,6 +372,9 @@ impl VfsBackend for MemoryVfs {
         }
         if let Ok(mut dirs) = self.dirs.write() {
             dirs.retain(|candidate| keep(candidate));
+        }
+        if let Ok(mut order) = self.order.write() {
+            order.retain(|candidate, _| keep(candidate));
         }
         Ok(())
     }
@@ -346,20 +429,30 @@ impl VfsBackend for MemoryVfs {
             self.remove(to, RemoveMode::Permanent).await?;
         }
 
-        let mut entry_guard = self.entries.write().map_err(lock_error)?;
-        let mut file_guard = self.files.write().map_err(lock_error)?;
-        let mut dir_guard = self.dirs.write().map_err(lock_error)?;
-        for (key, entry) in moved_entries {
-            let entry = derive_entry(&key, entry);
-            if entry.kind == EntryKind::Dir {
-                dir_guard.insert(key.clone());
-            } else {
-                dir_guard.remove(&key);
+        let moved_keys: Vec<String> = {
+            let mut entry_guard = self.entries.write().map_err(lock_error)?;
+            let mut file_guard = self.files.write().map_err(lock_error)?;
+            let mut dir_guard = self.dirs.write().map_err(lock_error)?;
+            let mut keys = Vec::with_capacity(moved_entries.len());
+            for (key, entry) in moved_entries {
+                let entry = derive_entry(&key, entry);
+                if entry.kind == EntryKind::Dir {
+                    dir_guard.insert(key.clone());
+                } else {
+                    dir_guard.remove(&key);
+                }
+                entry_guard.insert(key.clone(), entry);
+                keys.push(key);
             }
-            entry_guard.insert(key, entry);
-        }
-        for (key, content) in moved_files {
-            file_guard.insert(key, content);
+            for (key, content) in moved_files {
+                file_guard.insert(key, content);
+            }
+            keys
+        };
+        // The removals above cleared the old sequences, so each moved entry
+        // takes a fresh position at the end of its new parent's listing.
+        for key in &moved_keys {
+            self.assign_order(key);
         }
         Ok(())
     }
@@ -434,18 +527,26 @@ impl VfsBackend for MemoryVfs {
         {
             return Err(VfsError::Io(format!("{path}: is a directory")));
         }
+        // `File::create` semantics: the entry appears (or is truncated)
+        // immediately, before any bytes are written. The writer's buffer
+        // then holds unflushed bytes that only `flush`/`shutdown` publish.
+        self.write_file(key, &[]);
         Ok(Box::new(MemoryFileWriter {
             key: key.to_owned(),
             entries: Arc::clone(&self.entries),
             files: Arc::clone(&self.files),
             dirs: Arc::clone(&self.dirs),
             buffer: Vec::new(),
-            committed: false,
         }))
     }
 }
 
-/// An [`AsyncWrite`] that commits buffered bytes into a [`MemoryVfs`].
+/// A buffered [`AsyncWrite`] over a [`MemoryVfs`] entry.
+///
+/// Bytes accumulate in `buffer`; only `flush` and `shutdown` publish them.
+/// Dropping the writer discards whatever remains unflushed — the entry
+/// itself was already created or truncated by `open_write`, exactly as
+/// `File::create` truncates before a buffered writer loses its buffer.
 #[derive(Debug)]
 struct MemoryFileWriter {
     key: String,
@@ -453,7 +554,6 @@ struct MemoryFileWriter {
     files: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
     dirs: Arc<RwLock<BTreeSet<String>>>,
     buffer: Vec<u8>,
-    committed: bool,
 }
 
 impl MemoryFileWriter {
@@ -469,7 +569,6 @@ impl MemoryFileWriter {
             );
             files.insert(self.key.clone(), content);
             dirs.remove(&self.key);
-            self.committed = true;
         }
     }
 }
@@ -482,7 +581,6 @@ impl AsyncWrite for MemoryFileWriter {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.buffer.extend_from_slice(bytes);
-        this.committed = false;
         Poll::Ready(Ok(bytes.len()))
     }
 
@@ -497,13 +595,8 @@ impl AsyncWrite for MemoryFileWriter {
     }
 }
 
-impl Drop for MemoryFileWriter {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.commit();
-        }
-    }
-}
+// Deliberately no `Drop` commit: unflushed bytes are lost on drop, matching
+// a buffered writer over a real file. Previously flushed bytes stay.
 
 /// Normalises a path string through [`VfsPath::parse`].
 fn canonical_key(path: &str) -> Option<String> {
@@ -526,13 +619,21 @@ fn derive_entry(key: &str, entry: Entry) -> Entry {
     }
 }
 
+/// Current Unix time in seconds, for entry `modified` stamps.
+fn now_secs() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+}
+
 /// Builds a directory entry with no derived metadata yet.
 fn dir_entry() -> Entry {
     Entry {
         name: String::new(),
         kind: EntryKind::Dir,
         size: 0,
-        modified: None,
+        modified: now_secs(),
         read_only: false,
         hidden: false,
         extension: None,
@@ -545,7 +646,7 @@ fn file_entry(content: &[u8]) -> Entry {
         name: String::new(),
         kind: EntryKind::File,
         size: content.len() as u64,
-        modified: None,
+        modified: now_secs(),
         read_only: false,
         hidden: false,
         extension: None,
@@ -639,7 +740,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_root_sorted_and_derives_metadata() {
+    async fn lists_root_in_insertion_order_and_derives_metadata() {
         let mut backend = MemoryVfs::new();
         backend.insert_file("/beta.rs", b"fn main() {}");
         backend.insert_file("/alpha.txt", b"alpha");
@@ -648,7 +749,13 @@ mod tests {
 
         let entries = backend.read_dir(&root()).await.expect("read root");
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, [".hidden", "alpha.txt", "beta.rs", "nested"]);
+        // Insertion order, not name order: the trait leaves ordering
+        // unspecified, so the fake must not guarantee a sorted listing.
+        assert_eq!(names, ["beta.rs", "alpha.txt", "nested", ".hidden"]);
+        assert!(
+            entries.iter().all(|entry| entry.modified.is_some()),
+            "inserted entries carry a real modification time: {entries:?}"
+        );
 
         let hidden = entries
             .iter()
@@ -729,20 +836,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_are_visible_when_the_writer_is_dropped() {
+    async fn flushed_writes_are_visible_to_readers() {
         let backend = MemoryVfs::new();
-        let path = VfsPath::parse("/dropped.txt").expect("file path");
+        let path = VfsPath::parse("/flushed.txt").expect("file path");
         {
             let mut writer = backend.open_write(&path).await.expect("open writer");
-            writer
-                .write_all(b"committed on drop")
-                .await
-                .expect("write bytes");
+            writer.write_all(b"committed on flush").await.expect("write");
+            writer.flush().await.expect("flush");
         }
 
         let mut reader = backend.open_read(&path).await.expect("open reader");
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.expect("read bytes");
-        assert_eq!(bytes, b"committed on drop".to_vec());
+        assert_eq!(bytes, b"committed on flush".to_vec());
+    }
+
+    #[tokio::test]
+    async fn unflushed_writes_are_lost_when_the_writer_is_dropped() {
+        let mut backend = MemoryVfs::new();
+        backend.insert_file("/existing.txt", b"previous content");
+        let path = VfsPath::parse("/existing.txt").expect("file path");
+        let created = VfsPath::parse("/created.txt").expect("file path");
+        {
+            let mut writer = backend.open_write(&path).await.expect("open writer");
+            writer
+                .write_all(b"never flushed")
+                .await
+                .expect("write bytes");
+            // No flush or shutdown: dropping loses the buffered bytes, but
+            // the truncation from `open_write` remains (File::create).
+            let entry = backend.metadata(&path).await.expect("truncated entry");
+            assert_eq!(entry.size, 0, "open_write truncates immediately");
+        }
+        {
+            let mut writer = backend.open_write(&created).await.expect("open writer");
+            writer.write_all(b"also lost").await.expect("write bytes");
+        }
+
+        let mut reader = backend.open_read(&path).await.expect("open reader");
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.expect("read bytes");
+        assert!(bytes.is_empty(), "unflushed bytes must not survive drop");
+
+        let created_entry = backend
+            .metadata(&created)
+            .await
+            .expect("created entry exists after open_write");
+        assert_eq!(created_entry.size, 0);
+    }
+
+    #[tokio::test]
+    async fn compare_uses_settable_modified_times() {
+        use sovera_vfs::ConflictPolicy;
+
+        let mut backend = MemoryVfs::new();
+        backend.insert_file("/source.txt", b"compare-me");
+        backend.insert_file("/dest.txt", b"XXXXXXXXXX");
+        let source = VfsPath::parse("/source.txt").expect("source path");
+        let dest = VfsPath::parse("/dest.txt").expect("dest path");
+
+        assert!(!backend.set_modified("/nope.txt", Some(1)));
+        assert!(backend.set_modified("/source.txt", Some(1_700_000_000)));
+        assert!(backend.set_modified("/dest.txt", Some(1_700_000_000)));
+
+        // Same size and same seeded mtime: Compare skips even though the
+        // contents differ, because the policy is a cheap change detector.
+        let copied = backend
+            .copy_file(&source, &dest, ConflictPolicy::Compare)
+            .await
+            .expect("compare copy");
+        assert_eq!(copied, 0);
+        let mut reader = backend.open_read(&dest).await.expect("open dest");
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.expect("read dest");
+        assert_eq!(bytes, b"XXXXXXXXXX".to_vec());
+
+        // A newer destination mtime flips the same comparison to a copy.
+        assert!(backend.set_modified("/source.txt", Some(1_700_000_100)));
+        let copied = backend
+            .copy_file(&source, &dest, ConflictPolicy::Compare)
+            .await
+            .expect("compare copy after mtime bump");
+        assert_eq!(copied, 10);
+        let mut reader = backend.open_read(&dest).await.expect("open dest again");
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.expect("read dest again");
+        assert_eq!(bytes, b"compare-me".to_vec());
     }
 }

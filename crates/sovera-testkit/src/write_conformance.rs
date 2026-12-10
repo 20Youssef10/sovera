@@ -5,12 +5,21 @@
 //!
 //! [`assert_write_contract`] exercises the mutating half of the VFS contract
 //! once and returns human-readable failures instead of panicking, so the same
-//! suite can run against the local backend and the in-memory fake. It covers
-//! directory creation, metadata, content round-trips, renaming, all four
-//! copy-conflict policies and permanent removal.
+//! suite can run against the local backend, the in-memory fake and (through
+//! the SAF fixtures) the SAF backend. It covers
+//! directory creation, metadata, content round-trips, renaming (including
+//! directory subtrees), all four copy-conflict policies, missing-source
+//! copy errors, `open_write` on a directory or under a missing parent, and
+//! removal in both modes.
 //!
 //! Every check seeds its own files under the supplied root, which keeps the
 //! checks independent of one another and of the read-conformance fixtures.
+//!
+//! Backends with a documented contract divergence pass
+//! [`WriteContractOptions`] to [`assert_write_contract_with_options`]
+//! instead of weakening the default suite silently.
+
+use std::time::Duration;
 
 use sovera_vfs::{ConflictPolicy, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,12 +27,49 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Sub-directory the suite creates under the caller's root.
 const WORK_DIRECTORY: &str = "sovera-write-conformance";
 
+/// Documented divergences a backend may declare instead of meeting a check.
+///
+/// The default suite encodes the trait contract as written. A backend whose
+/// platform cannot honour one clause (SAF's `renameDocument` cannot replace
+/// an occupied name atomically) declares it here, so the divergence is a
+/// visible, reviewed option rather than a silently weakened check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteContractOptions {
+    /// Whether `rename` replaces an occupied destination.
+    ///
+    /// The trait contract says an existing destination is replaced. SAF
+    /// refuses the collision instead (see `SafBackend::rename` in
+    /// `sovera-vfs`), so the SAF run sets this to `false` and the occupied
+    /// half of the rename check is skipped for that backend only.
+    pub rename_replaces_occupied: bool,
+}
+
+impl Default for WriteContractOptions {
+    fn default() -> Self {
+        Self {
+            rename_replaces_occupied: true,
+        }
+    }
+}
+
 /// Runs the write contract against `backend` at `root`.
 ///
 /// The returned vector is empty when every check passes. `root` must name a
 /// directory the backend can write to; the suite creates its own work
 /// directory beneath it.
 pub async fn assert_write_contract<B>(backend: &B, root: &VfsPath) -> Vec<String>
+where
+    B: VfsBackend + ?Sized,
+{
+    assert_write_contract_with_options(backend, root, WriteContractOptions::default()).await
+}
+
+/// Runs the write contract with explicit [`WriteContractOptions`].
+pub async fn assert_write_contract_with_options<B>(
+    backend: &B,
+    root: &VfsPath,
+    options: WriteContractOptions,
+) -> Vec<String>
 where
     B: VfsBackend + ?Sized,
 {
@@ -44,13 +90,17 @@ where
         check_create_dir(backend, &work).await,
         check_metadata(backend, &work).await,
         check_round_trip(backend, &work).await,
-        check_rename(backend, &work).await,
+        check_rename(backend, &work, options.rename_replaces_occupied).await,
+        check_rename_directory_subtree(backend, &work).await,
         check_copy_overwrite(backend, &work).await,
         check_copy_skip(backend, &work).await,
         check_copy_rename(backend, &work).await,
         check_copy_compare(backend, &work).await,
         check_copy_missing_destination(backend, &work).await,
+        check_copy_missing_source(backend, &work).await,
+        check_open_write_errors(backend, &work).await,
         check_remove_permanent(backend, &work).await,
+        check_remove_trash(backend, &work).await,
     ];
     for result in results {
         if let Err(message) = result {
@@ -169,7 +219,14 @@ where
 }
 
 /// A rename moves the content and leaves no entry at the source path.
-async fn check_rename<B>(backend: &B, work: &VfsPath) -> Result<(), String>
+///
+/// The occupied-destination half runs only when the backend declares
+/// replacement semantics in [`WriteContractOptions`].
+async fn check_rename<B>(
+    backend: &B,
+    work: &VfsPath,
+    rename_replaces_occupied: bool,
+) -> Result<(), String>
 where
     B: VfsBackend + ?Sized,
 {
@@ -193,6 +250,9 @@ where
         return Err(format!("rename({source}, {target}) lost the file content"));
     }
 
+    if !rename_replaces_occupied {
+        return Ok(());
+    }
     let second_source = child(work, "wc-rename-again.txt")?;
     let occupied = child(work, "wc-rename-occupied.txt")?;
     seed(backend, &second_source, b"replacement").await?;
@@ -203,6 +263,45 @@ where
         .map_err(|error| format!("rename({second_source}, {occupied}): {error}"))?;
     if read_all(backend, &occupied).await? != b"replacement"[..] {
         return Err("rename did not replace the occupied destination".to_string());
+    }
+    Ok(())
+}
+
+/// Renaming a directory moves the whole subtree, not just the entry.
+async fn check_rename_directory_subtree<B>(backend: &B, work: &VfsPath) -> Result<(), String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let source_dir = child(work, "wc-rename-tree")?;
+    let nested_dir = child(work, "wc-rename-tree/inner")?;
+    backend
+        .create_dir(&nested_dir, true)
+        .await
+        .map_err(|error| format!("create_dir({nested_dir}, true): {error}"))?;
+    let leaf = child(work, "wc-rename-tree/inner/leaf.txt")?;
+    seed(backend, &leaf, b"leaf content").await?;
+
+    let target_dir = child(work, "wc-rename-tree-moved")?;
+    backend
+        .rename(&source_dir, &target_dir)
+        .await
+        .map_err(|error| format!("rename({source_dir}, {target_dir}): {error}"))?;
+
+    match backend.metadata(&source_dir).await {
+        Err(VfsError::NotFound(_)) => {}
+        Err(error) => {
+            return Err(format!(
+                "metadata({source_dir}) after subtree rename returned '{error}', expected NotFound"
+            ));
+        }
+        Ok(_) => return Err(format!("metadata({source_dir}) succeeded after subtree rename")),
+    }
+    expect_kind(backend, &target_dir, EntryKind::Dir).await?;
+    let moved_leaf = child(work, "wc-rename-tree-moved/inner/leaf.txt")?;
+    if read_all(backend, &moved_leaf).await? != b"leaf content"[..] {
+        return Err(format!(
+            "subtree rename did not move the nested file to {moved_leaf}"
+        ));
     }
     Ok(())
 }
@@ -293,6 +392,14 @@ where
 }
 
 /// Compare copies only when size or modification time differs.
+///
+/// Every expectation below is derived from what this check seeded — content
+/// lengths, seeding order and content bytes — never from metadata the
+/// backend reports about its own files. Deriving the expectation from the
+/// backend's `metadata` (as an earlier version did) is tautological: a
+/// backend that always reported equal size and mtime would pass while
+/// never copying, and a fake with no timestamps at all would encode
+/// "always skip" as the contract.
 async fn check_copy_compare<B>(backend: &B, work: &VfsPath) -> Result<(), String>
 where
     B: VfsBackend + ?Sized,
@@ -300,11 +407,8 @@ where
     let source = child(work, "wc-compare-source.txt")?;
     let content: &[u8] = b"compare-me";
     seed(backend, &source, content).await?;
-    let source_meta = backend
-        .metadata(&source)
-        .await
-        .map_err(|error| format!("metadata({source}): {error}"))?;
 
+    // Leg 1 — differing size must copy, whatever the timestamps say.
     let different = child(work, "wc-compare-different.txt")?;
     seed(backend, &different, b"a-much-longer-payload").await?;
     let copied = backend
@@ -323,37 +427,59 @@ where
         ));
     }
 
+    // Leg 2 — same size, different content, source seeded strictly after
+    // the destination. The destination's mtime is therefore older on any
+    // backend whose clock advances (the wait spans a whole second so even
+    // second-resolution timestamps differ), so Compare must copy. A
+    // backend that always compared equal would fail here.
     let same_size = child(work, "wc-compare-same-size.bin")?;
     let lookalike = vec![b'X'; content.len()];
     seed(backend, &same_size, &lookalike).await?;
-    let existing = backend
-        .metadata(&same_size)
-        .await
-        .map_err(|error| format!("metadata({same_size}): {error}"))?;
-    let should_copy =
-        existing.size != source_meta.size || existing.modified != source_meta.modified;
-    let expected = if should_copy { content.len() as u64 } else { 0 };
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    seed(backend, &source, content).await?;
 
     let copied = backend
         .copy_file(&source, &same_size, ConflictPolicy::Compare)
         .await
-        .map_err(|error| format!("copy_file(Compare, same size): {error}"))?;
-    if copied != expected {
+        .map_err(|error| format!("copy_file(Compare, same size, newer source): {error}"))?;
+    if copied != content.len() as u64 {
         return Err(format!(
-            "copy_file(Compare, same size) returned {copied}, expected {expected} \
-             (source modified {:?}, destination modified {:?})",
-            source_meta.modified, existing.modified
+            "copy_file(Compare, same size, newer source) returned {copied}, expected {}",
+            content.len()
         ));
     }
-    let observed = read_all(backend, &same_size).await?;
-    if should_copy && observed != content {
+    if read_all(backend, &same_size).await? != content {
         return Err(format!(
-            "copy_file(Compare, same size) should have replaced {same_size}"
+            "copy_file(Compare, same size, newer source) should have replaced {same_size}"
         ));
     }
-    if !should_copy && observed != lookalike {
+
+    // Leg 3 — destination holding byte-identical content. Whether Compare
+    // skips or copies hinges on exact mtime equality, which the trait
+    // gives no way to force from outside (there is no set-modified
+    // operation), so the decidable expectation is content-based: either
+    // outcome leaves the seeded bytes intact, and the count is one of the
+    // two legal results. Legs 1–2 prove the copy dispatch; the
+    // equal-metadata skip itself is pinned per backend (MemoryVfs with
+    // settable mtimes, SAF against its fake), where it is decidable.
+    let identical = child(work, "wc-compare-identical.txt")?;
+    backend
+        .copy_file(&source, &identical, ConflictPolicy::Overwrite)
+        .await
+        .map_err(|error| format!("seeding identical destination: {error}"))?;
+    let copied = backend
+        .copy_file(&source, &identical, ConflictPolicy::Compare)
+        .await
+        .map_err(|error| format!("copy_file(Compare, identical content): {error}"))?;
+    if copied != 0 && copied != content.len() as u64 {
         return Err(format!(
-            "copy_file(Compare, same size) modified {same_size} but should have skipped"
+            "copy_file(Compare, identical content) returned {copied}, expected 0 or {}",
+            content.len()
+        ));
+    }
+    if read_all(backend, &identical).await? != content {
+        return Err(format!(
+            "copy_file(Compare, identical content) corrupted {identical}"
         ));
     }
     Ok(())
@@ -387,6 +513,68 @@ where
     Ok(())
 }
 
+/// Copying from a source that does not exist reports `NotFound` and
+/// creates nothing at the destination.
+async fn check_copy_missing_source<B>(backend: &B, work: &VfsPath) -> Result<(), String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let missing = child(work, "wc-copy-missing-source.txt")?;
+    let target = child(work, "wc-copy-missing-target.txt")?;
+    match backend
+        .copy_file(&missing, &target, ConflictPolicy::Overwrite)
+        .await
+    {
+        Err(VfsError::NotFound(_)) => {}
+        Err(error) => {
+            return Err(format!(
+                "copy_file({missing}, Overwrite) returned '{error}', expected NotFound"
+            ));
+        }
+        Ok(copied) => {
+            return Err(format!(
+                "copy_file({missing}, Overwrite) unexpectedly copied {copied} bytes"
+            ));
+        }
+    }
+    match backend.metadata(&target).await {
+        Err(VfsError::NotFound(_)) => Ok(()),
+        Err(error) => Err(format!(
+            "metadata({target}) after failed copy returned '{error}', expected NotFound"
+        )),
+        Ok(_) => Err(format!(
+            "metadata({target}) succeeded after a copy from a missing source"
+        )),
+    }
+}
+
+/// `open_write` refuses a directory and a path under a missing parent.
+async fn check_open_write_errors<B>(backend: &B, work: &VfsPath) -> Result<(), String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let directory = child(work, "wc-open-write-dir")?;
+    backend
+        .create_dir(&directory, false)
+        .await
+        .map_err(|error| format!("create_dir({directory}, false): {error}"))?;
+    match backend.open_write(&directory).await {
+        Ok(_) => Err(format!("open_write({directory}) succeeded on a directory")),
+        Err(_) => Ok(()),
+    }?;
+
+    let orphan = child(work, "wc-open-write-missing/file.txt")?;
+    match backend.open_write(&orphan).await {
+        Err(VfsError::NotFound(_)) => Ok(()),
+        Err(error) => Err(format!(
+            "open_write({orphan}) returned '{error}', expected NotFound"
+        )),
+        Ok(_) => Err(format!(
+            "open_write({orphan}) succeeded under a missing parent"
+        )),
+    }
+}
+
 /// Permanent removal deletes the entry and hides it from the parent listing.
 async fn check_remove_permanent<B>(backend: &B, work: &VfsPath) -> Result<(), String>
 where
@@ -414,6 +602,44 @@ where
         .map_err(|error| format!("read_dir({work}) after remove: {error}"))?;
     if entries.iter().any(|entry| entry.name == "wc-remove.txt") {
         return Err(format!("read_dir({work}) still lists the removed entry"));
+    }
+    Ok(())
+}
+
+/// Trash removal hides the entry from the backend, like permanent removal.
+///
+/// Backends without a recycle bin (MemoryVfs, SAF, archives) document a
+/// degradation to permanent removal, so the cross-backend contract that
+/// every backend can honour is the observable one: after
+/// `remove(Trash)` the entry reports `NotFound` and leaves the listing.
+/// Whether the bytes survive in a platform recycle bin is a
+/// `LocalBackend` property, not part of this shared contract.
+async fn check_remove_trash<B>(backend: &B, work: &VfsPath) -> Result<(), String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let target = child(work, "wc-trash.txt")?;
+    seed(backend, &target, b"bye").await?;
+    backend
+        .remove(&target, RemoveMode::Trash)
+        .await
+        .map_err(|error| format!("remove({target}, Trash): {error}"))?;
+    match backend.metadata(&target).await {
+        Err(VfsError::NotFound(_)) => {}
+        Err(error) => {
+            return Err(format!(
+                "metadata({target}) after trash returned '{error}', expected NotFound"
+            ));
+        }
+        Ok(_) => return Err(format!("metadata({target}) succeeded after trash")),
+    }
+
+    let entries = backend
+        .read_dir(work)
+        .await
+        .map_err(|error| format!("read_dir({work}) after trash: {error}"))?;
+    if entries.iter().any(|entry| entry.name == "wc-trash.txt") {
+        return Err(format!("read_dir({work}) still lists the trashed entry"));
     }
     Ok(())
 }

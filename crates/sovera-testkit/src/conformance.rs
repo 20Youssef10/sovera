@@ -13,7 +13,9 @@
 //! the read-only days of [`VfsBackend`](sovera_vfs::VfsBackend) so the v1
 //! checks stay unchanged. Its checks cover the caller-seeded tree, derived
 //! entry metadata, directory probing, unknown paths, file sizes, a 1,000-entry
-//! listing and a unicode round trip. For the write contract itself see
+//! listing and a unicode round trip. Backends whose content is fixed at
+//! mount time (archives) run [`assert_read_only_contract`] instead, which
+//! performs no seeding. For the write contract itself see
 //! [`crate::write_conformance`].
 
 // The write operations now live on VfsBackend too, so every call to the
@@ -141,6 +143,7 @@ where
             check_expected_names(&root, &entries, expected, &mut failures);
             check_hidden_flags(&root, &entries, &mut failures);
             check_extensions(&root, &entries, &mut failures);
+            check_modified_present(&root, &entries, &mut failures);
             check_directory_kinds(backend, &root, &entries, &mut failures).await;
         }
         Err(error) => failures.push(format!("read_dir({root}) failed: {error}")),
@@ -152,6 +155,115 @@ where
     check_unicode_round_trip(backend, &root, &mut failures).await;
 
     failures
+}
+
+/// Runs the read-only subset of the contract against `backend` at `root`.
+///
+/// This is the shared suite for backends that cannot be seeded through the
+/// trait — principally `ArchiveBackend`, whose content is fixed when the
+/// archive is mounted (seeding through `open_write` would repack the whole
+/// archive per file). The caller seeds the archive by other means and this
+/// subset performs no mutating calls at all:
+///
+/// - the seeded root listing has exactly `expected` names, with POSIX
+///   hidden flags, extensions and file modification times present;
+/// - every entry's directory kind agrees with `read_dir` listability;
+/// - an unknown path is [`VfsError::NotFound`];
+/// - `probe` (a `path`-style child of `root`, `/`-separated) reports the
+///   seeded size through `metadata` and streams exactly `probe_content`
+///   through `open_read`.
+///
+/// The returned vector is empty when every check passes.
+pub async fn assert_read_only_contract<B>(
+    backend: &B,
+    root: VfsPath,
+    expected: &[&str],
+    probe: &str,
+    probe_content: &[u8],
+) -> Vec<String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let mut failures = Vec::new();
+
+    match backend.read_dir(&root).await {
+        Ok(entries) => {
+            check_expected_names(&root, &entries, expected, &mut failures);
+            check_hidden_flags(&root, &entries, &mut failures);
+            check_extensions(&root, &entries, &mut failures);
+            check_modified_present(&root, &entries, &mut failures);
+            check_directory_kinds(backend, &root, &entries, &mut failures).await;
+        }
+        Err(error) => failures.push(format!("read_dir({root}) failed: {error}")),
+    }
+
+    check_unknown_path(backend, &root, &mut failures).await;
+    check_probe(backend, &root, probe, probe_content, &mut failures).await;
+
+    failures
+}
+
+/// A seeded file must report a modification time if it reports one at all.
+///
+/// Directories are exempt: synthesised directories (archive prefixes, SAF
+/// roots) legitimately carry no timestamp because no stored record has one.
+fn check_modified_present(root: &VfsPath, entries: &[Entry], failures: &mut Vec<String>) {
+    for entry in entries {
+        if entry.kind == EntryKind::File && entry.modified.is_none() {
+            let name = &entry.name;
+            failures.push(format!(
+                "read_dir({root}): '{name}' is a file with no modification time"
+            ));
+        }
+    }
+}
+
+/// The probe file must agree with its seeded size and stream its content.
+async fn check_probe<B>(
+    backend: &B,
+    root: &VfsPath,
+    probe: &str,
+    probe_content: &[u8],
+    failures: &mut Vec<String>,
+) where
+    B: VfsBackend + ?Sized,
+{
+    use tokio::io::AsyncReadExt;
+
+    let Ok(path) = join(root, probe) else {
+        failures.push(format!("could not build the probe path under {root}"));
+        return;
+    };
+
+    match backend.metadata(&path).await {
+        Ok(entry) => {
+            if entry.kind != EntryKind::File {
+                failures.push(format!("metadata({path}) is not a file"));
+            }
+            let expected_size = probe_content.len() as u64;
+            if entry.size != expected_size {
+                failures.push(format!(
+                    "metadata({path}) has size {}, expected {expected_size}",
+                    entry.size
+                ));
+            }
+        }
+        Err(error) => failures.push(format!("metadata({path}) failed: {error}")),
+    }
+
+    match backend.open_read(&path).await {
+        Ok(mut reader) => {
+            let mut bytes = Vec::new();
+            match reader.read_to_end(&mut bytes).await {
+                Ok(_) if bytes.as_slice() == probe_content => {}
+                Ok(_) => failures.push(format!(
+                    "open_read({path}) returned {bytes:?}, expected {probe_content:?}"
+                )),
+                Err(error) => failures.push(format!("reading {path} failed: {error}")),
+            }
+        }
+        Err(error) => failures.push(format!("open_read({path}) failed: {error}")),
+    }
 }
 
 /// Checks that the seeded root listing has exactly the expected names.

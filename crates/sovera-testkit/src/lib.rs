@@ -6,11 +6,12 @@
 //! This crate provides three VFS fakes and two contract suites:
 //!
 //! - [`MemoryVfs`] — an in-memory [`VfsBackend`](sovera_vfs::VfsBackend) with
-//!   an implicit root, deterministic listings and metadata derived from the
-//!   stored path. Use it for tests that must not touch the disk.
-//! - [`ScriptedVfs`] — wraps a [`MemoryVfs`] and replays a [`Script`] of
-//!   outcomes, so a test can inject a typed failure or a small delay into the
-//!   next `read_dir` call without a mock framework.
+//!   an implicit root, insertion-ordered listings and real modification
+//!   times. Use it for tests that must not touch the disk.
+//! - [`ScriptedVfs`] — wraps any backend and replays a [`Script`] of
+//!   outcomes per operation, so a test can inject a typed failure or a
+//!   small delay into the next `metadata` / `open_read` / `copy_file` / …
+//!   call without a mock framework.
 //! - [`sample_tree`] — a real directory tree in a [`tempfile::TempDir`] for
 //!   tests that need the local backend.
 //!
@@ -32,23 +33,42 @@ pub mod write_conformance;
 
 pub use iso::build_minimal_iso;
 
-pub use conformance::{FixtureWriter, assert_read_dir_contract, memory_fixture};
+pub use conformance::{
+    FixtureWriter, assert_read_dir_contract, assert_read_only_contract, memory_fixture,
+};
 pub use memory::MemoryVfs;
-pub use scripted::{Script, ScriptedVfs};
-pub use write_conformance::assert_write_contract;
+pub use scripted::{OperationScripts, Script, ScriptedVfs};
+pub use write_conformance::{
+    WriteContractOptions, assert_write_contract, assert_write_contract_with_options,
+};
 
 /// SAF conformance fixtures, available only with the `saf` feature.
 ///
 /// [`SafFixtureWriter`] is the alias used by `assert_read_dir_contract` and
 /// `assert_write_contract` when a `SafBackend` is the backend under test.
+/// The [`MemoryJni`] fake lives here (duplicated from the SAF unit tests in
+/// `sovera-vfs`, with the temp-file syncback those tests never needed) so
+/// the shared suites can run against a SAF backend in `sovera-testkit`'s
+/// own test targets — which is where the CI `saf` step runs them.
 #[cfg(all(feature = "saf", unix))]
 pub mod saf_fixture {
+    use std::collections::BTreeMap;
+    use std::os::fd::IntoRawFd;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
     use sovera_vfs::VfsBackend;
-    use sovera_vfs::saf::SafBackend;
-    use sovera_vfs::{VfsError, VfsPath};
-    use tokio::io::AsyncWriteExt;
+    use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
+    use sovera_vfs::{ConflictPolicy, Entry, RemoveMode, VfsError, VfsPath};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
     use crate::FixtureWriter;
+
+    /// Root URI of the [`MemoryJni`] fake tree.
+    pub const SAF_FAKE_ROOT: &str = "content://fake/tree/root";
+
+    /// Base timestamp for fake document `modified` values.
+    const FAKE_EPOCH: i64 = 1_700_000_000;
 
     /// The SAF backend used as a conformance fixture.
     ///
@@ -88,10 +108,460 @@ pub mod saf_fixture {
             Ok(())
         }
     }
+
+    /// Builds a [`SafFixtureWriter`] over a fresh [`MemoryJni`] seeded with
+    /// the standard fixture tree (the same names as `memory_fixture`).
+    pub fn saf_conformance_backend() -> SafFixtureWriter {
+        let backend = SafBackend::new(Arc::new(MemoryJni::new()), SafCaps::all());
+        backend
+            .register_root(SAF_FAKE_ROOT)
+            .expect("register fake SAF root");
+        backend
+    }
+
+    /// The root path of the fake SAF tree.
+    pub fn saf_root() -> VfsPath {
+        VfsPath::saf(SAF_FAKE_ROOT)
+    }
+
+    /// A [`VfsBackend`] adapter composing create-on-`open_write` over SAF.
+    ///
+    /// SAF has no open-and-create mode: a document must exist before
+    /// `openFileDescriptor(uri, "w")` succeeds, so [`SafBackend::create_file`]
+    /// (the documented fixture seam) creates an absent target first and the
+    /// call then delegates. Every other operation delegates unchanged —
+    /// including `rename`, whose refusal to replace an occupied destination
+    /// is a documented SAF divergence handled through
+    /// `WriteContractOptions`, not adapted away here.
+    #[derive(Clone)]
+    pub struct SafConformanceBackend {
+        inner: SafBackend,
+    }
+
+    impl SafConformanceBackend {
+        /// Wraps `inner`.
+        pub fn new(inner: SafBackend) -> Self {
+            Self { inner }
+        }
+
+        /// The wrapped SAF backend.
+        pub fn inner(&self) -> &SafBackend {
+            &self.inner
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VfsBackend for SafConformanceBackend {
+        fn scheme(&self) -> &'static str {
+            VfsBackend::scheme(&self.inner)
+        }
+
+        fn capabilities(&self) -> sovera_vfs::BackendCaps {
+            VfsBackend::capabilities(&self.inner)
+        }
+
+        async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+            self.inner.read_dir(path).await
+        }
+
+        async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
+            self.inner.metadata(path).await
+        }
+
+        async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+            self.inner.create_dir(path, recursive).await
+        }
+
+        async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
+            self.inner.remove(path, mode).await
+        }
+
+        async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+            self.inner.rename(from, to).await
+        }
+
+        async fn copy_file(
+            &self,
+            from: &VfsPath,
+            to: &VfsPath,
+            policy: ConflictPolicy,
+        ) -> Result<u64, VfsError> {
+            self.inner.copy_file(from, to, policy).await
+        }
+
+        async fn open_read(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+            self.inner.open_read(path).await
+        }
+
+        async fn open_write(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+            // Create-on-first-write: SAF cannot open an absent document.
+            // A missing parent surfaces here as NotFound from create_file,
+            // which is the same error the trait contract expects.
+            if matches!(
+                self.inner.metadata(path).await,
+                Err(VfsError::NotFound(_))
+            ) {
+                self.inner.create_file(path).await?;
+            }
+            self.inner.open_write(path).await
+        }
+    }
+
+    /// One fake SAF document.
+    struct Node {
+        name: String,
+        kind: SafKind,
+        size: u64,
+        modified: Option<i64>,
+        writable: bool,
+        deletable: bool,
+        content: Vec<u8>,
+    }
+
+    /// Fake provider state: documents, directory child lists, counters.
+    #[derive(Default)]
+    struct State {
+        nodes: BTreeMap<String, Node>,
+        children: BTreeMap<String, Vec<String>>,
+        next_id: u64,
+        next_modified: i64,
+        /// Documents opened for writing whose temp bytes are not yet synced
+        /// back. Tracking them keeps `list` from re-reading every child's
+        /// temp file on every listing (the bulk conformance seed lists a
+        /// directory that grows to a thousand entries).
+        written: std::collections::BTreeSet<String>,
+    }
+
+    /// In-memory [`SafJni`] fake: no Android headers, no device, no JNI.
+    ///
+    /// `open` returns a real descriptor over a per-document temp file. Bytes
+    /// written through that descriptor are synced back into the document
+    /// (content, size, modified) on the next `list`/`open` of the document,
+    /// modelling a provider whose writes become visible once written — the
+    /// `sovera-vfs` unit-test fake never syncs, because its tests never list
+    /// a document after writing it through `open_write`; the shared
+    /// conformance suites do.
+    pub struct MemoryJni {
+        state: Mutex<State>,
+        temp: tempfile::TempDir,
+    }
+
+    fn io_error(error: std::io::Error) -> VfsError {
+        VfsError::Io(error.to_string())
+    }
+
+    fn safe_file_name(uri: &str) -> String {
+        uri.chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    impl MemoryJni {
+        /// Creates the fake seeded with the standard fixture tree.
+        pub fn new() -> Self {
+            let jni = Self {
+                state: Mutex::new(State::default()),
+                temp: tempfile::tempdir().expect("temp directory"),
+            };
+            // The tree root is a document in its own right, not a child row
+            // of itself, with an initially empty child list.
+            {
+                let mut state = jni.state.lock().expect("state lock");
+                state.nodes.insert(
+                    SAF_FAKE_ROOT.to_owned(),
+                    Node {
+                        name: "root".to_owned(),
+                        kind: SafKind::Dir,
+                        size: 0,
+                        modified: Some(FAKE_EPOCH),
+                        writable: true,
+                        deletable: false,
+                        content: Vec::new(),
+                    },
+                );
+                state.children.insert(SAF_FAKE_ROOT.to_owned(), Vec::new());
+            }
+            jni.insert(SAF_FAKE_ROOT, "alpha.txt", SafKind::File, b"alpha", true, true);
+            jni.insert(
+                SAF_FAKE_ROOT,
+                "beta.rs",
+                SafKind::File,
+                b"fn main() {}",
+                true,
+                true,
+            );
+            jni.insert(SAF_FAKE_ROOT, ".hidden", SafKind::File, b"hidden", true, true);
+            let nested = jni.insert(SAF_FAKE_ROOT, "nested", SafKind::Dir, b"", true, true);
+            jni.insert(&nested, "gamma.md", SafKind::File, b"# gamma", true, true);
+            jni.insert(SAF_FAKE_ROOT, "empty", SafKind::Dir, b"", true, true);
+            jni.insert(
+                SAF_FAKE_ROOT,
+                "café-α.txt",
+                SafKind::File,
+                b"unicode",
+                true,
+                true,
+            );
+            jni
+        }
+
+        fn temp_path(&self, uri: &str) -> PathBuf {
+            self.temp.path().join(format!("{}.bin", safe_file_name(uri)))
+        }
+
+        /// Publishes temp-file bytes written through an `open` descriptor
+        /// back into the document record, for documents still tracked in
+        /// `written`.
+        fn sync_node(&self, state: &mut State, uri: &str) {
+            if !state.written.remove(uri) {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(self.temp_path(uri)) else {
+                return;
+            };
+            let changed = matches!(
+                state.nodes.get(uri),
+                Some(node) if node.kind == SafKind::File && node.content != bytes
+            );
+            if changed {
+                state.next_modified += 1;
+                let modified = FAKE_EPOCH + state.next_modified;
+                if let Some(node) = state.nodes.get_mut(uri) {
+                    node.size = bytes.len() as u64;
+                    node.content = bytes;
+                    node.modified = Some(modified);
+                }
+            }
+        }
+
+        fn insert(
+            &self,
+            parent: &str,
+            name: &str,
+            kind: SafKind,
+            content: &[u8],
+            writable: bool,
+            deletable: bool,
+        ) -> String {
+            let mut state = self.state.lock().expect("state lock");
+            state.next_id += 1;
+            state.next_modified += 1;
+            // Child URIs stay under their parent so the fake models real SAF
+            // subtree scoping (authority + document-id prefix).
+            let uri = format!("{parent}/doc/{}", state.next_id);
+            state.nodes.insert(
+                uri.clone(),
+                Node {
+                    name: name.to_owned(),
+                    kind,
+                    size: content.len() as u64,
+                    modified: Some(FAKE_EPOCH + state.next_modified),
+                    writable,
+                    deletable,
+                    content: content.to_vec(),
+                },
+            );
+            // Only directories are listable: a file's `list` must fail so
+            // `read_dir` on a file reports NotFound, as a provider would.
+            if kind == SafKind::Dir {
+                state.children.entry(uri.clone()).or_default();
+            }
+            state
+                .children
+                .entry(parent.to_owned())
+                .or_default()
+                .push(uri.clone());
+            uri
+        }
+    }
+
+    impl Default for MemoryJni {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SafJni for MemoryJni {
+        fn open(&self, uri: &str, mode: SafMode) -> Result<i32, VfsError> {
+            let content = {
+                let mut state = self.state.lock().expect("state lock");
+                let node = state
+                    .nodes
+                    .get(uri)
+                    .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?;
+                match node.kind {
+                    SafKind::Virtual => {
+                        return Err(VfsError::Unsupported(format!(
+                            "{uri}: virtual documents cannot be opened"
+                        )));
+                    }
+                    SafKind::Dir => {
+                        return Err(VfsError::Io(format!("{uri}: is a directory")));
+                    }
+                    SafKind::File => {}
+                }
+                if mode == SafMode::Write && !node.writable {
+                    return Err(VfsError::PermissionDenied(format!(
+                        "{uri}: FLAG_SUPPORTS_WRITE is absent"
+                    )));
+                }
+                if mode == SafMode::Write {
+                    state.written.insert(uri.to_owned());
+                }
+                if mode == SafMode::Read {
+                    self.sync_node(&mut state, uri);
+                    state
+                        .nodes
+                        .get(uri)
+                        .map(|node| node.content.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            let path = self.temp_path(uri);
+            let file = match mode {
+                SafMode::Read => {
+                    std::fs::write(&path, &content).map_err(io_error)?;
+                    std::fs::OpenOptions::new().read(true).open(&path)
+                }
+                SafMode::Write => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path),
+            }
+            .map_err(io_error)?;
+            Ok(file.into_raw_fd())
+        }
+
+        fn list(&self, uri: &str) -> Result<Vec<SafChild>, VfsError> {
+            let mut state = self.state.lock().expect("state lock");
+            let children = state
+                .children
+                .get(uri)
+                .cloned()
+                .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?;
+            for child_uri in &children {
+                self.sync_node(&mut state, child_uri);
+            }
+            let mut result = Vec::with_capacity(children.len());
+            for child_uri in &children {
+                let node = state
+                    .nodes
+                    .get(child_uri)
+                    .ok_or_else(|| VfsError::Io(format!("{child_uri}: dangling SAF child")))?;
+                result.push(SafChild {
+                    name: node.name.clone(),
+                    uri: child_uri.clone(),
+                    kind: node.kind,
+                    size: node.size,
+                    modified: node.modified,
+                    writable: node.writable,
+                    deletable: node.deletable,
+                });
+            }
+            Ok(result)
+        }
+
+        fn persist(&self, _uri: &str) -> Result<(), VfsError> {
+            Ok(())
+        }
+
+        fn delete(&self, uri: &str) -> Result<(), VfsError> {
+            let mut state = self.state.lock().expect("state lock");
+            let deletable = state
+                .nodes
+                .get(uri)
+                .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?
+                .deletable;
+            if !deletable {
+                return Err(VfsError::Unsupported(format!(
+                    "{uri}: FLAG_SUPPORTS_DELETE is absent"
+                )));
+            }
+            let mut victims = vec![uri.to_owned()];
+            let mut index = 0;
+            while index < victims.len() {
+                if let Some(children) = state.children.get(&victims[index]) {
+                    victims.extend(children.iter().cloned());
+                }
+                index += 1;
+            }
+            for victim in &victims {
+                state.nodes.remove(victim);
+                state.children.remove(victim);
+                state.written.remove(victim);
+            }
+            for siblings in state.children.values_mut() {
+                siblings.retain(|sibling| !victims.contains(sibling));
+            }
+            Ok(())
+        }
+
+        fn create(&self, parent: &str, name: &str, kind: SafKind) -> Result<String, VfsError> {
+            {
+                let state = self.state.lock().expect("state lock");
+                let node = state
+                    .nodes
+                    .get(parent)
+                    .ok_or_else(|| VfsError::NotFound(parent.to_owned()))?;
+                if node.kind != SafKind::Dir || !node.writable {
+                    return Err(VfsError::PermissionDenied(format!(
+                        "{parent}: directory is not writable"
+                    )));
+                }
+            }
+            Ok(self.insert(parent, name, kind, b"", true, true))
+        }
+
+        fn rename(&self, uri: &str, name: &str) -> Result<String, VfsError> {
+            let mut state = self.state.lock().expect("state lock");
+            let node = state
+                .nodes
+                .get_mut(uri)
+                .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?;
+            if !node.writable {
+                return Err(VfsError::PermissionDenied(format!(
+                    "{uri}: FLAG_SUPPORTS_WRITE is absent"
+                )));
+            }
+            node.name = name.to_owned();
+            Ok(uri.to_owned())
+        }
+
+        fn copy(&self, source: &str, target_parent: &str, name: &str) -> Result<String, VfsError> {
+            let content = {
+                let mut state = self.state.lock().expect("state lock");
+                self.sync_node(&mut state, source);
+                let node = state
+                    .nodes
+                    .get(source)
+                    .ok_or_else(|| VfsError::NotFound(source.to_owned()))?;
+                node.content.clone()
+            };
+            Ok(self.insert(target_parent, name, SafKind::File, &content, true, true))
+        }
+    }
 }
 
 #[cfg(all(feature = "saf", unix))]
-pub use saf_fixture::SafFixtureWriter;
+pub use saf_fixture::{
+    MemoryJni, SAF_FAKE_ROOT, SafConformanceBackend, SafFixtureWriter, saf_conformance_backend,
+    saf_root,
+};
 
 use std::fs;
 use std::io;
