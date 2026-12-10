@@ -420,11 +420,25 @@ jobs:
 
       - name: Assemble release APKs
         # Signing material is step-scoped only; it is never written to GITHUB_ENV.
+        # The unsigned escape below is conditional on publish being false:
+        # a prepare-only rehearsal (publish=false, signing secrets absent)
+        # may assemble unsigned via the explicit opt-in that
+        # android/app/build.gradle.kts requires, preserving its previous
+        # unsigned rehearsal behaviour. The publish path (publish=true)
+        # must never use the escape: preflight has already required all
+        # five signing secrets there, and the decode step above exports
+        # ANDROID_KEYSTORE_FILE for this step, so Gradle signs for real
+        # and the fail-closed guard stays in force.
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: cd android && ./gradlew assembleRelease
+        run: |
+          if [ "${{ inputs.publish }}" = "false" ]; then
+            cd android && ./gradlew assembleRelease -PsoveraAllowUnsignedRelease=true
+          else
+            cd android && ./gradlew assembleRelease
+          fi
 
       - name: Collect, sign when configured, verify and checksum APKs
         env:
