@@ -39,6 +39,15 @@ label values are unchanged.
   ("Cannot list /missing: not found" ×3, "Ready" ×3); no new production
   user-visible literal. Counted with `check_string_freeze.py`; appendix
   updated to match. No GUI Slint strings were added by this change.
+- **2026-12-11 — break-glass: `Choose a folder` (msgid 74).** File(s):
+  `gui/app/ui/app.slint` (mobile empty-state picker button only),
+  `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po` (pseudo
+  regenerated). String(s): `Choose a folder` added — en msgid == msgstr;
+  de "Ordner auswählen", fr "Choisir un dossier", es "Elegir una carpeta",
+  zh-CN "选择文件夹". Justification: the Android empty folder showed only
+  "This folder is empty" with nothing tappable; the button fires the
+  existing `saf-pick-tree` action. No inventoried msgid names this action.
+  Follow-up: none — externalised in all catalogues; no Rust edits.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -126,6 +135,7 @@ label values are unchanged.
 | 71 | `Tab {}` | accessible-label concatenation (was "Tab " + tab) | 1257 |
 | 72 | `Open inspector` | accessible-label, mobile inspector button | 1343 |
 | 73 | `This folder is empty` | file-list empty state, desktop FilePane + mobile (added 2026-12-10 break-glass, current locations) | 521, 1414 |
+| 74 | `Choose a folder` | mobile empty-state picker button label + text (added 2026-12-11 break-glass, current locations) | 1454, 1456 |
 
 ## Excluded (not msgids, with reasons)
 

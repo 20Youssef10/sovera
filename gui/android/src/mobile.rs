@@ -44,6 +44,29 @@ pub(crate) fn user_interacted() -> bool {
     USER_INTERACTED.load(Ordering::SeqCst)
 }
 
+/// Whether an explicit `"saf-pick-tree"` user gesture is awaiting launch.
+///
+/// The UI fires that action from its button; `dispatch` only records the
+/// gesture here (this module is host-compiled and has no JNI), and the
+/// Android command pump launches the picker via the bridge on its next
+/// tick, clearing the flag once the attempt is handled.
+static EXPLICIT_PICK_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Records an explicit SAF tree-pick gesture for the pump to launch.
+pub(crate) fn request_explicit_pick() {
+    EXPLICIT_PICK_PENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether an explicit tree pick awaits launch on the pump tick.
+pub(crate) fn explicit_pick_pending() -> bool {
+    EXPLICIT_PICK_PENDING.load(Ordering::SeqCst)
+}
+
+/// Clears a handled explicit tree pick (launched or terminally failed).
+pub(crate) fn clear_explicit_pick_request() {
+    EXPLICIT_PICK_PENDING.store(false, Ordering::SeqCst);
+}
+
 /// Installs (or replaces) the SAF backend used for preview/listing of SAF roots.
 pub(crate) fn install_saf_backend(backend: Arc<dyn VfsBackend>) {
     if let Ok(mut slot) = SAF_BACKEND.write() {
@@ -146,6 +169,13 @@ fn start_command_pump(
                 drain_ext_commands(&mut app);
                 let _ = refresh(&ui, &mut app);
             }
+        }
+        // Explicit "saf-pick-tree" gestures bypass the auto-pick guard
+        // (still consuming its one shot there); the flag clears only once
+        // the bridge reports the attempt handled, so an unregistered
+        // launcher retries next tick instead of dropping the gesture.
+        if explicit_pick_pending() && bridge.request_tree_explicit() {
+            clear_explicit_pick_request();
         }
         // First-run SAF auto-pick: evaluated on the same 16 ms UI tick,
         // after this tick's commands (including any grant reconciliation)
@@ -321,6 +351,18 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         "next-view" | "Next view" => app.handle_action(GuiAction::NextView),
         "help" | "Help" => app.handle_action(GuiAction::Help),
         "extensions" | "Extensions" => app.handle_action(GuiAction::OpenExtensions),
+        // Contractual with the UI workstream: the mobile empty-state
+        // "Choose a folder" button fires exactly this action. It only
+        // records the gesture here; the Android pump launches the picker
+        // via the bridge (explicit gestures bypass the auto-pick guard
+        // but still consume its shot — see `bridge::request_tree_explicit`).
+        "saf-pick-tree" => request_explicit_pick(),
+        // Contractual with the UI workstream: fired from the search
+        // LineEdit on edit/accept, since focusing or typing in the field
+        // fires no other request-* callback. Interaction is already noted
+        // at the top of dispatch; the arm makes the contract explicit and
+        // keeps this string from ever falling into the catch-all.
+        "interacted" => {}
         _ => {}
     }
 }
@@ -554,6 +596,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let entries = result.expect("empty dir must list successfully");
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn saf_pick_tree_and_interacted_actions_are_routed() {
+        // Only this test touches EXPLICIT_PICK_PENDING; clear around it so
+        // the (monotonic) interaction flag and test order stay irrelevant.
+        clear_explicit_pick_request();
+        let mut app = GuiApp::new().unwrap();
+
+        dispatch(&mut app, "saf-pick-tree");
+        assert!(explicit_pick_pending());
+        assert!(user_interacted());
+        clear_explicit_pick_request();
+        assert!(!explicit_pick_pending());
+
+        // The search-field contract string counts as an interaction and
+        // must not mutate browsing state.
+        let root_before = app.snapshot_state().root;
+        dispatch(&mut app, "interacted");
+        assert!(user_interacted());
+        assert_eq!(app.snapshot_state().root, root_before);
+        assert!(!explicit_pick_pending());
     }
 
     #[test]

@@ -13,6 +13,7 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.DocumentsContract;
@@ -172,18 +173,36 @@ public final class SafBridge {
 
     /**
      * Rust &rarr; Java: starts ACTION_OPEN_DOCUMENT_TREE with no initial
-     * location (the system picker default). Returns {@code true} only when
-     * the picker was actually launched; {@code false} while the launcher is
-     * not yet registered ({@link #init} posts registration to the UI
-     * thread), so the Rust caller can retry instead of believing a picker
-     * is showing. The result still arrives through
+     * location (the system picker default; the stock contract accepts a
+     * {@code null} initial URI). Returns {@code true} when the launch was
+     * performed or posted; {@code false} while no Activity/launcher is
+     * registered yet ({@link #init} posts registration to the UI thread),
+     * so the Rust caller can retry instead of believing a picker is
+     * showing. The result still arrives through
      * {@link #deliver(int, Uri)} like every other request.
+     *
+     * <p>Thread confinement: Rust callers run on the slint/android-activity
+     * native thread, but launching goes through the result Fragment
+     * ({@code fragment.startActivityForResult} in {@code Registry.onLaunch}),
+     * whose state is main-thread confined — the same reason {@link #init}
+     * posts its registrations via {@code runOnUiThread}. Off-main calls are
+     * therefore posted to the Activity's UI thread. No
+     * {@code FLAG_ACTIVITY_NEW_TASK} is needed: the launch uses the host
+     * Activity/Fragment context, not an application context.
      */
     public static boolean requestTree() {
-        if (treeLauncher == null) {
+        if (treeLauncher == null || activity == null) {
             return false;
         }
-        treeLauncher.launch(null);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            treeLauncher.launch(null);
+        } else {
+            activity.runOnUiThread(() -> {
+                if (treeLauncher != null) {
+                    treeLauncher.launch(null);
+                }
+            });
+        }
         return true;
     }
 

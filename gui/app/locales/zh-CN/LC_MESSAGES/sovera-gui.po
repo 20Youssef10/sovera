@@ -227,3 +227,6 @@ msgstr "打开检查器"
 
 msgid "This folder is empty"
 msgstr "此文件夹为空"
+
+msgid "Choose a folder"
+msgstr "选择文件夹"

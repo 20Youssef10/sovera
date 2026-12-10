@@ -227,3 +227,6 @@ msgstr "Ouvrir l'inspecteur"
 
 msgid "This folder is empty"
 msgstr "Ce dossier est vide"
+
+msgid "Choose a folder"
+msgstr "Choisir un dossier"

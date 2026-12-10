@@ -212,6 +212,36 @@ impl FacadeState {
             }
         }
     }
+
+    /// Launches the SAF tree picker for an explicit user gesture
+    /// (`request-action("saf-pick-tree")`, relayed by the pump).
+    ///
+    /// Bypasses every auto-pick gate — the gesture itself is the consent,
+    /// so no reconciliation/interaction preconditions apply — but still
+    /// consumes the auto-pick shot via `note_auto_pick_requested`, so a
+    /// cancel here cannot make `maybe_auto_pick` immediately re-launch.
+    /// A later grant success re-arms the guard as usual, and the result
+    /// arrives through the existing `on_saf_result`/`on_saf_root` flow.
+    ///
+    /// Returns `true` when the gesture is handled (picker launched, or a
+    /// terminal JNI failure consumed the shot) and the pump should clear
+    /// its pending flag; `false` only when the Java launcher is not
+    /// registered yet, so the pump retries next tick without looping or
+    /// logging. Never logs a URI (SAF-3).
+    pub(crate) fn request_tree_explicit(&self) -> bool {
+        match request_open_tree() {
+            Ok(true) => {
+                self.note_auto_pick_requested();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!("sovera-gui-android: SAF explicit pick unavailable: {error}");
+                self.note_auto_pick_requested();
+                true
+            }
+        }
+    }
 }
 
 /// Adapts the JNI agent's foreign trait to this crate's local seam.

@@ -227,3 +227,6 @@ msgstr "⟦Ópén ínspéctór••••••⟧"
 
 msgid "This folder is empty"
 msgstr "⟦Thís fóldér ís émpty•••••••••⟧"
+
+msgid "Choose a folder"
+msgstr "⟦Chóósé á fóldér••••••⟧"

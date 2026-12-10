@@ -131,6 +131,8 @@ component IconButton inherits Rectangle {
         font-size: SoveraTheme.body-size;
         horizontal-alignment: center;
         vertical-alignment: center;
+        width: parent.width;
+        overflow: elide;
     }
 
     area := TouchArea {
@@ -307,6 +309,7 @@ component TitleBar inherits Rectangle {
         // scheme's text in the mismatch case, and a >=3:1 input outline.
         Rectangle {
             horizontal-stretch: 1;
+            clip: true;
             border-width: SoveraTheme.focus-width;
             border-color: SoveraTheme.border-input;
             border-radius: SoveraTheme.radius;
@@ -325,6 +328,7 @@ component TitleBar inherits Rectangle {
             max-width: 240px;
             min-width: 120px;
             horizontal-stretch: 1;
+            clip: true;
             border-width: SoveraTheme.focus-width;
             border-color: SoveraTheme.border-input;
             border-radius: SoveraTheme.radius;
@@ -1295,6 +1299,8 @@ export component MobileWindow inherits Window {
                         font-size: SoveraTheme.body-size;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                        width: parent.width;
+                        overflow: elide;
                     }
                     TouchArea {
                         width: 100%;
@@ -1307,6 +1313,7 @@ export component MobileWindow inherits Window {
                     preferred-width: 92px;
                     min-width: 76px;
                     height: 40px;
+                    clip: true;
                     border-radius: SoveraTheme.radius;
                     border-width: SoveraTheme.focus-width;
                     border-color: SoveraTheme.border-input;
@@ -1328,12 +1335,20 @@ export component MobileWindow inherits Window {
                     }
                 }
 
+                // clip:true + width bound to the parent: Rectangle does not
+                // clip children by default, and an unconstrained Text paints
+                // at natural width (under the Commands pill, off the right
+                // edge) instead of eliding. Elision only engages once the
+                // Text width is constrained by the allocated rectangle.
                 Rectangle {
                     horizontal-stretch: 1;
                     min-width: 64px;
+                    clip: true;
                     accessible-role: groupbox;
                     accessible-label: @tr("Breadcrumb");
                     Text {
+                        x: 4px;
+                        width: parent.width - 8px;
                         text: root.breadcrumb-text;
                         color: SoveraTheme.fg-primary;
                         font-size: SoveraTheme.mono-size;
@@ -1358,6 +1373,8 @@ export component MobileWindow inherits Window {
                 accessible-role: button;
                 accessible-label: @tr("Tab {}", tab);
                 Text {
+                    x: 4px;
+                    width: parent.width - 8px;
                     text: tab;
                     color: SoveraTheme.fg-primary;
                     font-size: SoveraTheme.mono-size;
@@ -1418,6 +1435,38 @@ export component MobileWindow inherits Window {
                 vertical-alignment: center;
                 overflow: elide;
             }
+
+            // Empty-folder affordance (mobile only; the desktop FilePane
+            // empty state stays text-only): explicit SAF picker entry
+            // point, following the Commands pill pattern (Rectangle +
+            // accessible button + TouchArea). 44px tall, centred under
+            // the empty-state line.
+            if root.rows.length == 0 : Rectangle {
+                x: parent.width / 2 - 100px;
+                y: parent.height / 2 + 20px;
+                width: 200px;
+                height: 44px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: SoveraTheme.bg-pane;
+                accessible-role: button;
+                accessible-label: @tr("Choose a folder");
+                Text {
+                    text: @tr("Choose a folder");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 16px;
+                    overflow: elide;
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.request-action("saf-pick-tree"); }
+                }
+            }
         }
 
         // No selection: slim single-line bar (detail only) so the file list
@@ -1471,6 +1520,7 @@ export component MobileWindow inherits Window {
             height: 52px;
             Rectangle {
                 height: 44px;
+                clip: true;
                 border-radius: SoveraTheme.radius;
                 border-width: SoveraTheme.focus-width;
                 border-color: SoveraTheme.border-input;
@@ -1480,7 +1530,14 @@ export component MobileWindow inherits Window {
                 LineEdit {
                     text <=> root.query-text;
                     font-size: SoveraTheme.body-size;
-                    accepted(text) => { root.request-open(text); }
+                    // First-interaction signal for the mobile host (SAF
+                    // auto-pick gating); the explicit picker button in the
+                    // empty state works regardless of this signal.
+                    edited(text) => { root.request-action("interacted"); }
+                    accepted(text) => {
+                        root.request-action("interacted");
+                        root.request-open(text);
+                    }
                 }
                 // Authored empty-state label (see TitleBar search): the
                 // widget placeholder is near-white on near-white when the
@@ -1502,9 +1559,16 @@ export component MobileWindow inherits Window {
 
         if root.mobile : Rectangle {
             height: 24px;
+            clip: true;
             accessible-role: content-info;
             accessible-label: @tr("Status bar");
+            // Single eliding Text with width bound to the allocated bar:
+            // unconstrained, it painted at natural width and was clipped
+            // mid-word at the edges. Segments stay one concatenated host
+            // string (separators preserved); elision happens at the right.
             Text {
+                x: 4px;
+                width: parent.width - 8px;
                 text: root.status + "  ·  " + root.item-count + "  ·  " + root.free-space;
                 color: SoveraTheme.fg-muted;
                 font-size: SoveraTheme.mono-size;
