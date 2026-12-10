@@ -1087,6 +1087,13 @@ jobs:
           cp "$pub" release-staging/registry-ed25519-pubkey.pem
           count=0
           while IFS= read -r -d '' f; do
+            if [ ! -s "$f" ]; then
+              # Zero-byte files (e.g. the arm64 apt Packages index, empty
+              # because only amd64 is published) cannot be one-shot
+              # Ed25519-signed; they carry no content to attest.
+              echo "Skipping empty file (not signed): $f"
+              continue
+            fi
             openssl pkeyutl -sign -rawin -inkey "$pem" -in "$f" -out "$f.sig"
             openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$f" -sigfile "$f.sig" >/dev/null
             count=$((count + 1))
