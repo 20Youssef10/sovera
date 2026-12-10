@@ -1222,7 +1222,11 @@ jobs:
           # basename and later collisions upload under a slug prefix taken
           # from their staged relative path (slashes become '-'), e.g.
           # apt-repo/dists/bookworm/main/binary-arm64/Release uploads as
-          # apt-repo-dists-bookworm-main-binary-arm64-Release. Special case:
+          # apt-repo-dists-bookworm-main-binary-arm64-Release. The sole
+          # exception: zero-byte files are skipped with a warning, because
+          # the GitHub asset API rejects empty uploads (HTTP 400 Bad
+          # Content-Length) and such files (the empty arm64 apt Packages
+          # index) carry no content. Special case:
           # the GPG-signed RPM under rpm-repo/ is canonical for its basename
           # (sovera-<v>-1.x86_64.rpm); the unsigned linux-packages copy of
           # the same basename uploads renamed unsigned-<basename> with a
@@ -1244,6 +1248,10 @@ jobs:
           mkdir -p "$upload_dir"
           assets=()
           for f in "${staged[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "- WARN: skipping zero-byte staged file for upload (GitHub asset API rejects empty uploads; file carries no content): $f" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             base="$(basename "$f")"
             candidate="$base"
             is_signed_rpm=false
