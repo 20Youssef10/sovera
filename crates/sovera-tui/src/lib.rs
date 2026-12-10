@@ -85,6 +85,8 @@ pub struct TuiApp {
     transfer: TransferManager,
     /// Extension changes queued by the panel, drained by the embedding face.
     ext_actions: Vec<ExtAction>,
+    /// Live progress/result channel of a background transfer, while one runs.
+    transfer_rx: Option<std::sync::mpsc::Receiver<engine::TransferUpdate>>,
 }
 
 impl TuiApp {
@@ -141,6 +143,7 @@ impl TuiApp {
             engine: ops_engine,
             transfer,
             ext_actions: Vec::new(),
+            transfer_rx: None,
         })
     }
 
@@ -173,6 +176,9 @@ impl TuiApp {
         if key.kind != KeyEventKind::Press {
             return Ok(TuiOutcome::Continue);
         }
+        // Settle any background transfer progress/completion first, so a
+        // finished transfer updates its rows before the key acts on them.
+        self.poll_transfers();
         if key.code == KeyCode::Esc {
             return self.cancel_context();
         }
@@ -220,18 +226,103 @@ impl TuiApp {
         std::mem::take(&mut self.ext_actions)
     }
 
+    /// Drains background transfer progress and applies completion, without
+    /// handling a key. The event loop calls this every iteration (between
+    /// polls), and [`TuiApp::handle_key`] calls it before dispatching, so a
+    /// running transfer stays cancellable and its dialog stays live.
+    pub fn poll_background(&mut self) {
+        self.poll_transfers();
+    }
+
+    /// Applies every pending [`engine::TransferUpdate`] without blocking.
+    fn poll_transfers(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receiver) = self.transfer_rx.as_ref() else {
+            return;
+        };
+        loop {
+            match receiver.try_recv() {
+                Ok(engine::TransferUpdate::Progress(progress)) => {
+                    self.state.transfer.progress = Some(progress);
+                }
+                Ok(engine::TransferUpdate::Finished(Ok((report, snapshots)))) => {
+                    self.transfer_rx = None;
+                    self.finish_transfer(report, &snapshots);
+                    return;
+                }
+                Ok(engine::TransferUpdate::Finished(Err(error))) => {
+                    self.transfer_rx = None;
+                    self.state.transfer.running = false;
+                    self.state.transfer.error = Some(error.clone());
+                    self.state.status = format!("Transfer failed: {error}");
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.transfer_rx = None;
+                    if self.state.transfer.running {
+                        self.state.transfer.running = false;
+                        self.state.transfer.error =
+                            Some("Transfer worker stopped unexpectedly".to_owned());
+                        self.state.status = "Transfer worker stopped unexpectedly".to_owned();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Applies a completed background transfer to the dialog rows and status.
+    fn finish_transfer(
+        &mut self,
+        report: sovera_core::TransferReport,
+        snapshots: &[TransferProgress],
+    ) {
+        let row_count = self.state.transfer.rows.len();
+        for row in self.state.transfer.rows.iter_mut() {
+            let failed = report
+                .failed
+                .iter()
+                .any(|message| message.contains(row.src.as_str()));
+            row.state = if failed {
+                RowState::Failed("copy failed".to_owned())
+            } else {
+                RowState::Done
+            };
+        }
+        self.state.transfer.progress = snapshots.last().copied().or(Some(TransferProgress {
+            bytes: report.bytes,
+            total: report.bytes,
+            files_done: report.files,
+            files_total: row_count,
+        }));
+        self.state.transfer.running = false;
+        self.state.transfer.finished = true;
+        self.state.status = format!(
+            "Transferred {} file(s), {} failed",
+            report.files,
+            report.failed.len()
+        );
+        let index = self.state.active_pane;
+        self.refresh(index);
+    }
+
     /// Active pane's selected paths: marks when present, else the cursor.
+    ///
+    /// Marks resolve by entry identity against the *visible* entries, so a
+    /// sort, filter or hidden-file toggle between marking and acting can never
+    /// re-point the selection at a different file. When marks exist but none
+    /// are currently visible, the result is empty rather than silently
+    /// substituting the cursor entry.
     pub fn selected_paths(&self) -> Vec<VfsPath> {
         let pane = self.state.active_pane();
-        let indices: Vec<usize> = if pane.marked.is_empty() {
-            vec![pane.selected]
-        } else {
-            pane.marked.iter().copied().collect()
-        };
-        indices
-            .into_iter()
-            .filter_map(|index| pane.entries.get(index))
+        if !pane.marked.is_empty() {
+            return pane.marked_paths();
+        }
+        pane.entries
+            .get(pane.selected)
             .map(|entry| engine::join_path(&pane.root, &entry.name))
+            .into_iter()
             .collect()
     }
 
@@ -253,6 +344,44 @@ impl TuiApp {
         if verb == Verb::Top {
             self.state.pending = Some('g');
             return Ok(TuiOutcome::Continue);
+        }
+        // Picker mode renders only a list and a hint line: no dialogs, no
+        // input/command bars and no status line. Every verb that opens a
+        // dialog/input or mutates the filesystem is therefore refused here,
+        // so no key can start an invisible permanent delete (or rename,
+        // create, paste, trash, undo, transfer…) whose confirmation the
+        // user cannot see. Navigation, marking, hidden-toggle, find-next,
+        // refresh and quit/cancel keep working, and `Enter` still returns
+        // the selected paths unchanged.
+        if self.state.picker {
+            match verb {
+                Verb::Cut
+                | Verb::Yank
+                | Verb::Paste
+                | Verb::Rename
+                | Verb::Create
+                | Verb::Trash
+                | Verb::Delete
+                | Verb::Undo
+                | Verb::Visual
+                | Verb::Command
+                | Verb::Frecency
+                | Verb::Palette
+                | Verb::Transfer
+                | Verb::Help
+                | Verb::Find
+                | Verb::Filter
+                | Verb::NewTab
+                | Verb::CloseTab
+                | Verb::SwitchTab(_)
+                | Verb::NextTab
+                | Verb::PrevTab
+                | Verb::ToggleDualPane => {
+                    self.state.status = "Unavailable in the picker".to_owned();
+                    return Ok(TuiOutcome::Continue);
+                }
+                _ => {}
+            }
         }
         match verb {
             Verb::Up => self.state.active_pane_mut().move_cursor(-1),
@@ -276,8 +405,7 @@ impl TuiApp {
             }
             Verb::ToggleSelect => self.state.active_pane_mut().toggle_mark(),
             Verb::SelectAll => {
-                let pane = self.state.active_pane_mut();
-                pane.marked = (0..pane.entries.len()).collect();
+                self.state.active_pane_mut().mark_all_visible();
             }
             Verb::ClearSelection => self.state.active_pane_mut().marked.clear(),
             Verb::Visual => {
@@ -329,6 +457,13 @@ impl TuiApp {
     }
 
     fn handle_visual(&mut self, key: KeyEvent) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            // Defence in depth: visual mode cannot be entered from the
+            // picker (see `handle_normal`), and must never act there.
+            self.state.mode = Mode::Normal;
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         let verb = self.keymap.resolve(key);
         match verb {
             Some(Verb::Up) => self.state.active_pane_mut().move_cursor(-1),
@@ -337,10 +472,15 @@ impl TuiApp {
                 let anchor = self.state.visual_anchor;
                 let cursor = self.state.active_pane().selected;
                 let (start, end) = (anchor.min(cursor), anchor.max(cursor));
-                let pane = self.state.active_pane_mut();
-                for index in start..=end {
-                    pane.marked.insert(index);
-                }
+                // Mark by entry identity, not by view index (see `PaneState::marked`).
+                let identities: Vec<VfsPath> = {
+                    let pane = self.state.active_pane();
+                    (start..=end)
+                        .filter_map(|index| pane.entries.get(index))
+                        .map(|entry| pane.path_for_entry(entry))
+                        .collect()
+                };
+                self.state.active_pane_mut().marked.extend(identities);
                 let cut = verb == Some(Verb::Cut);
                 self.state.mode = Mode::Normal;
                 self.set_clipboard(cut);
@@ -395,6 +535,16 @@ impl TuiApp {
     }
 
     fn handle_dialog(&mut self, key: KeyEvent) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            // No dialog is ever opened in picker mode (`open_dialog`
+            // refuses); if one is somehow present, dismiss it without
+            // acting on any key it might have interpreted.
+            self.state.dialog = None;
+            self.state.confirm = ConfirmState::default();
+            self.state.mode = Mode::Normal;
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         match self.state.dialog {
             Some(DialogKind::Rename) => self.dialog_rename(key),
             Some(DialogKind::Transfer) => self.dialog_transfer(key),
@@ -484,10 +634,16 @@ impl TuiApp {
     /// and `None` for ordinary navigation (which truncates stale future
     /// history and appends the old directory).
     fn load_dir(&mut self, index: usize, path: VfsPath, history_position: Option<usize>) {
-        let listed = engine::list_dir(&path);
-        let (entries, status) = match listed {
-            Ok(entries) => (entries, path.to_string()),
-            Err(error) => (Vec::new(), format!("Cannot read {path}: {error}")),
+        // A failed listing leaves the pane exactly where it was (root,
+        // entries, marks and history intact): replacing the content with an
+        // empty view on a transient error would lose the user's place and
+        // present an unreadable directory as an empty one.
+        let entries = match engine::list_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.state.status = format!("Cannot read {path}: {error}");
+                return;
+            }
         };
         if let Some(pane) = self.state.pane_mut(index) {
             match history_position {
@@ -510,25 +666,31 @@ impl TuiApp {
             pane.all_entries = entries;
             pane.apply_view();
         }
-        self.state.status = status;
+        *self.state.frecency.entry(path.as_str().to_owned()).or_insert(0) += 1;
+        self.state.status = path.to_string();
     }
 
     /// Re-reads a pane's directory without changing tab or history state.
+    ///
+    /// On failure the previous listing stays on screen (with the error in
+    /// the status line) instead of being wiped to an empty view.
     fn refresh(&mut self, index: usize) {
         let root = match self.state.pane(index) {
             Some(pane) => pane.root.clone(),
             None => return,
         };
-        let listed = engine::list_dir(&root);
-        let (entries, status) = match listed {
-            Ok(entries) => (entries, format!("Refreshed {root}")),
-            Err(error) => (Vec::new(), format!("Cannot read {root}: {error}")),
+        let entries = match engine::list_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.state.status = format!("Cannot read {root}: {error}");
+                return;
+            }
         };
         if let Some(pane) = self.state.pane_mut(index) {
             pane.all_entries = entries;
             pane.apply_view();
         }
-        self.state.status = status;
+        self.state.status = format!("Refreshed {root}");
     }
 
     fn new_tab(&mut self) {
@@ -641,6 +803,10 @@ impl TuiApp {
     }
 
     fn paste(&mut self) -> Result<(), TuiError> {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(());
+        }
         let sources = self.state.clipboard.clone();
         if sources.is_empty() {
             self.state.status = "Clipboard is empty".to_owned();
@@ -654,18 +820,44 @@ impl TuiApp {
         };
         let journal = engine::execute_plan(&mut self.engine, plan)?;
         let failed = journal.failed.len();
-        self.state.clipboard.clear();
-        self.state.cut = false;
+        // Retain only the sources whose operation failed: discarding the
+        // whole clipboard after a partial paste would silently drop the
+        // user's pending cut for the items that never moved.
+        let failed_sources: BTreeSet<VfsPath> = journal
+            .failed
+            .iter()
+            .filter_map(|(op, _)| match op {
+                Op::Copy { src, .. } | Op::Move { src, .. } => Some(src.clone()),
+                _ => None,
+            })
+            .collect();
+        if failed_sources.is_empty() {
+            self.state.clipboard.clear();
+            self.state.cut = false;
+        } else {
+            self.state
+                .clipboard
+                .retain(|path| failed_sources.contains(path));
+        }
         self.state.status = format!(
-            "{} operation(s), {} failed",
+            "{} operation(s), {} failed{}",
             journal.completed.len(),
-            failed
+            failed,
+            if failed_sources.is_empty() {
+                ""
+            } else {
+                " (failed items kept on the clipboard)"
+            }
         );
         self.refresh(self.state.active_pane);
         Ok(())
     }
 
     fn remove_selected(&mut self, mode: RemoveMode) -> Result<(), TuiError> {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(());
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             self.state.status = "Nothing selected".to_owned();
@@ -683,6 +875,10 @@ impl TuiApp {
     }
 
     fn undo_last(&mut self) -> Result<(), TuiError> {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(());
+        }
         let undone = engine::undo(&mut self.engine)?;
         self.state.status = match undone {
             Some(operation) => format!("Undid {operation:?}"),
@@ -695,6 +891,10 @@ impl TuiApp {
     // -- one-line input ------------------------------------------------------
 
     fn open_input(&mut self, action: InputAction) {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return;
+        }
         self.state.input_action = action;
         self.state.input.clear();
         self.state.mode = Mode::Input;
@@ -738,6 +938,14 @@ impl TuiApp {
     }
 
     fn commit_input(&mut self) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            // Input mode cannot be entered in the picker; never execute a
+            // create/rename from a stale input state there.
+            self.state.input.clear();
+            self.state.mode = Mode::Normal;
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         let action = self.state.input_action;
         let value = self.state.input.trim().to_owned();
         let index = self.state.active_pane;
@@ -748,6 +956,10 @@ impl TuiApp {
             InputAction::Create => {
                 if value.is_empty() {
                     self.state.status = "Empty name".to_owned();
+                    return Ok(TuiOutcome::Continue);
+                }
+                if !is_valid_new_name(&value) {
+                    self.state.status = "Invalid name".to_owned();
                     return Ok(TuiOutcome::Continue);
                 }
                 let path = engine::join_path(&root, &value);
@@ -775,7 +987,7 @@ impl TuiApp {
                     self.state.status = "No entry selected".to_owned();
                     return Ok(TuiOutcome::Continue);
                 };
-                if value.is_empty() || value.contains('/') {
+                if !is_valid_new_name(&value) {
                     self.state.status = "Invalid name".to_owned();
                     return Ok(TuiOutcome::Continue);
                 }
@@ -810,6 +1022,10 @@ impl TuiApp {
     // -- command bar and palette --------------------------------------------
 
     fn open_command(&mut self) {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return;
+        }
         self.state.command = ":".to_owned();
         self.state.mode = Mode::Command;
         self.state.dialog = None;
@@ -857,6 +1073,14 @@ impl TuiApp {
     }
 
     fn commit_command(&mut self) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            // The command bar cannot be opened in the picker, and the
+            // palette (its only other caller) is gated there too.
+            self.state.command.clear();
+            self.state.mode = Mode::Normal;
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         let raw = self
             .state
             .command
@@ -878,7 +1102,11 @@ impl TuiApp {
                     TuiOutcome::Quit
                 });
             }
-            "w" | "write" => self.state.status = "Written".to_owned(),
+            // SOVERA edits no file contents, so there is nothing to write;
+            // claiming "Written" would report an action that never happened.
+            "w" | "write" => {
+                self.state.status = "Write not applicable in the file browser".to_owned()
+            }
             "tabnew" => self.new_tab(),
             "tabclose" => self.close_tab(),
             "dual" => {
@@ -919,6 +1147,12 @@ impl TuiApp {
 
     fn sort_current(&mut self, key: &str) {
         let index = self.state.active_pane;
+        // An unrecognised key must not silently sort by name while the
+        // status line claims the requested order: report it instead.
+        if !matches!(key, "name" | "size" | "time") {
+            self.state.status = format!("Unknown sort key: {key}");
+            return;
+        }
         if let Some(pane) = self.state.pane_mut(index) {
             match key {
                 "size" => pane.all_entries.sort_by(|left, right| {
@@ -1058,6 +1292,14 @@ impl TuiApp {
     // -- dialogs -------------------------------------------------------------
 
     fn open_dialog(&mut self, kind: DialogKind) {
+        if self.state.picker {
+            // The picker renderer draws no dialogs, so opening one would
+            // create invisible interactive state (above all the permanent
+            // -delete confirmation). Refuse centrally as well as at the
+            // verb gate in `handle_normal`.
+            self.state.status = "Unavailable in the picker".to_owned();
+            return;
+        }
         self.state.mode = Mode::Dialog;
         self.state.dialog = Some(kind);
         self.state.pending = None;
@@ -1069,17 +1311,22 @@ impl TuiApp {
     }
 
     fn open_rename(&mut self) {
-        let pane = self.state.active_pane();
-        let indices: Vec<usize> = if pane.marked.is_empty() {
-            vec![pane.selected]
-        } else {
-            pane.marked.iter().copied().collect()
+        let (root, entries) = {
+            let pane = self.state.active_pane();
+            // Marks resolve by identity against the visible entries, so a
+            // view change between marking and renaming renames the marked
+            // files, never their current-row neighbours.
+            let entries: Vec<Entry> = if pane.marked.is_empty() {
+                pane.entries.get(pane.selected).cloned().into_iter().collect()
+            } else {
+                pane.marked_entries().into_iter().cloned().collect()
+            };
+            (pane.root.clone(), entries)
         };
-        let rows: Vec<RenameRow> = indices
-            .into_iter()
-            .filter_map(|index| pane.entries.get(index))
+        let rows: Vec<RenameRow> = entries
+            .iter()
             .map(|entry| RenameRow {
-                old: engine::join_path(&pane.root, &entry.name),
+                old: engine::join_path(&root, &entry.name),
                 old_name: entry.name.clone(),
                 new_name: entry.name.clone(),
                 conflict: false,
@@ -1115,8 +1362,11 @@ impl TuiApp {
             .collect();
         let mut seen = BTreeSet::new();
         for row in self.state.rename.rows.iter_mut() {
-            let duplicate = !seen.insert(row.new_name.clone());
-            let clash = existing.contains(&row.new_name) && !old_names.contains(&row.new_name);
+            // Conflicts are computed on the trimmed name, which is also the
+            // name `apply_rename` would execute.
+            let trimmed = row.new_name.trim().to_owned();
+            let duplicate = !seen.insert(trimmed.clone());
+            let clash = existing.contains(&trimmed) && !old_names.contains(&trimmed);
             row.conflict = duplicate || clash;
         }
     }
@@ -1157,13 +1407,18 @@ impl TuiApp {
     }
 
     fn apply_rename(&mut self) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            self.close_dialog();
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         let rows = self.state.rename.rows.clone();
         let root = self.state.active_pane().root.clone();
         let mut seen = BTreeSet::new();
         let mut error: Option<String> = None;
         for row in &rows {
             let name = row.new_name.trim();
-            if name.is_empty() || name.contains('/') {
+            if !is_valid_new_name(name) {
                 error = Some(format!("Invalid name: {}", row.new_name));
                 break;
             }
@@ -1182,10 +1437,11 @@ impl TuiApp {
         }
         let actions: Vec<Op> = rows
             .iter()
-            .filter(|row| row.new_name != row.old_name)
+            .filter(|row| row.new_name.trim() != row.old_name)
             .map(|row| Op::Rename {
                 from: engine::join_path(&root, &row.old_name),
-                to: engine::join_path(&root, &row.new_name),
+                // Execute the trimmed name that was validated above.
+                to: engine::join_path(&root, row.new_name.trim()),
             })
             .collect();
         if actions.is_empty() {
@@ -1261,7 +1517,21 @@ impl TuiApp {
         Ok(TuiOutcome::Continue)
     }
 
+    /// Starts the queued transfer on a detached worker thread and returns
+    /// immediately: progress and completion arrive through `poll_transfers`
+    /// (from `handle_key` and the event loop's `poll_background`), so keys —
+    /// above all the transfer dialog's own `c` cancel — stay reachable for
+    /// the whole copy instead of joining it synchronously.
     fn start_transfer(&mut self) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
+        self.poll_transfers();
+        if self.state.transfer.running || self.transfer_rx.is_some() {
+            self.state.status = "Transfer already running".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         let rows = self.state.transfer.rows.clone();
         if rows.is_empty() {
             self.state.status = "No files to transfer".to_owned();
@@ -1276,46 +1546,18 @@ impl TuiApp {
         }
         self.state.transfer.running = true;
         self.state.transfer.finished = false;
+        self.state.transfer.progress = None;
         let pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)> = rows
             .iter()
             .map(|row| (row.src.clone(), row.dst.clone(), ConflictPolicy::Rename))
             .collect();
-        match engine::run_transfer(&self.transfer, pairs) {
-            Ok((report, snapshots)) => {
-                for row in self.state.transfer.rows.iter_mut() {
-                    let failed = report
-                        .failed
-                        .iter()
-                        .any(|message| message.contains(row.src.as_str()));
-                    row.state = if failed {
-                        RowState::Failed("copy failed".to_owned())
-                    } else {
-                        RowState::Done
-                    };
-                }
-                self.state.transfer.progress =
-                    snapshots.last().copied().or(Some(TransferProgress {
-                        bytes: report.bytes,
-                        total: report.bytes,
-                        files_done: report.files,
-                        files_total: rows.len(),
-                    }));
-                self.state.transfer.running = false;
-                self.state.transfer.finished = true;
-                self.state.status = format!(
-                    "Transferred {} file(s), {} failed",
-                    report.files,
-                    report.failed.len()
-                );
-                let index = self.state.active_pane;
-                self.refresh(index);
-            }
-            Err(error) => {
-                self.state.transfer.running = false;
-                self.state.transfer.error = Some(error.to_string());
-                self.state.status = format!("Transfer failed: {error}");
-            }
-        }
+        let (updates, receiver) = std::sync::mpsc::channel();
+        self.transfer_rx = Some(receiver);
+        // `TransferManager` clones share the cancellation flag, so the
+        // dialog's `c` key cancels this worker through `self.transfer`.
+        let manager = self.transfer.clone();
+        std::thread::spawn(move || engine::run_transfer_worker(manager, pairs, updates));
+        self.state.status = "Transfer running · c: cancel".to_owned();
         Ok(TuiOutcome::Continue)
     }
 
@@ -1403,6 +1645,14 @@ impl TuiApp {
     }
 
     fn dialog_confirm(&mut self, key: KeyEvent) -> Result<TuiOutcome, TuiError> {
+        if self.state.picker {
+            // Belt and braces: no confirmation can ever execute a permanent
+            // delete in picker mode, where no dialog is rendered.
+            self.close_dialog();
+            self.state.confirm = ConfirmState::default();
+            self.state.status = "Unavailable in the picker".to_owned();
+            return Ok(TuiOutcome::Continue);
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 let paths = self.state.confirm.paths.clone();
@@ -1443,6 +1693,21 @@ impl TuiApp {
         self.state.status = "Cancelled".to_owned();
         Ok(TuiOutcome::Continue)
     }
+}
+
+/// Whether a trimmed name may be used as a new final path component.
+///
+/// Rejects empty names, `.`/`..` traversal components and both path
+/// separators (plus NUL, which the filesystem would reject opaquely). The
+/// rename paths validate the trimmed name and must execute exactly that
+/// trimmed value, so validation and execution cannot drift apart.
+fn is_valid_new_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 /// Returns the short label used for a tab title.
@@ -1498,6 +1763,37 @@ pub fn run_picker_dirs_only(root: VfsPath) -> Result<Option<Vec<VfsPath>>, TuiEr
     }))
 }
 
+/// Applies every queued extensions-panel action to `manager` (when it could
+/// be opened), then re-seeds the panel snapshot from the manager so the
+/// screen shows authoritative state. Without a manager the actions are
+/// logged and dropped rather than evaporating silently at quit.
+fn apply_ext_actions(app: &mut TuiApp, manager: Option<&sovera_ext::ExtensionManager>) {
+    let actions = app.drain_ext_actions();
+    if actions.is_empty() {
+        return;
+    }
+    let Some(manager) = manager else {
+        for action in &actions {
+            eprintln!("sovera-tui: dropping extension action {action:?} (no manager)");
+        }
+        app.state_mut().status =
+            "Extension change not applied (manager unavailable)".to_owned();
+        return;
+    };
+    for action in &actions {
+        let result = match action {
+            ExtAction::Enable(id) => manager.set_enabled(id, true),
+            ExtAction::Disable(id) => manager.set_enabled(id, false),
+            ExtAction::Remove(id) => manager.remove(id),
+        };
+        if let Err(error) = result {
+            eprintln!("sovera-tui: extension action {action:?} failed: {error}");
+            app.state_mut().status = format!("Extension change failed: {error}");
+        }
+    }
+    app.set_extensions(manager.list());
+}
+
 /// Shared raw-mode event loop for both profiles.
 fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
     use crossterm::execute;
@@ -1512,6 +1808,25 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
         TuiError::Io(error.to_string())
     }
 
+    // Restore the terminal on panic too, not only on the normal/error paths
+    // below: raw mode otherwise survives the process and leaves the user's
+    // shell broken. The previous hook still runs after restoration.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+        previous_hook(info);
+    }));
+
+    // Wire the extensions panel for the shipped binary: seed its snapshot
+    // from the manager, then apply every queued action brought in by keys
+    // below and re-seed, so toggles/removals persist (and a failed apply
+    // snaps the optimistic flip back to the manager's state).
+    let ext_manager = engine::extension_manager();
+    if let Some(manager) = &ext_manager {
+        app.set_extensions(manager.list());
+    }
+
     enable_raw_mode().map_err(io_error)?;
     let mut stdout = io::stdout();
     let entered = execute!(&mut stdout, EnterAlternateScreen).is_ok();
@@ -1521,11 +1836,19 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
         }
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(io_error)?;
         loop {
+            app.poll_background();
             terminal.draw(|frame| app.render(frame)).map_err(io_error)?;
+            // Poll with a timeout instead of blocking in `read`, so a
+            // running background transfer keeps repainting its progress
+            // (and its completion is applied) while no key arrives.
+            if !crossterm::event::poll(std::time::Duration::from_millis(100)).map_err(io_error)? {
+                continue;
+            }
             if let Event::Key(key) = crossterm::event::read().map_err(io_error)?
                 && key.kind == KeyEventKind::Press
             {
                 let outcome = app.handle_key(key)?;
+                apply_ext_actions(&mut app, ext_manager.as_deref());
                 if outcome != TuiOutcome::Continue {
                     return Ok(outcome);
                 }
@@ -1542,11 +1865,23 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::KEYMAP_PRESETS;
+    use super::{KEYMAP_PRESETS, is_valid_new_name};
 
     #[test]
     fn preset_names_are_stable() {
         insta::assert_snapshot!(KEYMAP_PRESETS.join(","), @"vi,emacs-lite,windows,macos");
+    }
+
+    #[test]
+    fn new_names_reject_traversal_and_separators() {
+        assert!(is_valid_new_name("foo.txt"));
+        assert!(is_valid_new_name("foo bar"));
+        assert!(!is_valid_new_name(""));
+        assert!(!is_valid_new_name("."));
+        assert!(!is_valid_new_name(".."));
+        assert!(!is_valid_new_name("a/b"));
+        assert!(!is_valid_new_name("a\\b"));
+        assert!(!is_valid_new_name("a\0b"));
     }
 
     #[test]

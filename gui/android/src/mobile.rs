@@ -9,12 +9,13 @@
 //! `.slint` tree. No GUI logic is forked: every mutation still goes through
 //! `GuiApp::handle_action`.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
 use sovera_core::{Entry, EntryKind};
-use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
+use sovera_gui::{theme_tokens, ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot};
 use sovera_vfs::VfsBackend;
 
 use crate::{ExtensionRow, FileRow, MobileWindow, SoveraTheme};
@@ -69,8 +70,147 @@ pub(crate) fn clear_explicit_pick_request() {
 
 /// Installs (or replaces) the SAF backend used for preview/listing of SAF roots.
 pub(crate) fn install_saf_backend(backend: Arc<dyn VfsBackend>) {
-    if let Ok(mut slot) = SAF_BACKEND.write() {
-        *slot = Some(backend);
+    // Recover a poisoned slot instead of silently keeping the previous
+    // backend in place: after a revocation that would leave a stale,
+    // still-privileged backend answering listings.
+    match SAF_BACKEND.write() {
+        Ok(mut slot) => *slot = Some(backend),
+        Err(poison) => *poison.into_inner() = Some(backend),
+    }
+}
+
+/// Upper bound on entries materialised from one listing. The mobile face
+/// renders through a virtualised `ListView`, but the canonical a11y tree is
+/// built from the same listing, so an unbounded listing would still blow up
+/// both; truncation is logged, never silent.
+const MAX_MOBILE_ENTRIES: usize = 10_000;
+
+/// Last completed listing plus single-flight bookkeeping.
+///
+/// Listings run on worker threads into this cache (the bounded JNI→UI
+/// channel pattern the bridge already uses, with `invoke_from_event_loop`
+/// as the repaint wake-up); the UI thread only ever reads it. `generation`
+/// is the latest spawned job; older results are stale-dropped.
+struct ListingCache {
+    root: Option<String>,
+    entries: Vec<Entry>,
+    error: Option<String>,
+    generation: u64,
+    in_flight: Option<u64>,
+    pending: Option<String>,
+}
+
+impl ListingCache {
+    const fn new() -> Self {
+        Self {
+            root: None,
+            entries: Vec::new(),
+            error: None,
+            generation: 0,
+            in_flight: None,
+            pending: None,
+        }
+    }
+}
+
+static LISTING_CACHE: Mutex<ListingCache> = Mutex::new(ListingCache::new());
+
+fn lock_listing_cache() -> MutexGuard<'static, ListingCache> {
+    LISTING_CACHE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Cached entries for `root` (empty on a miss or a recorded error). The
+/// a11y tree builder calls this on the UI thread, under the controller
+/// lock: it must never list synchronously.
+pub(crate) fn cached_entries_for(root: &str) -> Vec<Entry> {
+    let guard = lock_listing_cache();
+    if guard.root.as_deref() == Some(root) && guard.error.is_none() {
+        guard.entries.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Spawns the single in-flight listing worker for `root`, or queues it as
+/// pending when one is already running (latest root wins).
+fn spawn_listing_request(
+    root: String,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+) {
+    let generation = {
+        let mut guard = lock_listing_cache();
+        if guard.in_flight.is_some() {
+            guard.pending = Some(root);
+            return;
+        }
+        guard.generation += 1;
+        guard.in_flight = Some(guard.generation);
+        guard.generation
+    };
+    let handler_controller = Arc::clone(controller);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = listing_for(&root);
+        {
+            let mut guard = lock_listing_cache();
+            if guard.generation == generation {
+                match result {
+                    Ok(entries) => {
+                        guard.root = Some(root.clone());
+                        guard.entries = entries;
+                        guard.error = None;
+                    }
+                    Err(error) => {
+                        guard.root = Some(root.clone());
+                        guard.entries = Vec::new();
+                        guard.error = Some(error);
+                    }
+                }
+                guard.in_flight = None;
+            }
+        }
+        // The cache already holds the result, so a dropped wake-up is
+        // harmless: the next `refresh` applies it. The wake-up repaints
+        // promptly and spawns any pending follow-up.
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_listing_result(&handler_weak, &handler_controller, generation);
+        }) {
+            eprintln!("sovera-gui-android: listing wake-up failed: {error}");
+        }
+    });
+}
+
+/// UI-thread completion handler for one listing generation.
+fn apply_listing_result(
+    weak: &slint::Weak<MobileWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    generation: u64,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui-android: GUI state lock poisoned; listing result dropped");
+        return;
+    };
+    let (root, error, pending) = {
+        let mut guard = lock_listing_cache();
+        let stale = guard.generation != generation;
+        let pending = guard.pending.take();
+        let error = if stale { None } else { guard.error.clone() };
+        (guard.root.clone(), error, pending)
+    };
+    if let Some(error) = &error
+        && root.as_deref() == Some(app.snapshot_state().root.as_str())
+    {
+        let status = listing_status(&app.snapshot_state().root, error);
+        eprintln!("sovera-gui-android: {status}");
+        app.set_status(status);
+    }
+    let _ = apply_cached_mobile(&ui, &mut app);
+    if let Some(next) = pending {
+        spawn_listing_request(next, controller, weak);
     }
 }
 
@@ -110,6 +250,14 @@ pub fn apply_mobile_snapshot(ui: &MobileWindow, snap: &GuiSnapshot) -> Result<()
 /// Builds state, mirrors the first snapshot and runs the Slint event loop.
 pub fn run_mobile() -> Result<(), GuiError> {
     let ui = create_mobile_ui()?;
+    // Localisation parity with the desktop face: select the bundled
+    // catalogue for the resolved locale now that the first component
+    // exists (Slint requires this ordering in bundled mode). Failure is
+    // logged, never fatal: English msgids remain in effect. Without this
+    // the five shipped catalogues were dead code on Android.
+    if let Err(error) = sovera_gui::apply_locale(&sovera_gui::resolve_locale()) {
+        eprintln!("sovera-gui-android: locale selection failed ({error}); continuing in English");
+    }
     let controller = Arc::new(Mutex::new(GuiApp::new()?));
 
     // M4-JNI: AccessKit root view hook + SAF host bridge are wired here, before
@@ -125,7 +273,7 @@ pub fn run_mobile() -> Result<(), GuiError> {
         let mut guard = controller
             .lock()
             .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
-        refresh(&ui, &mut guard)?;
+        refresh(&ui, &mut guard, &controller)?;
     }
     wire_callbacks(&ui, Arc::clone(&controller));
 
@@ -167,7 +315,7 @@ fn start_command_pump(
                 // here too so a future intent-mapped ext action cannot
                 // strand work in the queue (logged/no-op: no manager).
                 drain_ext_commands(&mut app);
-                let _ = refresh(&ui, &mut app);
+                let _ = refresh(&ui, &mut app, &controller);
             }
         }
         // Explicit "saf-pick-tree" gestures bypass the auto-pick guard
@@ -192,47 +340,65 @@ fn start_command_pump(
 /// (`"Open: …"`, `"Search: …"`, `"Cannot open …"`), never with it.
 const LISTING_ERROR_PREFIX: &str = "Cannot list ";
 
-pub(crate) fn refresh(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiError> {
-    // List first, snapshot second: on failure the sanitised error is written
-    // back through `GuiApp::set_status` — the same `status` field both
-    // `snapshot_state` and the AccessKit `a11y_snapshot` read — before the
-    // snapshot is taken, so this render announces the error in the Slint
-    // status mirror *and* the a11y tree. Nothing else overwrites `status`
-    // during refresh; only the next `handle_action` does. If a listing
-    // recovers without an intervening action, the stale error status is
-    // cleared below so it cannot stick forever. A successful empty listing
-    // (real empty directory) leaves the snapshot status untouched.
-    let before = app.snapshot_state();
-    let entries = match listing_for(&before.root) {
-        Ok(entries) => {
-            if before.status.starts_with(LISTING_ERROR_PREFIX) {
-                app.set_status("Ready");
-            }
-            Some(entries)
-        }
-        Err(error) => {
-            let status = listing_status(&before.root, &error);
-            eprintln!("sovera-gui-android: {status}");
-            app.set_status(status);
-            None
-        }
+/// Refreshes the window: applies the cached listing (if any) and queues a
+/// background listing when the cache does not cover the current root (or
+/// last failed for it). No listing ever runs synchronously here, on any
+/// thread the callbacks or the command pump run on.
+pub(crate) fn refresh(
+    ui: &MobileWindow,
+    app: &mut GuiApp,
+    controller: &Arc<Mutex<GuiApp>>,
+) -> Result<(), GuiError> {
+    apply_cached_mobile(ui, app)?;
+    let root = app.snapshot_state().root;
+    let needs = {
+        let guard = lock_listing_cache();
+        guard.root.as_deref() != Some(root.as_str()) || guard.error.is_some()
     };
+    if needs {
+        spawn_listing_request(root, controller, &ui.as_weak());
+    }
+    Ok(())
+}
 
+/// Applies the cached listing to the window. Performs no I/O and spawns no
+/// work. A listing error is written into the status by
+/// `apply_listing_result` (once, when the failure lands); a recovered
+/// listing clears the stale error here so it cannot stick forever.
+fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiError> {
+    let root = app.snapshot_state().root;
+    let (hit, entries, has_error) = {
+        let guard = lock_listing_cache();
+        let hit = guard.root.as_deref() == Some(root.as_str());
+        (
+            hit,
+            if hit { guard.entries.clone() } else { Vec::new() },
+            hit && guard.error.is_some(),
+        )
+    };
+    let visible: Vec<Entry> = if has_error { Vec::new() } else { entries };
+    let rows = rows_for_entries(&visible, app.marks(), app.search());
+    app.clamp_selected(rows.len());
+    if hit
+        && !has_error
+        && app.snapshot_state().status.starts_with(LISTING_ERROR_PREFIX)
+    {
+        app.set_status("Ready");
+    }
     let snap = app.snapshot_state();
     apply_mobile_snapshot(ui, &snap)?;
 
-    let rows = match entries {
-        Some(entries) => rows_for_entries(&entries),
-        None => Vec::new(),
-    };
+    let count = rows.len();
     ui.set_rows(ModelRc::new(VecModel::from(rows)));
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![SharedString::from(
-        snap.root.as_str(),
-    )])));
-    ui.set_item_count(SharedString::from(format!(
-        "{} items",
-        ui.get_rows().row_count()
+    // Mirror the real tab strip from the state machine, not a synthetic
+    // single-entry model that left the strip permanently hidden.
+    ui.set_tabs(ModelRc::new(VecModel::from(
+        app.tabs()
+            .iter()
+            .map(|tab| SharedString::from(tab.as_str()))
+            .collect::<Vec<_>>(),
     )));
+    ui.set_item_count(SharedString::from(format!("{count} items")));
     Ok(())
 }
 
@@ -247,11 +413,12 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui-android: GUI state lock poisoned; callback dropped");
                 return;
             };
             dispatch(&mut app, &command);
             drain_ext_commands(&mut app);
-            let _ = refresh(&ui, &mut app);
+            let _ = refresh(&ui, &mut app, &controller);
         }
     });
 
@@ -264,10 +431,14 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             };
             note_user_interaction();
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui-android: GUI state lock poisoned; callback dropped");
                 return;
             };
-            app.handle_action(GuiAction::Open(path.to_string()));
-            let _ = refresh(&ui, &mut app);
+            // Bare names (preview tap) join the current root; absolute
+            // paths and SAF URLs pass through unchanged.
+            let target = sovera_gui::resolve_open_target(&app.snapshot_state().root, &path.to_string());
+            app.handle_action(GuiAction::Open(target));
+            let _ = refresh(&ui, &mut app, &controller);
         }
     });
 
@@ -280,10 +451,18 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             };
             note_user_interaction();
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui-android: GUI state lock poisoned; callback dropped");
                 return;
             };
-            app.handle_action(GuiAction::Select(index.max(0) as usize));
-            let _ = refresh(&ui, &mut app);
+            // The face knows the displayed row count; clamp to it so the
+            // snapshot can never report a phantom row.
+            let count = ui.get_rows().row_count();
+            let mut selected = index.max(0) as usize;
+            if count > 0 && selected >= count {
+                selected = count - 1;
+            }
+            app.handle_action(GuiAction::Select(selected));
+            let _ = refresh(&ui, &mut app, &controller);
         }
     });
 
@@ -295,18 +474,25 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 return;
             };
             note_user_interaction();
-            ui.set_active_tab(index);
-            let tab = ui
-                .get_tabs()
-                .row_data(index.max(0) as usize)
-                .map(|value| value.to_string());
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui-android: GUI state lock poisoned; callback dropped");
                 return;
             };
+            // Clamp the requested tab to the strip the face actually has
+            // (swipes can overshoot), open it, and refresh — skipping the
+            // refresh left the previous directory's rows on screen.
+            let count = ui.get_tabs().row_count();
+            if count == 0 {
+                let _ = apply_mobile_snapshot(&ui, &app.snapshot_state());
+                return;
+            }
+            let clamped = (index.max(0) as usize).min(count - 1);
+            ui.set_active_tab(as_i32(clamped));
+            let tab = ui.get_tabs().row_data(clamped).map(|value| value.to_string());
             if let Some(tab) = tab {
                 app.handle_action(GuiAction::Open(tab));
             }
-            let _ = apply_mobile_snapshot(&ui, &app.snapshot_state());
+            let _ = refresh(&ui, &mut app, &controller);
         }
     });
 }
@@ -314,6 +500,12 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
 /// Maps a mobile callback command onto the shared state machine.
 fn dispatch(app: &mut GuiApp, command: &str) {
     note_user_interaction();
+    // The search field rides `request-action`: its text is a query for
+    // `GuiAction::Search` (which filters the listing), never a path to open.
+    if let Some(query) = command.strip_prefix("search:") {
+        app.handle_action(GuiAction::Search(query.to_owned()));
+        return;
+    }
     if let Some(index) = command.strip_prefix("toggle-mark:") {
         let index = index.parse::<usize>().unwrap_or(0);
         app.handle_action(GuiAction::ToggleMark(index));
@@ -350,6 +542,9 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         "toggle-pro" | "Toggle Pro mode" => app.handle_action(GuiAction::TogglePro),
         "next-view" | "Next view" => app.handle_action(GuiAction::NextView),
         "help" | "Help" => app.handle_action(GuiAction::Help),
+        // The mobile face draws no palette overlay; say so in the status
+        // line instead of letting the button silently do nothing.
+        "palette" => app.set_status("Command palette is not available on this face"),
         "extensions" | "Extensions" => app.handle_action(GuiAction::OpenExtensions),
         // Contractual with the UI workstream: the mobile empty-state
         // "Choose a folder" button fires exactly this action. It only
@@ -363,7 +558,7 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         // at the top of dispatch; the arm makes the contract explicit and
         // keeps this string from ever falling into the catch-all.
         "interacted" => {}
-        _ => {}
+        _ => eprintln!("sovera-gui-android: unknown command '{command}'"),
     }
 }
 
@@ -406,12 +601,25 @@ fn extensions_model(views: &[ExtView]) -> ModelRc<ExtensionRow> {
 /// (a real empty directory); parse, runtime, missing-backend and backend
 /// list failures are returned as text so callers surface them instead of
 /// silently showing an empty folder.
+/// The process-wide runtime listings run on (worker threads only): one
+/// shared multi-thread runtime instead of a fresh one per refresh.
+fn listing_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 pub(crate) fn listing_for(root: &str) -> Result<Vec<Entry>, String> {
     let path = sovera_core::VfsPath::parse(root).map_err(|error| error.to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("runtime unavailable: {error}"))?;
+    let runtime =
+        listing_runtime().ok_or_else(|| String::from("runtime unavailable"))?;
     let session = if path.scheme() == "saf" {
         let backend = SAF_BACKEND
             .read()
@@ -435,22 +643,22 @@ pub(crate) fn listing_for(root: &str) -> Result<Vec<Entry>, String> {
             entry.name.to_lowercase(),
         )
     });
+    if entries.len() > MAX_MOBILE_ENTRIES {
+        eprintln!("sovera-gui-android: listing truncated to {MAX_MOBILE_ENTRIES} entries");
+        entries.truncate(MAX_MOBILE_ENTRIES);
+    }
     Ok(entries)
 }
 
-/// Vec-only facade for the a11y tree builder, which runs off the UI thread
-/// and cannot touch Slint status. Errors are logged (without SAF URIs) and
-/// degrade to an empty tree; the visible face surfaces the same error via
-/// [`refresh`]. Used by `bridge::build_tree` on Android only.
+/// Cached-facade for the a11y tree builder. Called by AccessKit on the UI
+/// thread only (under the controller lock), so it must never list: it
+/// returns the last completed background listing for `root`, or empty when
+/// none has landed yet. The visible face surfaces listing errors via
+/// [`refresh`]; the tree simply has no rows until one succeeds. Used by
+/// `bridge::build_tree` on Android only.
 #[allow(dead_code)]
 pub(crate) fn entries_for(root: &str) -> Vec<Entry> {
-    match listing_for(root) {
-        Ok(entries) => entries,
-        Err(error) => {
-            eprintln!("sovera-gui-android: {}", listing_status(root, &error));
-            Vec::new()
-        }
-    }
+    cached_entries_for(root)
 }
 
 /// Status text for a listing failure. SAF URIs are opaque tokens and must
@@ -464,17 +672,62 @@ fn listing_status(root: &str, error: &str) -> String {
     format!("{LISTING_ERROR_PREFIX}{label}: {error}")
 }
 
-fn rows_for_entries(entries: &[Entry]) -> Vec<FileRow> {
+/// Builds display rows: search-filtered (case-insensitive substring),
+/// with marks and modified times rendered faithfully instead of discarded.
+/// Mark indices are display indices; `GuiAction::Search` clears marks on
+/// every query change so they cannot re-point at a different file.
+fn rows_for_entries(
+    entries: &[Entry],
+    marks: &BTreeSet<usize>,
+    search: &str,
+) -> Vec<FileRow> {
+    let needle = search.to_lowercase();
     entries
         .iter()
-        .map(|entry| FileRow {
+        .filter(|entry| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+        .enumerate()
+        .map(|(index, entry)| FileRow {
             name: SharedString::from(entry.name.as_str()),
-            modified: SharedString::from("—"),
+            modified: SharedString::from(format_modified(entry.modified)),
             size: SharedString::from(format_size(entry.size)),
             kind: SharedString::from(kind_label(&entry.kind)),
-            marked: false,
+            marked: marks.contains(&index),
         })
         .collect()
+}
+
+/// Formats Unix seconds as UTC `YYYY-MM-DD HH:MM` without a date crate
+/// (mirrors the desktop preview adapter).
+fn format_modified(modified: Option<i64>) -> String {
+    let Some(seconds) = modified else {
+        return String::from("—");
+    };
+    let days = seconds.div_euclid(86_400);
+    let within_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        within_day / 3_600,
+        (within_day % 3_600) / 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm; `days` is relative to 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_097 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
 }
 
 fn kind_label(kind: &EntryKind) -> &'static str {
@@ -509,10 +762,14 @@ fn parse_colour(value: &str) -> slint::Color {
     if digits.len() != 6 {
         return slint::Color::from_rgb_u8(0, 0, 0);
     }
-    let red = u8::from_str_radix(&digits[0..2], 16).unwrap_or(0);
-    let green = u8::from_str_radix(&digits[2..4], 16).unwrap_or(0);
-    let blue = u8::from_str_radix(&digits[4..6], 16).unwrap_or(0);
-    slint::Color::from_rgb_u8(red, green, blue)
+    // `get` ranges, not indexing: a six-byte multibyte string must degrade
+    // to black channels, never panic on a char boundary.
+    let pair = |range: std::ops::Range<usize>| {
+        digits
+            .get(range)
+            .map_or(0, |hex| u8::from_str_radix(hex, 16).unwrap_or(0))
+    };
+    slint::Color::from_rgb_u8(pair(0..2), pair(2..4), pair(4..6))
 }
 
 #[cfg(test)]
@@ -523,11 +780,10 @@ mod tests {
     fn mobile_dispatch_uses_only_shared_actions() {
         let mut app = GuiApp::new().unwrap();
         dispatch(&mut app, "back");
-        assert!(
-            app.snapshot_state()
-                .status
-                .contains("Nothing to go back to")
-        );
+        assert!(app
+            .snapshot_state()
+            .status
+            .contains("Nothing to go back to"));
         dispatch(&mut app, "toggle-mark:2");
         assert!(app.snapshot_state().status.contains("marked row 2"));
     }
@@ -618,6 +874,75 @@ mod tests {
         assert!(user_interacted());
         assert_eq!(app.snapshot_state().root, root_before);
         assert!(!explicit_pick_pending());
+    }
+
+    #[test]
+    fn rows_render_marks_modified_times_and_search_filter() {
+        let entries = vec![
+            Entry {
+                name: String::from("alpha.txt"),
+                kind: EntryKind::File,
+                size: 12,
+                modified: Some(1_700_000_000),
+                read_only: false,
+                hidden: false,
+                extension: Some(String::from("txt")),
+            },
+            Entry {
+                name: String::from("beta.rs"),
+                kind: EntryKind::File,
+                size: 34,
+                modified: None,
+                read_only: false,
+                hidden: false,
+                extension: Some(String::from("rs")),
+            },
+        ];
+        let marks = BTreeSet::from([1]);
+
+        let rows = rows_for_entries(&entries, &marks, "");
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].marked);
+        assert!(rows[1].marked, "the marked row must render its mark");
+        assert!(
+            rows[0].modified.contains("2023-11-14"),
+            "modified times must be formatted, not discarded: '{}'",
+            rows[0].modified
+        );
+        assert_eq!(rows[1].modified.as_str(), "—");
+
+        let filtered = rows_for_entries(&entries, &marks, "beta");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name.as_str(), "beta.rs");
+    }
+
+    #[test]
+    fn search_dispatch_filters_and_clears_marks() {
+        let mut app = GuiApp::new().unwrap();
+        dispatch(&mut app, "toggle-mark:0");
+        assert!(app.snapshot_state().status.contains("Marked row 0"));
+
+        dispatch(&mut app, "search:beta");
+        assert_eq!(app.snapshot_state().status, "Search: beta");
+        assert_eq!(app.search(), "beta");
+
+        // Marks were cleared by the query change, so toggling the same
+        // row marks it again instead of unmarking a stale index.
+        dispatch(&mut app, "toggle-mark:0");
+        assert!(
+            app.snapshot_state().status.contains("Marked row 0"),
+            "search must clear index-based marks, got '{}'",
+            app.snapshot_state().status
+        );
+
+        dispatch(&mut app, "palette");
+        assert!(
+            app.snapshot_state()
+                .status
+                .contains("not available on this face"),
+            "the mobile palette button must explain itself, got '{}'",
+            app.snapshot_state().status
+        );
     }
 
     #[test]

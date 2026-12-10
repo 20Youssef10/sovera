@@ -30,7 +30,15 @@ pub(crate) fn list_dir(path: &VfsPath) -> Result<Vec<Entry>, TuiError> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(std::path::Path::new(path.as_str()))? {
         let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
+        // A non-UTF-8 name would be mangled by `to_string_lossy`, and the
+        // mangled string would become the entry's identity: later rename,
+        // delete and copy operations would then target a nonexistent (or,
+        // worse, coincidentally existing) path. Until the entry identity can
+        // carry raw bytes, such entries are omitted from the listing rather
+        // than silently retargeted.
+        let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
         let metadata = std::fs::symlink_metadata(item.path())?;
         let file_type = metadata.file_type();
         let kind = if file_type.is_dir() {
@@ -84,17 +92,27 @@ pub(crate) fn join_path(base: &VfsPath, name: &str) -> VfsPath {
 /// opened; callers then run hookless. The hook itself is B's pass-through
 /// `ExtensionHooks`, behaviour-neutral today.
 pub(crate) fn extension_hooks() -> Option<Arc<dyn OpHook>> {
+    extension_manager().map(|manager| -> Arc<dyn OpHook> { Arc::new(ExtensionHooks::new(manager)) })
+}
+
+/// Builds the desktop `ExtensionManager` over the canonical config dir, or
+/// `None` when either store cannot be opened.
+///
+/// This is the same manager [`extension_hooks`] wraps: the shipped TUI loop
+/// also uses it directly to seed the extensions panel snapshot and to apply
+/// the panel's queued `ExtAction`s (see `crate::run_app`), so the panel is
+/// wired in the binary rather than only for hypothetical embedders.
+pub(crate) fn extension_manager() -> Option<Arc<ExtensionManager>> {
     let config_dir = sovera_core::config::default_path().parent()?.to_path_buf();
     let state_db = config_dir.join("state.db");
     let grants = Arc::new(GrantStore::open(&state_db).ok()?);
     let store = Arc::new(Store::open(&state_db).ok()?);
     let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
-    let manager = Arc::new(ExtensionManager::new(
+    Some(Arc::new(ExtensionManager::new(
         config_dir.join("extensions"),
         gateway,
         store,
-    ));
-    Some(Arc::new(ExtensionHooks::new(Arc::clone(&manager))))
+    )))
 }
 
 /// Executes `plan` with `OpsEngine` on a detached worker thread.
@@ -136,34 +154,49 @@ pub(crate) fn undo(engine: &mut OpsEngine) -> Result<Option<Op>, TuiError> {
     flatten(joined)
 }
 
-/// Runs a bulk transfer and returns its report together with every progress
-/// snapshot emitted by `TransferManager`, in emission order.
-pub(crate) fn run_transfer(
-    manager: &TransferManager,
+/// One message from a background transfer worker to the UI thread.
+pub(crate) enum TransferUpdate {
+    /// Latest progress snapshot (`TransferManager` emission order).
+    Progress(TransferProgress),
+    /// The worker finished; the payload is the report and every progress
+    /// snapshot, in emission order. Errors are pre-rendered to text so the
+    /// update stays freely `Send`.
+    Finished(Result<(TransferReport, Vec<TransferProgress>), String>),
+}
+
+/// Runs a bulk transfer on the *calling* (worker) thread, streaming progress
+/// snapshots and the final result over `updates`.
+///
+/// The UI thread spawns this on a detached thread and keeps handling keys
+/// meanwhile, so the transfer dialog's cancel key is reachable while a
+/// transfer runs. Cancellation goes through the shared
+/// `TransferManager::cancelled` flag: `TransferManager` is `Clone` over an
+/// `Arc` flag, so the clone moved here observes the UI thread's `cancel()`.
+pub(crate) fn run_transfer_worker(
+    manager: TransferManager,
     pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)>,
-) -> Result<(TransferReport, Vec<TransferProgress>), TuiError> {
+    updates: std::sync::mpsc::Sender<TransferUpdate>,
+) {
     let snapshots = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&snapshots);
-    let observer = Arc::clone(&snapshots);
-    let joined = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| TuiError::Io(error.to_string()))?;
-            let report = runtime.block_on(manager.copy_many(pairs, move |progress| {
-                if let Ok(mut list) = recorder.lock() {
-                    list.push(progress);
-                }
-            }))?;
-            let guard = observer
-                .lock()
-                .map_err(|error| TuiError::Io(error.to_string()))?;
-            Ok::<(TransferReport, Vec<TransferProgress>), TuiError>((report, guard.clone()))
-        });
-        worker.join()
-    });
-    flatten(joined)
+    let progress_tx = updates.clone();
+    let result = (|| -> Result<(TransferReport, Vec<TransferProgress>), TuiError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| TuiError::Io(error.to_string()))?;
+        let report = runtime.block_on(manager.copy_many(pairs, move |progress| {
+            if let Ok(mut list) = recorder.lock() {
+                list.push(progress);
+            }
+            let _ = progress_tx.send(TransferUpdate::Progress(progress));
+        }))?;
+        let guard = snapshots
+            .lock()
+            .map_err(|_| TuiError::Io("transfer progress lock poisoned".to_owned()))?;
+        Ok((report, guard.clone()))
+    })();
+    let _ = updates.send(TransferUpdate::Finished(result.map_err(|e| e.to_string())));
 }
 
 /// Converts a scoped-thread join into the crate error type.

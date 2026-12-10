@@ -3,17 +3,44 @@
 
 //! Data adapters between the core VFS facade and the Slint models.
 //!
-//! All work here is triggered by a user action (open, back, selection), never
-//! by a render callback. Listing failures degrade to an empty model so a
-//! missing mount cannot block the event loop.
+//! All work here runs on a background worker thread (see the directory
+//! loader in `crate::lib`), never on the UI thread or in a render callback:
+//! `rows_for` performs a full listing and `preview_for_row` reads a bounded
+//! file head. Listing failures are returned as errors so the caller can
+//! surface them in the status line instead of masquerading as an empty
+//! folder.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use sovera_core::{Entry, EntryKind, Session, VfsPath};
-use sovera_preview::{PreviewKind, preview_for};
+use sovera_preview::{preview_for, PreviewKind};
 use sovera_theme::ThemeTokens;
 
 use crate::FileRow;
+
+/// Upper bound on rows materialised from one listing. The desktop `ListView`
+/// virtualises delegates, but an unbounded five-figure listing still costs
+/// memory and serialisation time per refresh; truncation is logged, never
+/// silent, and paginating properly needs a core listing API.
+const MAX_ROWS: usize = 10_000;
+
+/// The process-wide runtime listings run on (worker threads only).
+///
+/// One multi-thread runtime is built lazily and shared, instead of building
+/// a fresh current-thread runtime (and blocking on it) for every refresh.
+fn listing_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 /// Canonical M3 tokens, carried in `sovera-theme`'s schema.
 ///
@@ -45,8 +72,8 @@ pub fn theme_tokens(id: &str) -> Option<ThemeTokens> {
 
 /// Builds the inspector payload for the selected row via the preview engine.
 ///
-/// The descriptor is renderer-agnostic and bounded by `sovera-preview`, so
-/// this stays cheap for a user action and never runs during a render pass.
+/// Reads a bounded head of the selected file, so this runs on the listing
+/// worker thread — never synchronously on the UI thread.
 pub fn preview_for_row(root: &str, name: &str) -> (String, String) {
     let path = Path::new(root).join(name).to_string_lossy().into_owned();
     let preview = preview_for(&path);
@@ -72,34 +99,37 @@ fn preview_kind_label(kind: &PreviewKind) -> &'static str {
 
 /// Lists `root` through `sovera_core::Session`, folders first, then yields
 /// stable rows for the virtualised `ListView`.
-pub fn rows_for(root: &str) -> Vec<FileRow> {
-    let path = match VfsPath::parse(root) {
-        Ok(path) => path,
-        Err(_) => return Vec::new(),
-    };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => return Vec::new(),
-    };
+///
+/// Must be called from a worker thread: it blocks on the shared runtime.
+/// `marks` are row indices from the state machine and are rendered
+/// faithfully instead of being discarded. Errors are returned verbatim for
+/// the status line; a missing mount must not look like an empty folder.
+pub fn rows_for(root: &str, marks: &BTreeSet<usize>) -> Result<Vec<FileRow>, String> {
+    let path = VfsPath::parse(root).map_err(|error| error.to_string())?;
+    let runtime = listing_runtime().ok_or_else(|| String::from("listing runtime unavailable"))?;
     let session = Session::open(path);
-    let mut entries = match runtime.block_on(session.list()) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
+    let mut entries = runtime
+        .block_on(session.list())
+        .map_err(|error| error.to_string())?;
     entries.sort_by_key(|entry| (!is_dir(&entry.kind), entry.name.to_lowercase()));
-    entries.iter().map(row_from).collect()
+    if entries.len() > MAX_ROWS {
+        eprintln!("sovera-gui: listing truncated to {MAX_ROWS} entries");
+        entries.truncate(MAX_ROWS);
+    }
+    Ok(entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| row_from(entry, marks.contains(&index)))
+        .collect())
 }
 
-fn row_from(entry: &Entry) -> FileRow {
+fn row_from(entry: &Entry, marked: bool) -> FileRow {
     FileRow {
         name: slint::SharedString::from(entry.name.as_str()),
         modified: slint::SharedString::from(format_modified(entry.modified).as_str()),
         size: slint::SharedString::from(format_size(entry.size).as_str()),
         kind: slint::SharedString::from(kind_label(entry)),
-        marked: false,
+        marked,
     }
 }
 

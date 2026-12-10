@@ -80,6 +80,11 @@ pub struct GuiApp {
     pub(crate) forward: Vec<String>,
     pub(crate) view: ViewMode,
     pub(crate) palette_open: bool,
+    /// Original `PALETTE_COMMANDS` indices of the currently displayed
+    /// (filtered) palette results, in display order. A click reports the
+    /// filtered position, so the face maps it back through these ids —
+    /// filtering must never re-point a click at a different command.
+    pub(crate) palette_results: Vec<usize>,
     pub(crate) help_open: bool,
     pub(crate) extensions_open: bool,
     pub(crate) extensions: Vec<ExtView>,
@@ -107,6 +112,7 @@ impl GuiApp {
             forward: Vec::new(),
             view: ViewMode::List,
             palette_open: false,
+            palette_results: Vec::new(),
             help_open: false,
             extensions_open: false,
             extensions: Vec::new(),
@@ -181,6 +187,38 @@ impl GuiApp {
     /// directly: no manager exists in this state machine.
     pub fn set_extensions(&mut self, extensions: Vec<ExtView>) {
         self.extensions = extensions;
+    }
+
+    /// Row indices marked on this face (long-press on mobile).
+    pub fn marks(&self) -> &BTreeSet<usize> {
+        &self.marks
+    }
+
+    /// The current search query (faces filter rows with it).
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Tab roots in display order.
+    pub fn tabs(&self) -> &[String] {
+        &self.tabs
+    }
+
+    /// The highlighted row index.
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Clamps the selection to a face-known row count.
+    ///
+    /// The state machine deliberately knows no row count (listings live in
+    /// the faces); `Select` stores any index, so faces that know the
+    /// visible row count clamp through here instead of letting the
+    /// snapshot report a phantom row.
+    pub fn clamp_selected(&mut self, row_count: usize) {
+        if self.selected >= row_count {
+            self.selected = row_count.saturating_sub(1);
+        }
     }
 
     /// Replaces the status line text directly.
@@ -280,6 +318,10 @@ impl GuiApp {
             }
             GuiAction::Search(query) => {
                 self.search = query.clone();
+                // Marks are row indices on this face; a new query can
+                // filter rows, so retained indices could re-point at
+                // different files. Changing the query clears them.
+                self.marks.clear();
                 self.status = if query.is_empty() {
                     String::from("Search cleared")
                 } else {

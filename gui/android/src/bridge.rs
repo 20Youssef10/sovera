@@ -16,14 +16,13 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
-use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
+use sovera_a11y::{tree_for_snapshot, A11yIntent, A11yTree};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
-    A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
     configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
-    set_facade,
+    set_facade, A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -73,6 +72,10 @@ pub(crate) struct FacadeState {
     /// Whether a permissions reconciliation has been applied this session,
     /// making "no grant" an authoritative answer rather than "unknown yet".
     saf_reconciled: Mutex<bool>,
+    /// App-owned default root resolved once through JNI and cached, so the
+    /// permissions command path mutates no JNI on the UI thread per tick.
+    /// Only a non-`"/"` answer is cached; `"/"` retries next time.
+    default_root: Mutex<Option<String>>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -93,6 +96,7 @@ impl FacadeState {
             saf_caps: Mutex::new(SafCaps::none()),
             auto_pick: Mutex::new(AutoPickGuard::new()),
             saf_reconciled: Mutex::new(false),
+            default_root: Mutex::new(None),
             tx,
         }
     }
@@ -117,10 +121,37 @@ impl FacadeState {
     }
 
     fn backend(&self) -> Option<SafBackend> {
+        // Recover a poisoned slot instead of returning `None`: silently
+        // keeping the previous backend is worst exactly here, where
+        // revocation correctness lives.
         self.saf
             .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().cloned())
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .cloned()
+    }
+
+    /// The JNI-resolved default root, cached after the first non-`"/"`
+    /// answer (see the `default_root` field). Resolution itself logs and
+    /// falls back to `"/"`; this accessor never panics.
+    fn cached_default_root(&self) -> String {
+        {
+            let guard = self
+                .default_root
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let resolved = resolve_default_root();
+        if resolved != "/" {
+            *self
+                .default_root
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(resolved.clone());
+        }
+        resolved
     }
 
     fn roots(&self) -> BTreeSet<String> {
@@ -141,8 +172,11 @@ impl FacadeState {
         for uri in roots {
             let _ = backend.register_root(uri);
         }
-        if let Ok(mut slot) = self.saf.write() {
-            *slot = Some(backend.clone());
+        // Recover a poisoned slot rather than silently keeping the
+        // pre-revocation backend installed.
+        match self.saf.write() {
+            Ok(mut slot) => *slot = Some(backend.clone()),
+            Err(poison) => *poison.into_inner() = Some(backend.clone()),
         }
         *self
             .saf_roots
@@ -325,8 +359,9 @@ pub(crate) fn install(
 
     // 3. Live backend; capabilities start empty and come from the first root.
     let placeholder = SafBackend::new(Arc::clone(&state.saf_jni), SafCaps::none());
-    if let Ok(mut slot) = state.saf.write() {
-        *slot = Some(placeholder.clone());
+    match state.saf.write() {
+        Ok(mut slot) => *slot = Some(placeholder.clone()),
+        Err(poison) => *poison.into_inner() = Some(placeholder.clone()),
     }
     mobile::install_saf_backend(Arc::new(placeholder));
 
@@ -344,6 +379,11 @@ pub(crate) fn install(
     // line (see `mobile::listing_for`) instead of silently emptying.
     let default_root = resolve_default_root();
     if default_root != "/" {
+        // Cache it so later permissions commands never re-resolve over JNI.
+        *state
+            .default_root
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(default_root.clone());
         match state.controller.lock() {
             Ok(mut app) => {
                 if let Err(error) = app.set_root(&default_root) {
@@ -365,7 +405,10 @@ pub(crate) fn install(
     Ok((state, rx))
 }
 
-/// Lazily builds a canonical tree. Called by AccessKit on the UI thread only.
+/// Lazily builds a canonical tree. Called by AccessKit on the UI thread
+/// only, under the controller lock and the adapter mutex: it reads the
+/// cached background listing (`mobile::entries_for`) and must never list
+/// synchronously here.
 fn build_tree(state: &FacadeState) -> Option<A11yTree> {
     let app = state.controller.lock().ok()?;
     let snapshot = app.a11y_snapshot();
@@ -515,8 +558,8 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 // under scoped storage); reopen the app-owned default root.
                 // The auto-pick guard still bounds any re-prompt to one
                 // request per grant cycle in this session.
-                app.handle_action(GuiAction::Open(resolve_default_root()));
-            } else if changed && !retained.is_empty() && root == resolve_default_root() {
+                app.handle_action(GuiAction::Open(state.cached_default_root()));
+            } else if changed && !retained.is_empty() && root == state.cached_default_root() {
                 // Restore navigation: still browsing the seeded app-owned
                 // default root, so open the restored tree root. (Document
                 // grants have no browsable tree root and stay unopened.)

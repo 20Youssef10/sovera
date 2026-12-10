@@ -16,8 +16,8 @@
 
 mod support;
 
-use ratatui::{Terminal, backend::TestBackend};
-use sovera_tui::{AppState, DialogKind, ExtStatus, Mode, render_state};
+use ratatui::{backend::TestBackend, Terminal};
+use sovera_tui::{render_state, AppState, DialogKind, ExtStatus, Mode};
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
 use support::flatten;
@@ -274,4 +274,26 @@ fn extensions_panel_snapshot_shows_markers_and_hint() {
             "the panel must show '{needle}': {rendered}"
         );
     }
+}
+
+#[test]
+fn cursor_past_one_screenful_stays_visible() {
+    // Thirty entries in a 24-row terminal: the stateless list must window
+    // around the cursor, or the selected last row is never drawn and the
+    // user navigates blind.
+    let entries: Vec<_> = (0..30)
+        .map(|index| entry(&format!("entry{index:02}.txt"), EntryKind::File))
+        .collect();
+    let mut state = AppState::new(fixture_root(), entries);
+    state.panes[0].selected = 29;
+    let rendered = render_state_text(&state);
+
+    assert!(
+        rendered.contains("entry29.txt"),
+        "the selected last row must be drawn: {rendered}"
+    );
+    assert!(
+        !rendered.contains("entry00.txt"),
+        "the first page must scroll away once the cursor passes it: {rendered}"
+    );
 }

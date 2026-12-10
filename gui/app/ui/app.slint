@@ -286,6 +286,7 @@ component TitleBar inherits Rectangle {
     callback back();
     callback forward();
     callback open-path(string);
+    callback search(string);
     callback toggle-pro();
     callback palette();
     callback help();
@@ -338,6 +339,8 @@ component TitleBar inherits Rectangle {
             LineEdit {
                 text <=> root.search-text;
                 font-size: SoveraTheme.body-size;
+                edited(text) => { root.search(text); }
+                accepted(text) => { root.search(text); }
             }
             // Authored empty-state label (fg-muted on bg-pane >=9.35:1, or
             // white on the dark-scheme field 18.50:1) replaces the widget
@@ -619,6 +622,9 @@ component StatusBar inherits Rectangle {
     in property <string> item-count;
     in property <string> selection-size;
     in property <string> free-space;
+    // The state machine's status sentence (errors, confirmations): without
+    // a binding here every Rust-produced message was invisible on desktop.
+    in property <string> status-text;
     in property <bool> mirrored: false;
     height: 30px;
     background: SoveraTheme.bg-pane;
@@ -634,12 +640,12 @@ component StatusBar inherits Rectangle {
         if !root.mirrored : HorizontalLayout {
             Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
             Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
-            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.status-text; color: SoveraTheme.fg-primary; font-size: SoveraTheme.mono-size; overflow: elide; horizontal-stretch: 1; }
             Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
         }
         if root.mirrored : HorizontalLayout {
             Text { text: root.free-space; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
-            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.status-text; color: SoveraTheme.fg-primary; font-size: SoveraTheme.mono-size; overflow: elide; horizontal-stretch: 1; horizontal-alignment: right; }
             Text { text: root.selection-size; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
             Text { text: root.item-count; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
         }
@@ -726,7 +732,10 @@ component WorkArea inherits Rectangle {
 component PaletteOverlay inherits Rectangle {
     in-out property <string> query-text;
     in property <[string]> results;
+    // Keyboard highlight (↑↓ navigate, ↵ run), as the hint line promises.
+    property <int> highlight: 0;
     callback select-result(int);
+    callback query-changed(string);
     callback close();
 
     background: #0b1326;
@@ -747,11 +756,13 @@ component PaletteOverlay inherits Rectangle {
             placeholder-text: @tr("Type a command…");
             text <=> root.query-text;
             font-size: 14px;
+            edited(text) => { root.query-changed(text); }
+            accepted(text) => { root.query-changed(text); root.select-result(root.highlight); }
         }
         ListView {
             for item[i] in root.results : Rectangle {
                 height: 32px;
-                background: area.has-hover ? #164e63 : transparent;
+                background: (i == root.highlight || area.has-hover) ? #164e63 : transparent;
                 Text { text: item; color: #dae2fd; font-size: 13px; x: 8px; width: parent.width - 16px; overflow: elide; }
                 area := TouchArea {
                     width: 100%;
@@ -771,7 +782,11 @@ component PaletteOverlay inherits Rectangle {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
-            if (event.text == Key.Escape) { root.close(); accept } else { reject }
+            if (event.text == Key.Escape) { root.close(); accept }
+            else if (event.text == Key.Up) { root.highlight = max(root.highlight - 1, 0); accept }
+            else if (event.text == Key.Down) { root.highlight = min(root.highlight + 1, max(root.results.length - 1, 0)); accept }
+            else if (event.text == Key.Return) { root.select-result(root.highlight); accept }
+            else { reject }
         }
     }
 }
@@ -1041,6 +1056,7 @@ export component AppWindow inherits Window {
             back => { root.request-action("back"); }
             forward => { root.request-action("forward"); }
             open-path(text) => { root.request-open(text); }
+            search(text) => { root.request-action("search:" + text); }
             toggle-pro => { root.request-action("toggle-pro"); }
             palette => { root.request-action("palette"); }
             help => { root.request-action("help"); }
@@ -1095,6 +1111,7 @@ export component AppWindow inherits Window {
             item-count: root.item-count;
             selection-size: root.selection-size;
             free-space: root.free-space;
+            status-text: root.status;
             mirrored: root.rtl;
         }
     }
@@ -1102,6 +1119,7 @@ export component AppWindow inherits Window {
     if root.palette-open : PaletteOverlay {
         query-text <=> root.search-text;
         results: root.palette-results;
+        query-changed(text) => { root.request-action("search:" + text); }
         select-result(index) => { root.request-action("palette:" + index); }
         close => { root.request-action("escape"); }
     }
@@ -1170,7 +1188,7 @@ component MobileFileRow inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         Text {
-            text: root.item.name;
+            text: (root.item.marked ? "✓ " : "") + root.item.name;
             color: SoveraTheme.fg-primary;
             font-size: SoveraTheme.body-size;
             overflow: elide;
@@ -1405,19 +1423,18 @@ export component MobileWindow inherits Window {
                 }
             }
 
-            // ScrollView provides 1.19 inertial scrolling and keeps a focused
-            // LineEdit visible when the soft keyboard takes part of the screen.
-            ScrollView {
+            // ListView (desktop parity): delegates are realised for the
+            // visible window instead of instantiating every row — plus a
+            // long-press Timer per row — into a ScrollView, which made
+            // five-figure directories unscrollable in practice.
+            ListView {
                 width: 100%;
                 height: 100%;
-                VerticalLayout {
-                    spacing: 2px;
-                    for entry[i] in root.rows : MobileFileRow {
-                        item: entry;
-                        selected: i == root.selected;
-                        tapped => { root.request-select(i); }
-                        long-pressed => { root.request-action("toggle-mark:" + i); }
-                    }
+                for entry[i] in root.rows : MobileFileRow {
+                    item: entry;
+                    selected: i == root.selected;
+                    tapped => { root.request-select(i); }
+                    long-pressed => { root.request-action("toggle-mark:" + i); }
                 }
             }
 
@@ -1532,11 +1549,16 @@ export component MobileWindow inherits Window {
                     font-size: SoveraTheme.body-size;
                     // First-interaction signal for the mobile host (SAF
                     // auto-pick gating); the explicit picker button in the
-                    // empty state works regardless of this signal.
-                    edited(text) => { root.request-action("interacted"); }
+                    // empty state works regardless of this signal. The
+                    // query itself filters the listing (via GuiAction::Search):
+                    // accepting it must not open the typed text as a path.
+                    edited(text) => {
+                        root.request-action("interacted");
+                        root.request-action("search:" + text);
+                    }
                     accepted(text) => {
                         root.request-action("interacted");
-                        root.request-open(text);
+                        root.request-action("search:" + text);
                     }
                 }
                 // Authored empty-state label (see TitleBar search): the

@@ -15,14 +15,14 @@ mod state;
 
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel};
 use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_ID_BASE};
 use sovera_theme::ThemeTokens;
 use thiserror::Error;
 
-pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale};
+pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};
 pub use preview::theme_tokens;
 pub use state::{ExtCommand, ExtView, GuiApp};
 
@@ -231,6 +231,37 @@ pub fn gui_action_for_a11y_intent(intent: A11yIntent, label: &str) -> Option<Gui
     a11y_intent_for_gui_action(intent, label)
 }
 
+/// Resolves a face-supplied open target against the current root.
+///
+/// Bare names (the mobile preview tap passes a bare entry name, sidebar
+/// sections pass identifiers like `"Downloads"`) must be joined onto the
+/// root instead of being opened verbatim as process-relative paths, which
+/// would strand the browser on an unrelated working-directory-relative
+/// root. Absolute paths and scheme URLs (`sovera://saf/…`) pass through
+/// unchanged, as does an empty target (the root itself).
+pub fn resolve_open_target(root: &str, path: &str) -> String {
+    if path.is_empty() {
+        return root.to_owned();
+    }
+    if path.contains("://") || Path::new(path).is_absolute() {
+        return path.to_owned();
+    }
+    Path::new(root)
+        .join(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Original `PALETTE_COMMANDS` indices matching `query`, in display order.
+fn palette_result_ids(query: &str) -> Vec<usize> {
+    PALETTE_COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| fuzzy(command, query))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 const PALETTE_COMMANDS: [&str; 14] = [
     "Open",
     "Parent",
@@ -292,6 +323,10 @@ pub fn run_gui() -> Result<(), GuiError> {
         eprintln!("sovera-gui: locale selection failed ({error}); continuing in English");
     }
     let controller = Arc::new(Mutex::new(GuiApp::new()?));
+    // Shared with every callback/hotkey: listing and preview work happens
+    // on worker threads into this cache, never synchronously on the UI
+    // thread (see `refresh_ui`).
+    let directory_cache: SharedDirectoryCache = Arc::new(Mutex::new(DirectoryCache::new()));
     // Desktop-only (ADR-0017 D5): seed the extensions mirror from the
     // manager before the first frame. `None` (store unavailable) simply
     // leaves the mirror empty; the shell still starts.
@@ -303,10 +338,20 @@ pub fn run_gui() -> Result<(), GuiError> {
         if let Some(manager) = &manager {
             refresh_extensions(&mut guard, manager);
         }
-        refresh_ui(&ui, &guard);
+        refresh_ui(&ui, &mut guard, &controller, &directory_cache);
     }
-    wire_callbacks(&ui, Arc::clone(&controller), manager.clone());
-    register_hotkeys(ui.as_weak(), Arc::clone(&controller), manager);
+    wire_callbacks(
+        &ui,
+        Arc::clone(&controller),
+        manager.clone(),
+        Arc::clone(&directory_cache),
+    );
+    register_hotkeys(
+        ui.as_weak(),
+        Arc::clone(&controller),
+        manager,
+        directory_cache,
+    );
     ui.run()?;
     Ok(())
 }
@@ -409,8 +454,15 @@ fn drain_ext_commands(app: &mut GuiApp, manager: &Option<ExtensionManagerHandle>
         return;
     }
     let Some(manager) = manager else {
+        // Do not let the optimistic mirror flip masquerade as success:
+        // tell the user (in the now-visible status line) that nothing was
+        // applied.
+        let dropped = commands.len();
         for command in commands {
             eprintln!("sovera-gui: dropping extension command {command:?} (no manager)");
+        }
+        if dropped > 0 {
+            app.status = String::from("Extension change not applied (no manager)");
         }
         return;
     };
@@ -433,24 +485,27 @@ fn wire_callbacks(
     ui: &AppWindow,
     controller: Arc<Mutex<GuiApp>>,
     manager: Option<ExtensionManagerHandle>,
+    directory_cache: SharedDirectoryCache,
 ) {
     let weak = ui.as_weak();
 
     ui.on_request_action({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
         let manager = manager.clone();
         move |command| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; action dropped");
                 return;
             };
             dispatch(&ui, &mut app, &command);
             drain_ext_commands(&mut app, &manager);
             let quitting = app.quitting;
-            refresh_ui(&ui, &app);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
             if quitting {
                 let _ = slint::quit_event_loop();
             }
@@ -460,41 +515,56 @@ fn wire_callbacks(
     ui.on_request_open({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
         move |path| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; open dropped");
                 return;
             };
-            app.handle_action(GuiAction::Open(path.to_string()));
-            refresh_ui(&ui, &app);
+            // Bare names join the current root; absolute paths pass through.
+            let target = resolve_open_target(&app.root, &path.to_string());
+            app.handle_action(GuiAction::Open(target));
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }
     });
 
     ui.on_request_select({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; select dropped");
                 return;
             };
-            app.handle_action(GuiAction::Select(index.max(0) as usize));
-            refresh_ui(&ui, &app);
+            // The face knows the row count; the state machine does not.
+            // Clamp here so the snapshot can never report a phantom row.
+            let count = ui.get_rows().row_count();
+            let mut selected = index.max(0) as usize;
+            if count > 0 && selected >= count {
+                selected = count - 1;
+            }
+            app.handle_action(GuiAction::Select(selected));
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }
     });
 
     ui.on_request_tab({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; tab switch dropped");
                 return;
             };
             app.active_tab = (index.max(0) as usize).min(app.tabs.len().saturating_sub(1));
@@ -504,7 +574,7 @@ fn wire_callbacks(
                 .cloned()
                 .unwrap_or_else(|| app.root.clone());
             app.status = format!("Tab {}", app.active_tab + 1);
-            refresh_ui(&ui, &app);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }
     });
 }
@@ -516,6 +586,7 @@ fn register_hotkeys(
     weak: slint::Weak<AppWindow>,
     controller: Arc<Mutex<GuiApp>>,
     manager: Option<ExtensionManagerHandle>,
+    directory_cache: SharedDirectoryCache,
 ) {
     use sovera_gui_native::HotkeyAction;
 
@@ -529,17 +600,19 @@ fn register_hotkeys(
         };
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
         let manager = manager.clone();
         if let Err(error) = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; hotkey dropped");
                 return;
             };
             dispatch(&ui, &mut app, command);
             drain_ext_commands(&mut app, &manager);
-            refresh_ui(&ui, &app);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
         }
@@ -551,10 +624,33 @@ fn register_hotkeys(
 }
 
 fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
+    // Search fields (title bar and palette overlay) ride the same
+    // `request-action(string)` channel.
+    if let Some(query) = command.strip_prefix("search:") {
+        app.handle_action(GuiAction::Search(query.to_owned()));
+        return;
+    }
     if let Some(index) = command.strip_prefix("palette:") {
-        let index = index.parse::<usize>().unwrap_or(0);
-        if let Some(name) = PALETTE_COMMANDS.get(index) {
-            dispatch(ui, app, name);
+        // The click reports the *filtered* position; map it back to the
+        // stable command id recorded by `refresh_ui` so filtering can
+        // never re-point a click at the wrong command.
+        match index.parse::<usize>() {
+            Ok(filtered) => {
+                match app
+                    .palette_results
+                    .get(filtered)
+                    .and_then(|original| PALETTE_COMMANDS.get(*original))
+                {
+                    Some(name) => {
+                        let name = *name;
+                        dispatch(ui, app, name);
+                    }
+                    None => {
+                        eprintln!("sovera-gui: unknown palette result {filtered} in '{command}'")
+                    }
+                }
+            }
+            Err(_) => eprintln!("sovera-gui: malformed palette command '{command}'"),
         }
         return;
     }
@@ -592,9 +688,23 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "next-pane" => {
             let count = app.tabs.len().max(1);
             app.active_tab = (app.active_tab + 1) % count;
+            // Keep the browsing root in sync with the newly active tab,
+            // like the tab-click path does; advancing only the index left
+            // both panes showing the previous tab's directory.
+            if let Some(tab) = app.tabs.get(app.active_tab).cloned() {
+                app.root = tab;
+            }
             app.status = format!("Pane {}", app.active_tab + 1);
         }
-        "down" => app.handle_action(GuiAction::Select(app.selected.saturating_add(1))),
+        "down" => {
+            let count = ui.get_rows().row_count();
+            let next = if count == 0 {
+                0
+            } else {
+                (app.selected + 1).min(count - 1)
+            };
+            app.handle_action(GuiAction::Select(next));
+        }
         "up-row" => app.handle_action(GuiAction::Select(app.selected.saturating_sub(1))),
         "parent" | "Parent" => app.handle_action(GuiAction::Up),
         "back" | "Back" => app.handle_action(GuiAction::Back),
@@ -616,11 +726,20 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             app.handle_action(GuiAction::OpenExtensions)
         }
         "Open file…" => match sovera_gui_native::NativeBridge::open_file() {
-            Some(path) => app.status = format!("Open file: {path}"),
+            // Actually open the picked file's parent listing selection:
+            // merely writing the path into the status line opened nothing
+            // while implying success.
+            Some(path) => {
+                let target = resolve_open_target(&app.root, &path);
+                app.handle_action(GuiAction::Open(target));
+            }
             None => app.status = String::from("File dialog cancelled"),
         },
         "Pick folder…" => match sovera_gui_native::NativeBridge::pick_folder() {
-            Some(path) => app.handle_action(GuiAction::Open(path)),
+            Some(path) => {
+                let target = resolve_open_target(&app.root, &path);
+                app.handle_action(GuiAction::Open(target));
+            }
             None => app.status = String::from("Folder dialog cancelled"),
         },
         "Save preview…" => {
@@ -630,11 +749,19 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
                 .map(|row| row.name.to_string())
                 .unwrap_or_else(|| String::from("sovera-preview.txt"));
             match sovera_gui_native::NativeBridge::save_file(&suggested) {
-                Some(path) => app.status = format!("Preview saved: {path}"),
+                Some(path) => {
+                    // Write the displayed preview text for real, and only
+                    // report success once the bytes are on disk.
+                    let detail = ui.get_preview_detail().to_string();
+                    app.status = match std::fs::write(&path, &detail) {
+                        Ok(()) => format!("Preview saved: {path}"),
+                        Err(error) => format!("Cannot save preview: {error}"),
+                    };
+                }
                 None => app.status = String::from("Save dialog cancelled"),
             }
         }
-        _ => {}
+        _ => eprintln!("sovera-gui: unknown command '{command}'"),
     }
 }
 
@@ -655,10 +782,125 @@ fn open_action(ui: &AppWindow, app: &GuiApp) -> GuiAction {
     GuiAction::Open(target)
 }
 
-fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
+/// One listing/preview job for the directory worker.
+#[derive(Clone)]
+struct ListingRequest {
+    root: String,
+    selected: usize,
+    marks: std::collections::BTreeSet<usize>,
+}
+
+/// Last completed listing (and preview) plus single-flight bookkeeping.
+///
+/// Written only by worker threads (result) and the UI thread (requests);
+/// `refresh_ui` reads it without performing any I/O. `generation` is the
+/// latest spawned job; results from older generations are stale-dropped.
+struct DirectoryCache {
+    root: Option<String>,
+    rows: Vec<FileRow>,
+    preview_key: Option<(String, String)>,
+    preview_kind: String,
+    preview_detail: String,
+    error: Option<String>,
+    generation: u64,
+    in_flight: Option<u64>,
+    pending: Option<ListingRequest>,
+}
+
+impl DirectoryCache {
+    fn new() -> Self {
+        Self {
+            root: None,
+            rows: Vec::new(),
+            preview_key: None,
+            preview_kind: String::new(),
+            preview_detail: String::new(),
+            error: None,
+            generation: 0,
+            in_flight: None,
+            pending: None,
+        }
+    }
+}
+
+type SharedDirectoryCache = Arc<Mutex<DirectoryCache>>;
+
+fn lock_cache(cache: &Mutex<DirectoryCache>) -> MutexGuard<'_, DirectoryCache> {
+    cache.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Refreshes the window from the cache (purely in-memory) and, when the
+/// cache does not cover the current root/selection, queues a background
+/// listing. No filesystem work — listing or preview — ever runs here, on
+/// the UI thread, whatever the triggering callback was.
+fn refresh_ui(
+    ui: &AppWindow,
+    app: &mut GuiApp,
+    controller: &Arc<Mutex<GuiApp>>,
+    cache: &SharedDirectoryCache,
+) {
+    apply_cached_ui(ui, app, cache);
+    let request = ListingRequest {
+        root: app.root.clone(),
+        selected: app.selected,
+        marks: app.marks.clone(),
+    };
+    let needs = {
+        let guard = lock_cache(cache);
+        directory_needs_listing(&guard, &request)
+    };
+    if needs {
+        maybe_spawn_listing(cache, controller, &ui.as_weak(), request);
+    }
+}
+
+/// Whether `cache` already covers `request` (and its preview), so a refresh
+/// after an unrelated callback (selection, palette toggle) does no work.
+fn directory_needs_listing(cache: &DirectoryCache, request: &ListingRequest) -> bool {
+    if cache.root.as_deref() != Some(request.root.as_str()) {
+        return true;
+    }
+    if cache.error.is_some() {
+        return true;
+    }
+    let selected_name = cache
+        .rows
+        .get(request.selected)
+        .map(|row| row.name.to_string());
+    match (&cache.preview_key, &selected_name) {
+        (Some((root, name)), Some(selected)) => root != &request.root || name != selected,
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+/// Applies the cached snapshot to the window. Performs no I/O and spawns no
+/// work; safe to call after every callback while a listing is in flight.
+fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCache) {
+    let (hit, rows, preview_key, preview_kind, preview_detail, has_error) = {
+        let guard = lock_cache(cache);
+        let hit = guard.root.as_deref() == Some(app.root.as_str());
+        (
+            hit,
+            if hit { guard.rows.clone() } else { Vec::new() },
+            guard.preview_key.clone(),
+            guard.preview_kind.clone(),
+            guard.preview_detail.clone(),
+            guard.error.is_some(),
+        )
+    };
+    // The face knows the row count; clamp the selection to it so the
+    // snapshot never reports a phantom row-head.
+    if app.selected >= rows.len() {
+        app.selected = rows.len().saturating_sub(1);
+    }
+    // A listing that just recovered clears its stale error status (errors
+    // themselves are set once, by `apply_listing_result`).
+    if hit && !has_error && app.status.starts_with("Cannot list ") {
+        app.set_status("Ready");
+    }
     let _ = apply_snapshot(ui, &app.snapshot_state());
 
-    let rows = preview::rows_for(&app.root);
     ui.set_rows(rows_model(rows.clone()));
     ui.set_tabs(strings_model(
         app.tabs
@@ -679,17 +921,22 @@ fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
     let size = selection.map_or(String::from("0 B"), |row| row.size.to_string());
     ui.set_selection_size(SharedString::from(format!("Selected: {size}")));
 
-    // `sovera_preview::preview_for` reads a bounded head of the selected file
-    // in response to a user action; no preview I/O happens in a render pass.
     match selection {
         Some(row) => {
-            let (kind, summary) = preview::preview_for_row(&app.root, row.name.as_str());
             ui.set_preview_name(row.name.clone());
-            ui.set_preview_kind(SharedString::from(kind.as_str()));
-            ui.set_preview_detail(SharedString::from(format!(
-                "{summary}\nModified: {}\nSize: {}",
-                row.modified, row.size
-            )));
+            let key = (app.root.clone(), row.name.to_string());
+            if hit && preview_key.as_ref() == Some(&key) {
+                ui.set_preview_kind(SharedString::from(preview_kind.as_str()));
+                ui.set_preview_detail(SharedString::from(preview_detail.as_str()));
+            } else {
+                // Metadata is already known; the summary arrives with the
+                // background preview read for this selection.
+                ui.set_preview_kind(row.kind.clone());
+                ui.set_preview_detail(SharedString::from(format!(
+                    "Loading preview…\nModified: {}\nSize: {}",
+                    row.modified, row.size
+                )));
+            }
         }
         None => {
             ui.set_preview_name(SharedString::from(""));
@@ -698,12 +945,145 @@ fn refresh_ui(ui: &AppWindow, app: &GuiApp) {
         }
     }
 
-    let results = PALETTE_COMMANDS
-        .iter()
-        .filter(|command| fuzzy(command, &app.search))
-        .map(|command| SharedString::from(*command))
-        .collect();
-    ui.set_palette_results(strings_model(results));
+    // Record the stable command ids behind the displayed (filtered)
+    // results, so a click maps back to the command the user saw.
+    let ids = palette_result_ids(&app.search);
+    app.palette_results = ids.clone();
+    ui.set_palette_results(strings_model(
+        ids.iter()
+            .map(|index| SharedString::from(PALETTE_COMMANDS[*index]))
+            .collect(),
+    ));
+}
+
+/// Spawns the single in-flight listing worker for `request`, or queues it
+/// as pending when a worker is already running (latest request wins, so a
+/// burst of selection changes coalesces into one follow-up listing).
+fn maybe_spawn_listing(
+    cache: &SharedDirectoryCache,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    request: ListingRequest,
+) {
+    let generation = {
+        let mut guard = lock_cache(cache);
+        if guard.in_flight.is_some() {
+            guard.pending = Some(request);
+            return;
+        }
+        guard.generation += 1;
+        guard.in_flight = Some(guard.generation);
+        guard.generation
+    };
+    let worker_cache = Arc::clone(cache);
+    let handler_cache = Arc::clone(cache);
+    let handler_controller = Arc::clone(controller);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = match preview::rows_for(&request.root, &request.marks) {
+            Ok(rows) => {
+                let preview = rows.get(request.selected).map(|row| {
+                    let (kind, summary) =
+                        preview::preview_for_row(&request.root, row.name.as_str());
+                    (
+                        row.name.to_string(),
+                        kind,
+                        format!(
+                            "{summary}\nModified: {}\nSize: {}",
+                            row.modified, row.size
+                        ),
+                    )
+                });
+                Ok((rows, preview))
+            }
+            Err(error) => Err(error),
+        };
+        {
+            let mut guard = lock_cache(&worker_cache);
+            if guard.generation == generation {
+                match result {
+                    Ok((rows, preview)) => {
+                        guard.root = Some(request.root.clone());
+                        guard.rows = rows;
+                        guard.error = None;
+                        match preview {
+                            Some((name, kind, detail)) => {
+                                guard.preview_key =
+                                    Some((request.root.clone(), name));
+                                guard.preview_kind = kind;
+                                guard.preview_detail = detail;
+                            }
+                            None => {
+                                guard.preview_key = None;
+                                guard.preview_kind.clear();
+                                guard.preview_detail.clear();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        guard.root = Some(request.root.clone());
+                        guard.rows = Vec::new();
+                        guard.error = Some(error);
+                        guard.preview_key = None;
+                    }
+                }
+                guard.in_flight = None;
+            }
+        }
+        // The cache already holds the result, so even if this wake-up is
+        // dropped the next `refresh_ui` applies it; the wake-up only needs
+        // to repaint promptly and to spawn any pending follow-up.
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_listing_result(&handler_weak, &handler_controller, &handler_cache, generation);
+        }) {
+            eprintln!("sovera-gui: listing wake-up failed: {error}");
+        }
+    });
+}
+
+/// UI-thread completion handler for one listing generation: drops stale
+/// results, surfaces a listing error in the (visible) status line once,
+/// repaints from the cache, and spawns the pending follow-up if any.
+fn apply_listing_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    cache: &SharedDirectoryCache,
+    generation: u64,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; listing result dropped");
+        return;
+    };
+    let (root, error, pending) = {
+        let mut guard = lock_cache(cache);
+        let stale = guard.generation != generation;
+        let pending = guard.pending.take();
+        let error = if stale { None } else { guard.error.clone() };
+        (guard.root.clone(), error, pending)
+    };
+    if let Some(error) = &error
+        && root.as_deref() == Some(app.root.as_str())
+    {
+        let status = format!("Cannot list {}: {error}", listing_label(&app.root));
+        eprintln!("sovera-gui: {status}");
+        app.set_status(status);
+    }
+    apply_cached_ui(&ui, &mut app, cache);
+    if let Some(next) = pending {
+        maybe_spawn_listing(cache, controller, weak, next);
+    }
+}
+
+/// Status label for a root: SAF URIs are opaque tokens and never printed.
+fn listing_label(root: &str) -> &str {
+    if root.starts_with("sovera://saf/") {
+        "SAF root"
+    } else {
+        root
+    }
 }
 
 fn fuzzy(command: &str, query: &str) -> bool {
@@ -750,8 +1130,58 @@ fn parse_colour(value: &str) -> slint::Color {
     if digits.len() != 6 {
         return slint::Color::from_rgb_u8(0, 0, 0);
     }
-    let red = u8::from_str_radix(&digits[0..2], 16).unwrap_or(0);
-    let green = u8::from_str_radix(&digits[2..4], 16).unwrap_or(0);
-    let blue = u8::from_str_radix(&digits[4..6], 16).unwrap_or(0);
-    slint::Color::from_rgb_u8(red, green, blue)
+    // `get` ranges, not indexing: a six-byte multibyte string must degrade
+    // to black channels, never panic on a char boundary.
+    let pair = |range: std::ops::Range<usize>| {
+        digits
+            .get(range)
+            .map_or(0, |hex| u8::from_str_radix(hex, 16).unwrap_or(0))
+    };
+    slint::Color::from_rgb_u8(pair(0..2), pair(2..4), pair(4..6))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{palette_result_ids, parse_colour, resolve_open_target};
+
+    #[test]
+    fn open_targets_join_bare_names_onto_the_root() {
+        assert_eq!(
+            resolve_open_target("/home/user", "file.txt"),
+            "/home/user/file.txt"
+        );
+        assert_eq!(resolve_open_target("/home/user", ""), "/home/user");
+        assert_eq!(
+            resolve_open_target("/home/user", "/etc/hosts"),
+            "/etc/hosts"
+        );
+        let saf = resolve_open_target("sovera://saf/content://x/tree/y", "name");
+        assert!(
+            saf.starts_with("sovera://saf/") && saf.ends_with("name"),
+            "SAF targets must stay scheme URLs: {saf}"
+        );
+    }
+
+    #[test]
+    fn palette_ids_track_the_filtered_display_order() {
+        assert_eq!(palette_result_ids(""), (0..14).collect::<Vec<_>>());
+        assert_eq!(palette_result_ids("open file"), vec![10]);
+        assert!(palette_result_ids("open").contains(&0));
+        assert!(palette_result_ids("no-such-command-zzz").is_empty());
+    }
+
+    #[test]
+    fn colour_parsing_never_panics_on_multibyte_input() {
+        assert_eq!(
+            parse_colour("#2563eb"),
+            slint::Color::from_rgb_u8(0x25, 0x63, 0xeb)
+        );
+        assert_eq!(parse_colour("red"), slint::Color::from_rgb_u8(0, 0, 0));
+        // Six bytes, three two-byte characters: byte-index slicing would
+        // panic here; the `get` ranges must degrade to black.
+        assert_eq!(
+            parse_colour("#ééé"),
+            slint::Color::from_rgb_u8(0, 0, 0)
+        );
+    }
 }

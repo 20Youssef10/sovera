@@ -28,9 +28,10 @@
 //! claimed by another application is skipped rather than aborting start-up,
 //! and a complete failure is reported as [`NativeError::Unavailable`].
 //!
-//! `unsafe` is denied by default (ADR-0016 D5). Exactly two localised sites
-//! are allowed in the Android bridge: the JNIEnv borrow from the calling
-//! thread's frame and the InjectingAdapter construction on the UI thread.
+//! `unsafe` is denied by default (ADR-0016 D5). Exactly three localised
+//! sites are allowed in the Android bridge: the JNIEnv borrow from the
+//! calling thread's frame, the unowned-Activity promotion borrow, and the
+//! InjectingAdapter construction on the UI thread.
 
 #![deny(unsafe_code)]
 
@@ -147,7 +148,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{HotkeyAction, NativeBridge, NativeError, capabilities, platform};
+    use super::{capabilities, platform, HotkeyAction, NativeBridge, NativeError};
 
     const KNOWN_PLATFORMS: [&str; 6] = ["windows", "macos", "linux", "android", "ios", "unknown"];
     const BRIDGES: [&str; 2] = ["file-dialogs", "global-hotkeys"];

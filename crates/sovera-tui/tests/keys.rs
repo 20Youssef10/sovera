@@ -12,14 +12,14 @@
 mod support;
 
 use crossterm::event::KeyCode;
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{backend::TestBackend, Terminal};
 use sovera_tui::{
-    AppState, DialogKind, ExtAction, ExtStatus, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome,
-    render_state,
+    render_state, AppState, DialogKind, ExtAction, ExtStatus, Keymap, TuiApp, TuiOutcome,
+    KEYMAP_PRESETS,
 };
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
-use support::{FixtureDir, flatten, press};
+use support::{flatten, press, FixtureDir};
 
 fn seeded_entry(name: &str, kind: EntryKind) -> Entry {
     Entry {
@@ -183,6 +183,263 @@ fn picker_escape_cancels() {
         app.handle_key(press(KeyCode::Esc)).unwrap(),
         TuiOutcome::Cancelled
     ));
+}
+
+#[test]
+fn picker_mutation_verbs_open_no_invisible_dialog_or_input() {
+    let (directory, root) = fixture_root();
+    let mut app = TuiApp::picker(root).unwrap();
+
+    // `x` would open the permanent-delete confirmation, `r` the rename
+    // dialog and `a` the create input in normal mode; the picker renders
+    // none of those, so every one must be refused.
+    for key in [
+        KeyCode::Char('x'),
+        KeyCode::Char('r'),
+        KeyCode::Char('a'),
+        KeyCode::Char('?'),
+        KeyCode::Char(':'),
+        KeyCode::Char('p'),
+    ] {
+        let outcome = app.handle_key(press(key)).unwrap();
+        assert!(
+            matches!(outcome, TuiOutcome::Continue),
+            "mutation keys must not leave the picker loop: {key:?}"
+        );
+        assert_eq!(
+            app.state().dialog(),
+            None,
+            "no dialog may open in picker mode ({key:?})"
+        );
+        assert_eq!(
+            app.state().mode(),
+            sovera_tui::Mode::Normal,
+            "no input/command mode may open in picker mode ({key:?})"
+        );
+    }
+    assert!(
+        directory.path().join("alpha.txt").exists() && directory.path().join("beta.rs").exists(),
+        "gated picker keys must not delete or rename fixture files"
+    );
+
+    // The selection contract is intact: Enter still selects.
+    let outcome = app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(
+        matches!(outcome, TuiOutcome::Selected(_)),
+        "Enter in picker mode must still return Selected"
+    );
+}
+
+#[test]
+fn picker_marks_are_rendered_and_returned_together() {
+    let (_directory, root) = fixture_root();
+    let mut app = TuiApp::picker(root).unwrap();
+
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    app.handle_key(press(KeyCode::Char('j'))).unwrap();
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render_state(frame, app.state()))
+        .unwrap();
+    let text = flatten(terminal.backend());
+    assert!(
+        text.contains('*'),
+        "marked picker rows must render a mark glyph: {text}"
+    );
+
+    let TuiOutcome::Selected(paths) = app.handle_key(press(KeyCode::Enter)).unwrap() else {
+        panic!("Enter in picker mode must return Selected");
+    };
+    assert_eq!(paths.len(), 2, "both marks must be returned, got {paths:?}");
+}
+
+#[test]
+fn marks_follow_entry_identity_across_hidden_toggle() {
+    let directory = FixtureDir::new();
+    directory.write("alpha.txt", "alpha");
+    directory.write("beta.rs", "fn main() {}");
+    directory.write(".hidden", "secret");
+    let mut app = TuiApp::new(directory.vfs_root()).unwrap();
+
+    // Mark beta.rs (second visible entry with dotfiles hidden).
+    app.handle_key(press(KeyCode::Char('j'))).unwrap();
+    app.handle_key(press(KeyCode::Char(' '))).unwrap();
+    let marked_before = app.selected_paths();
+    assert!(
+        marked_before
+            .iter()
+            .any(|path| path.as_str().ends_with("beta.rs")),
+        "expected beta.rs marked, got {marked_before:?}"
+    );
+
+    // Showing dotfiles inserts .hidden at the top and shifts every index;
+    // the mark must still denote beta.rs, not whichever file lands on
+    // beta's old row.
+    app.handle_key(press(KeyCode::Char('.'))).unwrap();
+    let marked_after = app.selected_paths();
+    assert_eq!(
+        marked_after, marked_before,
+        "marks must follow entry identity across the hidden toggle"
+    );
+}
+
+#[test]
+fn marks_follow_identity_across_sort_and_filter() {
+    let mut pane = sovera_tui::PaneState::new(
+        VfsPath::local("/fixture"),
+        vec![
+            seeded_entry("alpha.txt", EntryKind::File),
+            seeded_entry("beta.rs", EntryKind::File),
+            seeded_entry("gamma.md", EntryKind::File),
+        ],
+    );
+    pane.selected = 1; // beta.rs
+    pane.toggle_mark();
+    assert_eq!(pane.marked_paths().len(), 1);
+
+    // Re-sort the unfiltered listing in reverse and re-derive the view:
+    // beta.rs moves row, the mark must move with it.
+    pane.all_entries.reverse();
+    pane.apply_view();
+    let paths = pane.marked_paths();
+    assert!(
+        paths.iter().any(|path| path.as_str().ends_with("beta.rs")),
+        "mark must follow beta.rs after re-sorting, got {paths:?}"
+    );
+
+    // Filtering the marked entry out makes it unresolvable (never a
+    // substitute) until the filter clears, when the mark reappears.
+    pane.filter = "alpha".to_owned();
+    pane.apply_view();
+    assert!(
+        pane.marked_paths().is_empty(),
+        "a filtered-out mark must not resolve to a visible neighbour"
+    );
+    pane.filter.clear();
+    pane.apply_view();
+    assert!(
+        pane.marked_paths()
+            .iter()
+            .any(|path| path.as_str().ends_with("beta.rs")),
+        "clearing the filter must restore the mark"
+    );
+}
+
+#[test]
+fn navigation_is_not_recorded_when_the_listing_fails() {
+    let directory = FixtureDir::new();
+    directory.write("alpha.txt", "alpha");
+    let root = directory.vfs_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let root_before = app.state().active_pane().root.clone();
+
+    // Remove the directory, then refresh via the command bar: the pane
+    // must keep showing its previous listing with the failure explained,
+    // not wipe to an empty view.
+    std::fs::remove_dir_all(directory.path()).unwrap();
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for character in "refresh".chars() {
+        app.handle_key(press(KeyCode::Char(character))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+
+    assert_eq!(
+        app.state().active_pane().root,
+        root_before,
+        "a failed refresh must not replace the pane root"
+    );
+    assert!(
+        !app.state().active_pane().entries().is_empty(),
+        "a failed refresh must not wipe the previous listing to empty"
+    );
+    assert!(
+        app.state().status().contains("Cannot read"),
+        "the failure must be explained in the status, got '{}'",
+        app.state().status()
+    );
+}
+
+#[test]
+fn entering_a_directory_records_frecency() {
+    let directory = FixtureDir::new();
+    std::fs::create_dir(directory.path().join("sub")).unwrap();
+    let mut app = TuiApp::new(directory.vfs_root()).unwrap();
+
+    // Directories sort first, so Enter on the highlighted row enters sub/.
+    let outcome = app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(matches!(outcome, TuiOutcome::Continue));
+    assert!(
+        app.state()
+            .frecency
+            .keys()
+            .any(|path| path.ends_with("sub")),
+        "frecency must record the visit, got {:?}",
+        app.state().frecency
+    );
+}
+
+#[test]
+fn background_transfer_completes_through_the_dialog() {
+    let source = FixtureDir::new();
+    source.write("payload.txt", "payload");
+    let destination = FixtureDir::new();
+    let mut app = TuiApp::new(source.vfs_root()).unwrap();
+    app.state_mut().dual_pane = true;
+    app.state_mut().panes[1].root = destination.vfs_root();
+
+    app.handle_key(press(KeyCode::Char('T'))).unwrap();
+    assert_eq!(app.state().dialog(), Some(&DialogKind::Transfer));
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(
+        app.state().transfer.running,
+        "Enter must start the transfer without blocking on it"
+    );
+
+    // Keys stay reachable while the worker runs (the event loop polls in
+    // exactly this way); settle background updates until completion lands.
+    for _ in 0..500 {
+        if app.state().transfer.finished {
+            break;
+        }
+        app.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.state().transfer.finished,
+        "the background transfer must finish through dialog keys"
+    );
+    assert!(
+        destination.path().join("payload.txt").exists(),
+        "the transferred file must land in the other pane's directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_entries_are_omitted_not_mangled() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = FixtureDir::new();
+    directory.write("good.txt", "good");
+    let bad = std::ffi::OsString::from_vec(b"bad\xff.txt".to_vec());
+    std::fs::write(directory.path().join(bad), "bad").unwrap();
+
+    let app = TuiApp::new(directory.vfs_root()).unwrap();
+    let names: Vec<&str> = app
+        .state()
+        .active_pane()
+        .entries()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert!(names.contains(&"good.txt"), "got {names:?}");
+    assert!(
+        names.iter().all(|name| !name.contains('\u{fffd}')),
+        "lossy-mangled names must never become entry identities: {names:?}"
+    );
 }
 
 fn fake_extensions() -> Vec<ExtStatus> {

@@ -3,13 +3,19 @@
 
 //! Android JNI and accessibility bridge (ADR-0016 D1, D2, D3, D5).
 //!
-//! The crate root uses `#![deny(unsafe_code)]`. Exactly two unsafe sites exist
-//! in this whole crate, both here and both narrowly scoped:
+//! The crate root uses `#![deny(unsafe_code)]`. Exactly three unsafe sites
+//! exist in this whole crate, all here and all narrowly scoped:
 //!
 //! 1. [`jni`] — borrowing a `JNIEnv` from the raw pointer of the calling
 //!    thread's native method frame, never cached.
-//! 2. [`a11y`] — constructing `InjectingAdapter` on the Android UI thread with
+//! 2. [`jni`] promotion — borrowing the unowned Activity global ref handed
+//!    over by `android_activity`, copied via `NewGlobalRef` into a ref this
+//!    crate alone owns.
+//! 3. [`a11y`] — constructing `InjectingAdapter` on the Android UI thread with
 //!    a live root `View` that has no pre-existing accessibility delegate.
+//!
+//! (The fourth sanctioned site in the workspace is the single
+//! `OwnedFd::from_raw_fd` block in `sovera-vfs`'s SAF backend.)
 //!
 //! [`contract`] is the portable, JNI-free part. It and its fakes are compiled
 //! and tested on every platform; the two real modules are gated on
@@ -25,27 +31,26 @@ mod jni;
 mod contract;
 
 pub use contract::{
-    A11yAction, A11yHost, AutoPickGuard, CountingA11yHost, DOCUMENT_FLAG_DIR,
-    DOCUMENT_FLAG_DIR_SUPPORTS_CREATE, DOCUMENT_FLAG_SUPPORTS_COPY, DOCUMENT_FLAG_SUPPORTS_DELETE,
-    DOCUMENT_FLAG_SUPPORTS_RENAME, DOCUMENT_FLAG_SUPPORTS_WRITE, DOCUMENT_FLAG_VIRTUAL_DOCUMENT,
-    FakeA11yHost, FakeJni, JniBridgeError, JniEvent, JniFacade, SAF_ERR_IO, SAF_ERR_NOT_FOUND,
-    SAF_ERR_PERMISSION_DENIED, SAF_ERR_UNSUPPORTED, SAF_GRANT_READ, SAF_GRANT_WRITE, SAF_KIND_DIR,
-    SAF_KIND_FILE, SAF_KIND_VIRTUAL, SAF_REQ_CREATE_DOCUMENT, SAF_REQ_OPEN_DOCUMENT,
-    SAF_REQ_OPEN_TREE, SafRequestKind, SafRoot, facade, select_default_root, set_facade,
-    should_auto_pick,
+    facade, select_default_root, set_facade, should_auto_pick, A11yAction, A11yHost, AutoPickGuard,
+    CountingA11yHost, FakeA11yHost, FakeJni, JniBridgeError, JniEvent, JniFacade, SafRequestKind,
+    SafRoot, DOCUMENT_FLAG_DIR, DOCUMENT_FLAG_DIR_SUPPORTS_CREATE, DOCUMENT_FLAG_SUPPORTS_COPY,
+    DOCUMENT_FLAG_SUPPORTS_DELETE, DOCUMENT_FLAG_SUPPORTS_RENAME, DOCUMENT_FLAG_SUPPORTS_WRITE,
+    DOCUMENT_FLAG_VIRTUAL_DOCUMENT, SAF_ERR_IO, SAF_ERR_NOT_FOUND, SAF_ERR_PERMISSION_DENIED,
+    SAF_ERR_UNSUPPORTED, SAF_GRANT_READ, SAF_GRANT_WRITE, SAF_KIND_DIR, SAF_KIND_FILE,
+    SAF_KIND_VIRTUAL, SAF_REQ_CREATE_DOCUMENT, SAF_REQ_OPEN_DOCUMENT, SAF_REQ_OPEN_TREE,
 };
 
 #[cfg(target_os = "android")]
 pub use a11y::{
-    AndroidA11yHost, IntentSink, TreeSource, a11y_host, configure_a11y, release_a11y_host,
+    a11y_host, configure_a11y, release_a11y_host, AndroidA11yHost, IntentSink, TreeSource,
 };
 #[cfg(target_os = "android")]
 pub use jni::{
-    AndroidSafBridge, AndroidSafMount, JavaActivitySupplier, JavaBridgeAttacher, JniBridgeAttacher,
-    JniJavaActivitySupplier, attach_java_bridge, default_root_path, detach_java_vm,
-    dispose_java_bridge, install_java_vm, reconcile_saf_permissions, register_android_saf,
-    request_open_tree, saf_bridge, set_java_activity, set_java_activity_from_ptr,
-    set_java_vm_from_ptr,
+    attach_java_bridge, default_root_path, detach_java_vm, dispose_java_bridge, install_java_vm,
+    reconcile_saf_permissions, register_android_saf, request_open_tree, saf_bridge,
+    set_java_activity, set_java_activity_from_ptr, set_java_vm_from_ptr, AndroidSafBridge,
+    AndroidSafMount, JavaActivitySupplier, JavaBridgeAttacher, JniBridgeAttacher,
+    JniJavaActivitySupplier,
 };
 
 /// Pointers to every Java-called JNI entry point.

@@ -123,8 +123,17 @@ pub struct PaneState {
     pub entries: Vec<Entry>,
     /// Unfiltered entries last read from disk.
     pub all_entries: Vec<Entry>,
-    /// Indices into [`PaneState::entries`] toggled with `Space`.
-    pub marked: BTreeSet<usize>,
+    /// Full paths of entries toggled with `Space`.
+    ///
+    /// Marks are stable entry identities (the entry's path in this pane),
+    /// never bare indices into the visible list: a view index silently
+    /// re-points at a different file after sorting, filtering or toggling
+    /// hidden files, and destructive operations consume these paths.
+    /// `apply_view` prunes only identities that no longer exist in the
+    /// unfiltered listing; an identity that is merely filtered out of the
+    /// current view stays marked but does not resolve (see
+    /// [`PaneState::marked_paths`]) until it becomes visible again.
+    pub marked: BTreeSet<VfsPath>,
     /// Active fuzzy filter pattern.
     pub filter: String,
     /// Active incremental find pattern.
@@ -190,9 +199,54 @@ impl PaneState {
         &self.entries
     }
 
-    /// Indices of entries toggled with `Space`.
-    pub fn marked(&self) -> &BTreeSet<usize> {
+    /// Paths of entries toggled with `Space` (stable identities, not indices).
+    pub fn marked(&self) -> &BTreeSet<VfsPath> {
         &self.marked
+    }
+
+    /// The full path of `entry` in this pane; the identity a mark stores.
+    pub fn path_for_entry(&self, entry: &Entry) -> VfsPath {
+        entry_path(&self.root, &entry.name)
+    }
+
+    /// Whether `entry` is currently marked.
+    pub fn is_marked(&self, entry: &Entry) -> bool {
+        self.marked.contains(&self.path_for_entry(entry))
+    }
+
+    /// Visible marked entries, in display order.
+    pub fn marked_entries(&self) -> Vec<&Entry> {
+        self.entries
+            .iter()
+            .filter(|entry| self.is_marked(entry))
+            .collect()
+    }
+
+    /// Paths of the visible marked entries, in display order.
+    ///
+    /// Marked entries that are filtered out of the current view are
+    /// deliberately excluded: acting on an invisible file would repeat the
+    /// wrong-target hazard the identity marks exist to remove.
+    pub fn marked_paths(&self) -> Vec<VfsPath> {
+        self.marked_entries()
+            .into_iter()
+            .map(|entry| self.path_for_entry(entry))
+            .collect()
+    }
+
+    /// Marks `entry` (by identity).
+    pub fn mark_entry(&mut self, entry: &Entry) {
+        let path = self.path_for_entry(entry);
+        self.marked.insert(path);
+    }
+
+    /// Marks every currently visible entry.
+    pub fn mark_all_visible(&mut self) {
+        self.marked = self
+            .entries
+            .iter()
+            .map(|entry| self.path_for_entry(entry))
+            .collect();
     }
 
     /// Active fuzzy filter pattern.
@@ -214,7 +268,10 @@ impl PaneState {
     ///
     /// Hidden entries are removed unless [`PaneState::show_hidden`] is set, and
     /// a non-empty [`PaneState::filter`] is ranked with `fuzzy_filter`. The
-    /// cursor and marks are clamped to the resulting view.
+    /// cursor is clamped to the resulting view. Marks keep their entry
+    /// identities across the view change (sorting, filtering and hidden-file
+    /// toggles all route through here); only identities whose entry has
+    /// disappeared from the unfiltered listing are pruned.
     pub fn apply_view(&mut self) {
         let mut visible: Vec<Entry> = self
             .all_entries
@@ -235,7 +292,16 @@ impl PaneState {
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
-        self.marked.retain(|index| *index < self.entries.len());
+        // Prune by identity against the unfiltered listing, never by view
+        // position: a mark whose entry is merely filtered out survives (but
+        // does not resolve while invisible); a mark whose entry is gone is
+        // dropped so a later file of the same name cannot inherit it.
+        let live: BTreeSet<VfsPath> = self
+            .all_entries
+            .iter()
+            .map(|entry| entry_path(&self.root, &entry.name))
+            .collect();
+        self.marked.retain(|path| live.contains(path));
     }
 
     /// Moves the cursor by `delta` entries, saturating at both ends.
@@ -247,13 +313,21 @@ impl PaneState {
 
     /// Toggles the mark on the highlighted entry.
     pub fn toggle_mark(&mut self) {
-        if self.entries.is_empty() {
+        let Some(entry) = self.entries.get(self.selected) else {
             return;
-        }
-        if !self.marked.remove(&self.selected) {
-            self.marked.insert(self.selected);
+        };
+        let path = self.path_for_entry(entry);
+        if !self.marked.remove(&path) {
+            self.marked.insert(path);
         }
     }
+}
+
+/// Joins a final component onto a pane root, mirroring
+/// `crate::engine::join_path` so mark identities and operation paths agree
+/// byte for byte.
+fn entry_path(root: &VfsPath, name: &str) -> VfsPath {
+    VfsPath::local(std::path::Path::new(root.as_str()).join(name))
 }
 
 /// Sort directories first, then by case-insensitive name and raw name.

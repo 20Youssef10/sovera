@@ -14,20 +14,22 @@
 //! `JniFacade::on_a11y_injected(false)`. Java sets its one-shot guard only
 //! when that report says success.
 //!
-//! This module contains unsafe site **2 of 2** in `sovera-gui-native`:
-//! [`construct_injecting_adapter`]. Site 1 is `super::jni::env_from_raw`.
+//! This module contains one of the three unsafe sites in
+//! `sovera-gui-native`: [`construct_injecting_adapter`]. The other two are
+//! in `super::jni` (`env_from_raw` and the promotion borrow in
+//! `promote_raw_activity`).
 
 #![allow(unsafe_code)]
 
-use super::contract::{A11yAction, A11yHost, JniBridgeError, facade};
+use super::contract::{facade, A11yAction, A11yHost, JniBridgeError};
 use super::jni::env_from_raw;
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_android::{InjectingAdapter, QueuedEvents};
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject};
 use jni::sys::jclass;
+use jni::JavaVM;
 use sovera_a11y::A11yIntent;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Produces a full or incremental `TreeUpdate` from the current GUI snapshot.
@@ -187,7 +189,7 @@ impl A11yHost for AndroidA11yHost {
     }
 }
 
-/// Unsafe site 2/2: construct the injected adapter.
+/// Unsafe site (adapter construction): construct the injected adapter.
 ///
 /// # Safety / invariant
 ///
@@ -266,10 +268,13 @@ pub extern "system" fn Java_com_exapps_sovera_A11yBridge_nativeInjectA11y(
 }
 
 /// `A11yBridge.nativeReleaseA11y()` — clears the slot and drops its delegate.
+/// Guarded like every other entry point: no unwind crosses into the JVM.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_exapps_sovera_A11yBridge_nativeReleaseA11y(
     _env: *mut jni::sys::JNIEnv,
     _class: jclass,
 ) {
-    release_a11y_host();
+    if catch_unwind(AssertUnwindSafe(release_a11y_host)).is_err() {
+        eprintln!("sovera a11y release panicked; caught at the JNI boundary");
+    }
 }

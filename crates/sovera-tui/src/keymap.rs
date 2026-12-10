@@ -386,6 +386,9 @@ fn vi_bindings() -> Vec<(KeyBinding, Verb)> {
 fn emacs_bindings() -> Vec<(KeyBinding, Verb)> {
     let mut bindings = arrows();
     bindings.extend([
+        // Every preset must have a documented way out in Normal mode
+        // (raw mode turns Ctrl-C into a key event, not a signal).
+        plain(KeyCode::Char('q'), Verb::Quit),
         plain(KeyCode::Enter, Verb::EnterDir),
         plain(KeyCode::Backspace, Verb::Parent),
         plain(KeyCode::Delete, Verb::Trash),
@@ -431,6 +434,7 @@ fn emacs_bindings() -> Vec<(KeyBinding, Verb)> {
 fn windows_bindings() -> Vec<(KeyBinding, Verb)> {
     let mut bindings = arrows();
     bindings.extend([
+        plain(KeyCode::Char('q'), Verb::Quit),
         plain(KeyCode::Enter, Verb::EnterDir),
         plain(KeyCode::Backspace, Verb::Parent),
         plain(KeyCode::Delete, Verb::Trash),
@@ -471,6 +475,7 @@ fn macos_bindings() -> Vec<(KeyBinding, Verb)> {
     let command = KeyModifiers::SUPER;
     let mut bindings = arrows();
     bindings.extend([
+        plain(KeyCode::Char('q'), Verb::Quit),
         plain(KeyCode::Enter, Verb::EnterDir),
         plain(KeyCode::Delete, Verb::Trash),
         plain(KeyCode::Esc, Verb::Cancel),

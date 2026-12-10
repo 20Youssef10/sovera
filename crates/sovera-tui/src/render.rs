@@ -8,11 +8,11 @@
 //! the normal layout; the picker uses a deliberately minimal single-list
 //! layout.
 
-use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table};
+use ratatui::Frame;
 use sovera_vfs::EntryKind;
 
 use crate::state::{AppState, DialogKind, Mode, TransferRowState};
@@ -88,6 +88,24 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
+/// The `[start, end)` window of a stateless list that keeps `selected`
+/// visible: rendering always begins at item 0, so a long list must be
+/// sliced around the cursor instead — otherwise moving past one screenful
+/// (or `G` in a large directory) navigates blind, with the selected row
+/// simply not drawn. The last page is kept full rather than short.
+fn list_window(selected: usize, len: usize, height: u16) -> (usize, usize) {
+    if len == 0 || height == 0 {
+        return (0, 0);
+    }
+    let page = usize::try_from(height).unwrap_or(len).max(1);
+    let mut start = selected.saturating_add(1).saturating_sub(page);
+    let max_start = len.saturating_sub(page);
+    if start > max_start {
+        start = max_start;
+    }
+    (start, (start + page).min(len))
+}
+
 /// Draws one pane: a bordered tab bar followed by the entry list.
 fn render_pane(frame: &mut Frame, area: Rect, state: &AppState, index: usize, active: bool) {
     let Some(pane) = state.pane(index) else {
@@ -137,16 +155,13 @@ fn render_pane(frame: &mut Frame, area: Rect, state: &AppState, index: usize, ac
         frame.render_widget(Paragraph::new(" (empty)"), *list_area);
         return;
     }
-    let items: Vec<ListItem> = pane
-        .entries
+    let (start, end) = list_window(pane.selected, pane.entries.len(), list_area.height);
+    let items: Vec<ListItem> = pane.entries[start..end]
         .iter()
         .enumerate()
-        .map(|(entry_index, entry)| {
-            let mark = if pane.marked.contains(&entry_index) {
-                "*"
-            } else {
-                " "
-            };
+        .map(|(offset, entry)| {
+            let entry_index = start + offset;
+            let mark = if pane.is_marked(entry) { "*" } else { " " };
             let cursor = if entry_index == pane.selected {
                 ">"
             } else {
@@ -184,12 +199,16 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState) {
         .title(format!(" Select · {} ", pane.root));
     frame.render_widget(&block, *list_area);
     let inner = block.inner(*list_area);
-    let items: Vec<ListItem> = pane
-        .entries
+    let (start, end) = list_window(pane.selected, pane.entries.len(), inner.height);
+    let items: Vec<ListItem> = pane.entries[start..end]
         .iter()
         .enumerate()
-        .map(|(index, entry)| {
+        .map(|(offset, entry)| {
+            let index = start + offset;
             let cursor = if index == pane.selected { ">" } else { " " };
+            // Marks are selection state the picker returns on Enter, so
+            // they must be visible here too (identity-based, see state.rs).
+            let mark = if pane.is_marked(entry) { "*" } else { " " };
             let glyph = if entry.kind == EntryKind::Dir {
                 "/"
             } else {
@@ -201,7 +220,7 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState) {
                 Style::default()
             };
             ListItem::new(Line::from(vec![Span::styled(
-                format!("{cursor}{glyph} {}", entry.name),
+                format!("{cursor}{mark}{glyph} {}", entry.name),
                 style,
             )]))
         })
@@ -223,7 +242,7 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &AppState, dialog: &Dialo
         DialogKind::Rename => render_rename_dialog(frame, box_area, state),
         DialogKind::Transfer => render_transfer_dialog(frame, box_area, state),
         DialogKind::Palette => render_palette_dialog(frame, box_area, state),
-        DialogKind::Help => render_help_dialog(frame, box_area),
+        DialogKind::Help => render_help_dialog(frame, box_area, state),
         DialogKind::Confirm => render_confirm_dialog(frame, box_area, state),
         DialogKind::Extensions => render_extensions_dialog(frame, box_area, state),
     }
@@ -240,12 +259,16 @@ fn render_rename_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
     let (Some(table_area), Some(hint_area)) = (rows.first(), rows.get(1)) else {
         return;
     };
-    let rows: Vec<Row> = state
-        .rename
-        .rows
+    let (start, end) = list_window(
+        state.rename.focus,
+        state.rename.rows.len(),
+        table_area.height.saturating_sub(1),
+    );
+    let rows: Vec<Row> = state.rename.rows[start..end]
         .iter()
         .enumerate()
-        .map(|(index, row)| {
+        .map(|(offset, row)| {
+            let index = start + offset;
             let flag = if row.conflict {
                 "conflict"
             } else if row.new_name == row.old_name {
@@ -320,12 +343,16 @@ fn render_transfer_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
         None => " queued ".to_owned(),
     };
     frame.render_widget(Paragraph::new(progress), *progress_area);
-    let rows: Vec<Row> = state
-        .transfer
-        .rows
+    let (start, end) = list_window(
+        state.transfer.focus,
+        state.transfer.rows.len(),
+        table_area.height.saturating_sub(1),
+    );
+    let rows: Vec<Row> = state.transfer.rows[start..end]
         .iter()
         .enumerate()
-        .map(|(index, row)| {
+        .map(|(offset, row)| {
+            let index = start + offset;
             let status = match &row.state {
                 TransferRowState::Pending => "pending".to_owned(),
                 TransferRowState::Done => "done".to_owned(),
@@ -370,15 +397,19 @@ fn render_palette_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     };
     frame.render_widget(
-        Paragraph::new(format!(" > {}", state.palette.query)),
+        Paragraph::new(format!(" > {}█", state.palette.query)),
         *query_area,
     );
-    let items: Vec<ListItem> = state
-        .palette
-        .results
+    let (start, end) = list_window(
+        state.palette.selected,
+        state.palette.results.len(),
+        list_area.height,
+    );
+    let items: Vec<ListItem> = state.palette.results[start..end]
         .iter()
         .enumerate()
-        .filter_map(|(rank, (index, score))| {
+        .filter_map(|(offset, (index, score))| {
+            let rank = start + offset;
             state.palette.items.get(*index).map(|label| {
                 let style = if rank == state.palette.selected {
                     Style::default().add_modifier(Modifier::REVERSED)
@@ -396,7 +427,11 @@ fn render_palette_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 /// Draws a static key reference.
-fn render_help_dialog(frame: &mut Frame, area: Rect) {
+///
+/// The bindings listed are the vi preset's; the title names the active
+/// preset so users of the other presets are not taught keys that do
+/// nothing in their layout. Every preset binds `q` to quit.
+fn render_help_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
     let text = concat!(
         " h/j/k/l  move      Enter/l  enter dir    H/L    history\n",
         " gg/G     top/bottom  t/w      tabs         1..9   switch tab\n",
@@ -404,10 +439,12 @@ fn render_help_dialog(frame: &mut Frame, area: Rect) {
         " r/a      rename/new Del/x    trash/delete  .      hidden\n",
         " ;//      find/filter n/N     next/prev      :      command\n",
         " z        frecency   ?        help          F8     dual pane\n",
-        " :ext     extensions  Esc      cancel     u      undo\n",
+        " :extensions        Esc      cancel     u      undo\n",
         " q        quit\n",
     );
-    let block = Block::default().borders(Borders::ALL).title(" Help ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Help ({} keys shown) ", state.keymap_name));
     frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
@@ -436,11 +473,16 @@ fn render_extensions_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
     if state.extensions.is_empty() {
         frame.render_widget(Paragraph::new(" (no extensions installed)"), *list_area);
     } else {
-        let items: Vec<ListItem> = state
-            .extensions
+        let (start, end) = list_window(
+            state.extensions_selected,
+            state.extensions.len(),
+            list_area.height,
+        );
+        let items: Vec<ListItem> = state.extensions[start..end]
             .iter()
             .enumerate()
-            .map(|(index, extension)| {
+            .map(|(offset, extension)| {
+                let index = start + offset;
                 let cursor = if index == state.extensions_selected {
                     ">"
                 } else {
@@ -502,11 +544,20 @@ fn render_input_bar(frame: &mut Frame, area: Rect, state: &AppState) {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )];
-    if state.mode == Mode::Command {
-        spans.push(Span::raw(state.command.as_str()));
+    // Show the tail of the text (where typing happens) plus a block caret:
+    // truncating at the right edge would push the insertion point off
+    // screen as soon as the line outgrows the bar.
+    let raw = if state.mode == Mode::Command {
+        state.command.as_str()
     } else {
-        spans.push(Span::raw(state.input.as_str()));
-    }
+        state.input.as_str()
+    };
+    let available = (area.width as usize).saturating_sub(4).max(1);
+    let chars: Vec<char> = raw.chars().collect();
+    let skip = chars.len().saturating_sub(available);
+    let tail: String = chars[skip..].iter().collect();
+    spans.push(Span::raw(tail));
+    spans.push(Span::styled("█", Style::default().fg(Color::Cyan)));
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
 }
 

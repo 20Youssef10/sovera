@@ -9,8 +9,13 @@
 //! every call. All cached slots are replaceable and cleared on detach, so a
 //! re-attach after Activity recreation cannot retain a stale root View.
 //!
-//! Unsafe site **1 of 2** in `sovera-gui-native` is [`env_from_raw`].
-//! Site 2 is `super::a11y::construct_injecting_adapter`.
+//! Unsafe sites in `sovera-gui-native` are [`env_from_raw`] and the
+//! foreign-pointer borrow in `promote_raw_activity` (both here), plus
+//! `super::a11y::construct_injecting_adapter` — three in total, each
+//! narrowly scoped and carrying its safety argument. Every
+//! `extern "system"` entry point in this module wraps its work in
+//! `catch_unwind` (see `run_guarded`), matching the a11y module's rule
+//! that no Rust unwind may cross into the JVM.
 //!
 //! Descriptor ownership stays in `sovera-vfs`: this adapter validates the
 //! detached `jint`; `owned_fd_from_jint(fd)` is called only for non-negative
@@ -19,15 +24,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, JniFacade, SafRequestKind, SafRoot,
+    SAF_GRANT_READ, SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +48,7 @@ static RAW_ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 /// Unowned `AndroidApp::vm_as_ptr()` supplied for first-launch JNI access.
 static RAW_VM: AtomicUsize = AtomicUsize::new(0);
 
-/// Unsafe site 1/2: borrow a `JNIEnv` from the calling thread's native frame.
+/// Unsafe site (JNI borrow): borrow a `JNIEnv` from the calling thread's native frame.
 ///
 /// # Safety / invariant
 ///
@@ -169,6 +175,11 @@ pub fn install_java_vm(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(
 
 /// Clears every cached JNI object so a later attach starts clean.
 pub fn detach_java_vm() {
+    // Clear the unowned raw pointers too: after detach they may name a
+    // destroyed Activity/VM, and the promotion window must not resurrect
+    // them (`android_main` re-supplies both on every launch).
+    RAW_ACTIVITY.store(0, Ordering::SeqCst);
+    RAW_VM.store(0, Ordering::SeqCst);
     let vm = VM.lock().unwrap_or_else(|e| e.into_inner()).take();
     let class = SAF_BRIDGE_CLASS
         .lock()
@@ -676,15 +687,18 @@ fn promote_raw_activity() -> Result<(), JniBridgeError> {
     }
     let vm_cached = VM.lock().unwrap_or_else(|e| e.into_inner()).is_some();
 
-    // SAFETY (site 1b — the same sanctioned foreign-JNI-pointer borrow as
+    // SAFETY (the same sanctioned foreign-JNI-pointer borrow family as
     // `env_from_raw`): both pointers come from `AndroidApp::{vm_as_ptr,
     // activity_as_ptr}` and stay valid for the NativeActivity's lifetime.
     // `JavaVM::from_raw` only borrows the VM (we never call `destroy()`).
-    // `JObject` is a *non-owning* wrapper whose Drop never calls
-    // DeleteLocalRef/DeleteGlobalRef, so this borrowed view cannot free the
-    // original global reference. `NewGlobalRef` below creates a separate ref
-    // that this crate alone owns and deletes; the original is never deleted,
-    // wrapped twice, or handed to a second owner.
+    // `JObject` is a *non-owning* view: in the pinned jni 0.21.1 `JObject`
+    // has no `Drop` impl and never calls DeleteLocalRef/DeleteGlobalRef, so
+    // this borrowed view cannot free the original global reference (the
+    // `from_raw` contract in that version speaks of local references with
+    // no other wrapper; our invariant is stronger and stated here —
+    // non-owning view plus `NewGlobalRef`). `NewGlobalRef` below creates a
+    // separate ref that this crate alone owns and deletes; the original is
+    // never deleted, wrapped twice, or handed to a second owner.
     let (vm, borrowed) = unsafe {
         let borrowed = JObject::from_raw(raw_activity as jni::sys::jobject);
         if vm_cached {
@@ -914,23 +928,42 @@ pub fn default_root_path() -> Result<String, JniBridgeError> {
 // Java -> Rust entry points
 // ---------------------------------------------------------------------------
 
+/// Runs one JNI entry's work under `catch_unwind`.
+///
+/// No Rust unwind may cross the `extern "system"` boundary (that is UB):
+/// a panic is caught here, logged, and reported as a defined bridge error
+/// instead of unwinding into the JVM — the same discipline the a11y
+/// module's `nativeInjectA11y` entry already follows.
+fn run_guarded(operation: &str, work: impl FnOnce() -> Result<(), JniBridgeError>) {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log_bridge_error(operation, error),
+        Err(_) => log_bridge_error(
+            operation,
+            JniBridgeError::Jni("panicked; caught at the JNI boundary".into()),
+        ),
+    }
+}
+
+fn native_attach_impl(
+    env: *mut jni::sys::JNIEnv,
+    activity: JObject<'static>,
+) -> Result<(), JniBridgeError> {
+    let mut env = env_from_raw(env)?;
+    install_java_vm(&mut env, &activity)?;
+    if let Some(bridge) = facade() {
+        bridge.on_bridge_attached();
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_exapps_sovera_SoveraBridge_nativeAttach(
     env: *mut jni::sys::JNIEnv,
     _class: jclass,
     activity: JObject<'static>,
 ) {
-    let result = (|| {
-        let mut env = env_from_raw(env)?;
-        install_java_vm(&mut env, &activity)?;
-        if let Some(bridge) = facade() {
-            bridge.on_bridge_attached();
-        }
-        Ok::<(), JniBridgeError>(())
-    })();
-    if let Err(error) = result {
-        log_bridge_error("nativeAttach", error);
-    }
+    run_guarded("nativeAttach", || native_attach_impl(env, activity));
 }
 
 /// `SoveraBridge.nativeDetach()` — clears cached VM/class/Activity refs.
@@ -939,7 +972,10 @@ pub extern "system" fn Java_com_exapps_sovera_SoveraBridge_nativeDetach(
     _env: *mut jni::sys::JNIEnv,
     _class: jclass,
 ) {
-    detach_java_vm();
+    run_guarded("nativeDetach", || {
+        detach_java_vm();
+        Ok(())
+    });
 }
 
 fn read_grant_flags(env: &mut JNIEnv<'_>, array: JObject<'static>) -> Vec<jint> {
@@ -949,13 +985,61 @@ fn read_grant_flags(env: &mut JNIEnv<'_>, array: JObject<'static>) -> Vec<jint> 
     let array = jni::objects::JIntArray::from(array);
     let length = match env.get_array_length(&array) {
         Ok(length) => length,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            // Every helper here clears before returning: a pending
+            // exception on return-to-Java or thread-detach aborts in ART.
+            let _ = env.exception_clear();
+            return Vec::new();
+        }
     };
     let mut values = vec![0i32; length as usize];
     if env.get_int_array_region(&array, 0, &mut values).is_err() {
+        let _ = env.exception_clear();
         return Vec::new();
     }
     values
+}
+
+fn native_on_saf_result_impl(
+    env: *mut jni::sys::JNIEnv,
+    request_code: jint,
+    result_code: jint,
+    uris: JObject<'static>,
+    flags: JObject<'static>,
+) -> Result<(), JniBridgeError> {
+    let request = SafRequestKind::from_request_code(request_code)
+        .ok_or_else(|| JniBridgeError::Jni(format!("unknown SAF request code {request_code}")))?;
+    let mut env = env_from_raw(env)?;
+    if result_code == 0 {
+        if let Some(bridge) = facade() {
+            bridge.on_saf_result(request, &[]);
+        }
+        return Ok::<(), JniBridgeError>(());
+    }
+    let array = JObjectArray::from(uris);
+    let values =
+        java_strings(&mut env, &array).map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+    let grant_flags = read_grant_flags(&mut env, flags);
+    if let Some(bridge) = facade() {
+        bridge.on_saf_result(request, &values);
+        // Typed root-registration seam: `gui/android` maps `SafRoot` to
+        // `SafCaps` and calls the SAF backend's register_root/add_root
+        // once that API lands (documented in the delivery report).
+        for (index, uri) in values.iter().enumerate() {
+            let bits = grant_flags.get(index).copied().unwrap_or(0);
+            // URI string and grant bitmask are forwarded unchanged; the
+            // facade performs `try_saf`/`register_root`/`persist_grant`.
+            bridge.on_saf_root(SafRoot {
+                uri: uri.clone(),
+                request,
+                granted_flags: bits,
+                writable: bits & SAF_GRANT_WRITE != 0,
+                persistable: bits & SAF_GRANT_READ != 0,
+                list_tree: request == SafRequestKind::OpenTree,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `SafBridge.nativeOnSafResult(int, int, String[], int[])`.
@@ -971,45 +1055,23 @@ pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafResult(
     uris: JObject<'static>,
     flags: JObject<'static>,
 ) {
-    let result = (|| {
-        let request = SafRequestKind::from_request_code(request_code).ok_or_else(|| {
-            JniBridgeError::Jni(format!("unknown SAF request code {request_code}"))
-        })?;
-        let mut env = env_from_raw(env)?;
-        if result_code == 0 {
-            if let Some(bridge) = facade() {
-                bridge.on_saf_result(request, &[]);
-            }
-            return Ok::<(), JniBridgeError>(());
-        }
-        let array = JObjectArray::from(uris);
-        let values = java_strings(&mut env, &array)
-            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
-        let grant_flags = read_grant_flags(&mut env, flags);
-        if let Some(bridge) = facade() {
-            bridge.on_saf_result(request, &values);
-            // Typed root-registration seam: `gui/android` maps `SafRoot` to
-            // `SafCaps` and calls the SAF backend's register_root/add_root
-            // once that API lands (documented in the delivery report).
-            for (index, uri) in values.iter().enumerate() {
-                let bits = grant_flags.get(index).copied().unwrap_or(0);
-                // URI string and grant bitmask are forwarded unchanged; the
-                // facade performs `try_saf`/`register_root`/`persist_grant`.
-                bridge.on_saf_root(SafRoot {
-                    uri: uri.clone(),
-                    request,
-                    granted_flags: bits,
-                    writable: bits & SAF_GRANT_WRITE != 0,
-                    persistable: bits & SAF_GRANT_READ != 0,
-                    list_tree: request == SafRequestKind::OpenTree,
-                });
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        log_bridge_error("nativeOnSafResult", error);
+    run_guarded("nativeOnSafResult", || {
+        native_on_saf_result_impl(env, request_code, result_code, uris, flags)
+    });
+}
+
+fn native_on_saf_permissions_impl(
+    env: *mut jni::sys::JNIEnv,
+    uris: JObject<'static>,
+) -> Result<(), JniBridgeError> {
+    let mut env = env_from_raw(env)?;
+    let array = JObjectArray::from(uris);
+    let values =
+        java_strings(&mut env, &array).map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+    if let Some(bridge) = facade() {
+        bridge.on_saf_permissions_changed(&values);
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -1018,19 +1080,28 @@ pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafPermissions(
     _class: jclass,
     uris: JObject<'static>,
 ) {
-    let result = (|| {
-        let mut env = env_from_raw(env)?;
-        let array = JObjectArray::from(uris);
-        let values = java_strings(&mut env, &array)
-            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
-        if let Some(bridge) = facade() {
-            bridge.on_saf_permissions_changed(&values);
-        }
-        Ok::<(), JniBridgeError>(())
-    })();
-    if let Err(error) = result {
-        log_bridge_error("nativeOnSafPermissions", error);
+    run_guarded("nativeOnSafPermissions", || {
+        native_on_saf_permissions_impl(env, uris)
+    });
+}
+
+fn native_on_saf_failure_impl(
+    env: *mut jni::sys::JNIEnv,
+    request_code: jint,
+    message: JString<'static>,
+) -> Result<(), JniBridgeError> {
+    // Unknown codes are rejected rather than guessed (SAF-2), exactly as
+    // on the success path: coercing them to `OpenDocument` misattributed
+    // the failure and fed the wrong kind to auto-pick consumption logic.
+    let request = SafRequestKind::from_request_code(request_code)
+        .ok_or_else(|| JniBridgeError::Jni(format!("unknown SAF request code {request_code}")))?;
+    let mut env = env_from_raw(env)?;
+    let text =
+        java_string(&mut env, message).map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+    if let Some(bridge) = facade() {
+        bridge.on_saf_failure(request, &text);
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -1040,20 +1111,9 @@ pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafFailure(
     request_code: jint,
     message: JString<'static>,
 ) {
-    let result = (|| {
-        let request =
-            SafRequestKind::from_request_code(request_code).unwrap_or(SafRequestKind::OpenDocument);
-        let mut env = env_from_raw(env)?;
-        let text = java_string(&mut env, message)
-            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
-        if let Some(bridge) = facade() {
-            bridge.on_saf_failure(request, &text);
-        }
-        Ok::<(), JniBridgeError>(())
-    })();
-    if let Err(error) = result {
-        log_bridge_error("nativeOnSafFailure", error);
-    }
+    run_guarded("nativeOnSafFailure", || {
+        native_on_saf_failure_impl(env, request_code, message)
+    });
 }
 
 /// Last-resort diagnostic. Never logs a URI (docs/m4-security.md SAF-3).

@@ -3,10 +3,12 @@
 
 //! Typed, JNI-free integration seams for the M4 bridge agents.
 //!
-//! ADR-0016 D5 allows exactly three unsafe sites, all of them in
-//! `gui/native/src/android/` and `crates/sovera-vfs/src/saf.rs`. This module
-//! therefore carries **no** JNI types, no raw pointers and no unsafe code: only
-//! opaque ids, owned strings and boxed safe callbacks cross the boundary.
+//! ADR-0016 D5 confines unsafe code to `gui/native/src/android/` (three
+//! narrowly scoped sites: the `JNIEnv` borrow, the Activity promotion
+//! borrow, and the adapter construction) and the single site in
+//! `crates/sovera-vfs/src/saf.rs`. This module therefore carries **no** JNI
+//! types, no raw pointers and no unsafe code: only opaque ids, owned
+//! strings and boxed safe callbacks cross the boundary.
 //!
 //! The shapes here deliberately mirror
 //! `sovera_gui_native::android::contract::{A11yAction, SafRequestKind,
@@ -26,10 +28,10 @@ use std::sync::{Arc, OnceLock};
 
 use accesskit::NodeId;
 use sovera_a11y::{
-    A11yIntent, ALERT_ID, DIALOG_ID, LIST_ID, PREVIEW_ID, ROOT_ID, STATUS_ID, TAB_ID_BASE,
-    node_id_for_row, row_index_from_node_id as a11y_row_index_from_node_id,
+    node_id_for_row, row_index_from_node_id as a11y_row_index_from_node_id, A11yIntent, ALERT_ID,
+    DIALOG_ID, LIST_ID, PREVIEW_ID, ROOT_ID, STATUS_ID, TAB_ID_BASE,
 };
-use sovera_gui::{GuiAction, a11y_intent_for_gui_action};
+use sovera_gui::{a11y_intent_for_gui_action, GuiAction};
 use sovera_vfs::SafCaps;
 
 /// Opaque, safe handle for the Android host `View` supplied by `A11yBridge`.
@@ -117,14 +119,22 @@ pub fn row_index_from_node_id(node_id: u64, row_count: usize) -> Option<usize> {
 /// Validate a canonical intent against the current row count, then delegate the
 /// action choice to the desktop's canonical mapping (ADR-0016 D3).
 ///
-/// Non-row and out-of-range ids return `None` and must be ignored by the
-/// bridge; `GuiApp::handle_action` remains the only mutation path.
+/// Row intents must round-trip through `row_index_from_node_id` (out-of-range
+/// and chrome ids return `None`); `Dismiss` on a tab or on the dialog is the
+/// one non-row case delegated unchanged, so TalkBack users can close a tab
+/// or dismiss a dialog exactly as on desktop. Every other combination
+/// returns `None`; `GuiApp::handle_action` remains the only mutation path.
 pub fn validated_a11y_action(
     intent: A11yIntent,
     row_count: usize,
     label: &str,
 ) -> Option<GuiAction> {
     let node_id = intent_node_id(intent);
+    if let A11yIntent::Dismiss(_) = intent
+        && (node_id == DIALOG_ID || (TAB_ID_BASE..STATUS_ID).contains(&node_id))
+    {
+        return a11y_intent_for_gui_action(intent, label);
+    }
     let index = row_index_from_node_id(node_id, row_count)?;
     let node = node_id_for_row(index + 1);
     let validated = match intent {
@@ -207,17 +217,25 @@ pub fn is_tree_uri(uri: &str) -> bool {
 /// Capability envelope for grants restored from persisted permissions.
 ///
 /// The retained set comes from `ContentResolver.getPersistedUriPermissions`
-/// (Java `SafBridge.reconcilePermissions`), so every retained URI is by
-/// definition persisted (`persist`). Tree URIs add `list_tree` — without it
-/// `SafBackend::read_dir` refuses to list a restored tree at all. Write is
-/// never claimed from a restore (`false` added): capability only ever grows
-/// from live, flag-bearing deliveries, and the Java side re-checks the live
-/// grant on every operation regardless. `current` is preserved via
-/// [`merge_saf_caps`], so an empty retained set changes nothing.
-pub fn restored_caps(current: SafCaps, retained: &BTreeSet<String>) -> SafCaps {
-    let persist = !retained.is_empty();
+/// (Java `SafBridge.reconcilePermissions`) and is authoritative: every
+/// retained URI is by definition persisted (`persist`), tree URIs add
+/// `list_tree` (without it `SafBackend::read_dir` refuses a restored tree),
+/// and write is **never** claimed from a restore — persisted grants carry
+/// no write flag, so only a live flag-bearing delivery may set it.
+///
+/// The envelope is rebuilt from the retained set alone; `current` is
+/// intentionally *not* merged in. Merging would let the envelope only grow,
+/// so after a write-capable root was revoked while a read-only root
+/// remained, `caps.write` stayed true session-wide and the backend claimed
+/// write for roots never granted it. The `current` parameter is retained
+/// for call-site compatibility and ignored; an empty retained set is
+/// `SafCaps::none()`.
+pub fn restored_caps(_current: SafCaps, retained: &BTreeSet<String>) -> SafCaps {
+    if retained.is_empty() {
+        return SafCaps::none();
+    }
     let list_tree = retained.iter().any(|uri| is_tree_uri(uri));
-    merge_saf_caps(current, SafCaps::new(false, persist, list_tree))
+    SafCaps::new(false, true, list_tree)
 }
 
 /// SAF host seam, implemented by the Java `SafBridge` plus a Rust facade.
@@ -435,7 +453,19 @@ mod tests {
             Some(GuiAction::ToggleMark(_))
         ));
 
-        // Out-of-range rows and non-row/unknown ids are ignored for every verb.
+        // Dismiss is the one non-row verb delegated to the desktop mapping:
+        // tabs close and the dialog dismisses, as on desktop.
+        assert!(matches!(
+            map_a11y_intent(A11yActionWire::Dismiss(TAB_ID_BASE), row_count, "x"),
+            Some(GuiAction::CloseTab)
+        ));
+        assert!(matches!(
+            map_a11y_intent(A11yActionWire::Dismiss(DIALOG_ID), row_count, "x"),
+            Some(GuiAction::Help)
+        ));
+
+        // Out-of-range rows and the remaining non-row/unknown ids are
+        // ignored for every verb (Dismiss included).
         let ignored = [
             node_id_for_row(row_count + 1).0,
             ROOT_ID,
@@ -455,6 +485,13 @@ mod tests {
                 A11yActionWire::Select(id),
                 A11yActionWire::Dismiss(id),
             ] {
+                // Tab-range and dialog dismissals are delegated (asserted
+                // above); everything else must be ignored.
+                let delegated_dismiss = matches!(action, A11yActionWire::Dismiss(_))
+                    && (id == DIALOG_ID || (TAB_ID_BASE..STATUS_ID).contains(&id));
+                if delegated_dismiss {
+                    continue;
+                }
                 assert!(
                     map_a11y_intent(action, row_count, "x").is_none(),
                     "id {id} must be ignored"
@@ -487,13 +524,18 @@ mod tests {
         assert!(is_tree_uri(&tree));
         assert!(!is_tree_uri(&document));
 
-        // Empty retained set: nothing gained, nothing lost.
+        // Empty retained set: the authoritative envelope is empty, even if
+        // a live delivery previously claimed write (revocation shrinks the
+        // envelope instead of letting it only grow).
         assert_eq!(
             restored_caps(SafCaps::none(), &BTreeSet::new()),
             SafCaps::none()
         );
         let writable = saf_caps_from_flags(true, false, false);
-        assert_eq!(restored_caps(writable, &BTreeSet::new()), writable);
+        assert_eq!(
+            restored_caps(writable, &BTreeSet::new()),
+            SafCaps::none()
+        );
 
         // A restored tree is persisted and listable, but never writable.
         let restored = restored_caps(SafCaps::none(), &BTreeSet::from([tree.clone()]));
@@ -507,9 +549,10 @@ mod tests {
         assert!(!restored.list_tree);
         assert!(!restored.write);
 
-        // Existing capabilities survive a restore merge.
-        let merged = restored_caps(writable, &BTreeSet::from([tree]));
-        assert!(merged.write && merged.persist && merged.list_tree);
+        // A previously live write claim does not survive a restore: the
+        // envelope is rebuilt from the retained set only.
+        let restored = restored_caps(writable, &BTreeSet::from([tree]));
+        assert!(!restored.write && restored.persist && restored.list_tree);
     }
 
     #[test]
