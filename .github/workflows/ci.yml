@@ -884,8 +884,17 @@ jobs:
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release --lib -p sovera-gui-android --locked
 
       # ADR-0016 D6 canonical command. PRs build unsigned debug APKs by owner
-      # decision; pushes use assembleRelease and remain unsigned unless all
-      # five signing secrets are configured (never printed, no set -x).
+      # decision; pushes use assembleRelease. This assemble step never
+      # receives ANDROID_KEYSTORE_FILE/BASE64 (the decode step below runs
+      # afterwards, for the collect step), so signing inputs are absent here
+      # by construction. android/app/build.gradle.kts now fails closed on
+      # release assembly without signing inputs, hence the explicit
+      # -PsoveraAllowUnsignedRelease=true opt-in for this CI push assembly
+      # only: it yields unsigned APKs that the later collect step signs when
+      # secrets are configured (otherwise prepare-only). That escape is
+      # never used on the release publish path in release.yml, where the
+      # keystore is decoded before assembly. Secret values are never
+      # printed and no set -x is enabled.
       - name: Assemble APKs (unsigned debug on PRs)
         # Signing material is step-scoped only; it is never written to GITHUB_ENV.
         env:
@@ -896,7 +905,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             cd android && ./gradlew assembleDebug
           else
-            cd android && ./gradlew assembleRelease
+            cd android && ./gradlew assembleRelease -PsoveraAllowUnsignedRelease=true
           fi
 
       - name: Detect signing secret availability
