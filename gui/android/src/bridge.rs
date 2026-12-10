@@ -247,6 +247,11 @@ pub(crate) fn install(
                     eprintln!(
                         "sovera-gui-android: cannot set default root '{default_root}': {error}; keeping /"
                     );
+                } else {
+                    // set_root reports "Root: <path>"; the canonical idle
+                    // status the a11y tree and smoke-CI expect is "Ready".
+                    // Listing errors overwrite this via mobile::refresh.
+                    app.set_status("Ready");
                 }
             }
             Err(_) => {
