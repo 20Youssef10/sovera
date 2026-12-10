@@ -476,7 +476,9 @@ jobs:
           }
           & $makensisPath "-DSTAGING_DIR=$staging" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
           New-Item -ItemType Directory -Force installer-out | Out-Null
-          Move-Item -Force Sovera-Setup.exe installer-out/
+          $setupExe = @("packaging/windows/Sovera-Setup.exe", "Sovera-Setup.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $setupExe) { throw "Sovera-Setup.exe not found where makensis wrote it (packaging/windows/ or repo root)" }
+          Move-Item -Force $setupExe installer-out/
           Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  Sovera-Setup.exe" } |
             Set-Content -Encoding ascii installer-out/Sovera-Setup.exe.sha256
