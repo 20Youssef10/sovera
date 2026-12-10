@@ -13,10 +13,11 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.os.Process;
 import android.provider.DocumentsContract;
+import android.util.Log;
 
 import androidx.activity.result.ActivityResultRegistry;
 import androidx.core.app.ActivityOptionsCompat;
@@ -42,6 +43,17 @@ import java.util.List;
  * tokens; this class never turns one into a filesystem path and never logs a
  * URI. Pickers use the Activity Result API driven by a headless Fragment, so
  * no Java Activity subclass is needed alongside NativeActivity (ADR-0016 D2).
+ *
+ * <p>Process death (WS8 HIGH-4): the picker is foreground system UI while
+ * this process is backgrounded and may be killed. The framework
+ * FragmentManager restores {@link ResultFragment} by class name after
+ * process death, but every static field here is lost. Two defences keep a
+ * result from being silently dropped in that window: a restored fragment
+ * rebinds to the fresh registry in {@code onAttach} (and {@link #init}
+ * reuses the restored fragment instead of adding a duplicate), and if no
+ * registry exists yet the fragment stashes the result in its saved state
+ * for {@link #init} to flush. Without a registry the fragment delivers
+ * directly instead of dispatching into the void.
  *
  * <p>Requires {@code androidx.activity:activity} and
  * {@code androidx.lifecycle:lifecycle-runtime} on the Gradle classpath; the
@@ -88,14 +100,16 @@ public final class SafBridge {
             COL_DOCUMENT_ID, COL_DISPLAY_NAME, COL_MIME_TYPE, COL_SIZE, COL_LAST_MODIFIED, COL_FLAGS
     };
 
-    private static Activity activity;
-    private static Registry registry;
+    // Volatile: written on the native/init thread and read on the UI
+    // thread (posted launchers, restored-fragment rebinds) and vice versa.
+    private static volatile Activity activity;
+    private static volatile Registry registry;
     private static LifecycleOwner lifecycle;
-    private static ActivityResultLauncher<String[]> openLauncher;
-    private static ActivityResultLauncher<Uri> treeLauncher;
-    private static ActivityResultLauncher<String> createLauncher;
-    private static ResultFragment resultFragment;
-    private static boolean initialised;
+    private static volatile ActivityResultLauncher<String[]> openLauncher;
+    private static volatile ActivityResultLauncher<Uri> treeLauncher;
+    private static volatile ActivityResultLauncher<String> createLauncher;
+    private static volatile ResultFragment resultFragment;
+    private static volatile boolean initialised;
 
     private SafBridge() {
     }
@@ -104,15 +118,29 @@ public final class SafBridge {
     // Activity Result setup and picker entry points
     // -----------------------------------------------------------------
 
-    /** Registers the three SAF contracts against the NativeActivity. */
+    /**
+     * Registers the three SAF contracts against the NativeActivity.
+     *
+     * <p>Re-attaching to a <em>different</em> Activity instance rebinds
+     * (dispose-then-init) instead of silently keeping the stale instance
+     * (WS8 MEDIUM-6): the one-shot guard is keyed on Activity identity, not
+     * on a bare boolean that survives Activity replacement.
+     */
     public static synchronized void init(Activity host) {
-        if (host == null || initialised) {
+        if (host == null) {
             return;
+        }
+        if (initialised && activity == host) {
+            return;
+        }
+        if (initialised) {
+            // Stale Activity left over from an undisposed lifetime.
+            dispose();
         }
         activity = host;
         lifecycle = new BridgeLifecycleOwner();
-        resultFragment = new ResultFragment();
         registry = new Registry(host);
+        resultFragment = new ResultFragment();
         resultFragment.bind(registry);
         // init() runs on the android-activity native thread while the main
         // thread is blocked in NativeActivity.onResumeNative waiting for
@@ -135,18 +163,45 @@ public final class SafBridge {
                     new ActivityResultContracts.CreateDocument("*/*"),
                     owner, uri -> deliver(REQ_CREATE_DOCUMENT, uri));
             ((BridgeLifecycleOwner) owner).markResumed();
-            host.getFragmentManager().beginTransaction()
-                    .add(fragment, FRAGMENT_TAG).commitAllowingStateLoss();
+            // After process death the FragmentManager restores the result
+            // fragment under FRAGMENT_TAG; reuse and rebind that instance
+            // rather than adding a second same-tag fragment (WS8
+            // HIGH-4/MEDIUM-7), then flush anything it stashed while this
+            // bridge did not exist yet.
+            ResultFragment active = fragment;
+            android.app.Fragment restored = host.getFragmentManager()
+                    .findFragmentByTag(FRAGMENT_TAG);
+            if (restored instanceof ResultFragment restoredFragment) {
+                active = restoredFragment;
+                active.bind(reg);
+                reg.bind(active);
+                resultFragment = active;
+            } else {
+                reg.bind(active);
+                host.getFragmentManager().beginTransaction()
+                        .add(active, FRAGMENT_TAG).commitAllowingStateLoss();
+            }
+            active.flushPending();
         });
         initialised = true;
         reconcilePermissions();
     }
 
-    /** Releases the Fragment and the registry; safe to call more than once. */
+    /**
+     * Releases the Fragment and the registry; safe to call more than once.
+     *
+     * <p>The fragment is actually removed from the FragmentManager (posted
+     * to the UI thread) instead of merely dereferenced while the posted
+     * detach raced a re-init that added a second same-tag fragment
+     * (WS8 MEDIUM-7). Failures here must never escape: dispose runs on the
+     * Rust detach path, where a throw would skip the native detach.
+     */
     public static synchronized void dispose() {
         if (lifecycle instanceof BridgeLifecycleOwner owner) {
             owner.destroy();
         }
+        final Activity host = activity;
+        final ResultFragment fragment = resultFragment;
         openLauncher = null;
         treeLauncher = null;
         createLauncher = null;
@@ -155,20 +210,101 @@ public final class SafBridge {
         resultFragment = null;
         activity = null;
         initialised = false;
-    }
-
-    /** Starts ACTION_OPEN_DOCUMENT. */
-    public static void requestOpen(String[] mimeTypes) {
-        if (openLauncher != null) {
-            openLauncher.launch(mimeTypes == null ? new String[]{"*/*"} : mimeTypes);
+        if (host != null && fragment != null) {
+            host.runOnUiThread(() -> {
+                try {
+                    if (fragment.isAdded()) {
+                        host.getFragmentManager().beginTransaction()
+                                .remove(fragment).commitAllowingStateLoss();
+                    }
+                } catch (RuntimeException ignored) {
+                    // Best-effort detach; a stale fragment is dropped by
+                    // the next init's find-by-tag/reuse path.
+                }
+            });
         }
     }
 
-    /** Starts ACTION_OPEN_DOCUMENT_TREE. */
-    public static void requestTree(Uri initialUri) {
-        if (treeLauncher != null) {
-            treeLauncher.launch(initialUri);
+    /** Current registry for a restored fragment's rebind, or {@code null}. */
+    static ActivityResultRegistry currentRegistry() {
+        return registry;
+    }
+
+    /**
+     * Delivers a picker result recovered by a restored fragment.
+     *
+     * @return {@code false} when no Activity is bound yet, meaning the
+     *         caller must stash the result for the next {@link #init} to
+     *         flush; {@code true} once a delivery was made (including a
+     *         cancellation delivery)
+     */
+    static boolean deliverRestored(int requestCode, int resultCode, Uri uri) {
+        if (activity == null) {
+            return false;
         }
+        if (resultCode != Activity.RESULT_OK) {
+            nativeOnSafResult(requestCode, Activity.RESULT_CANCELED,
+                    new String[0], new int[0]);
+        } else {
+            deliver(requestCode, uri);
+        }
+        return true;
+    }
+
+    /**
+     * Posts {@code task} to the Activity's UI thread when called off it,
+     * or runs it inline on the main thread (WS8 MEDIUM-1: every picker
+     * entry point shares this one helper instead of posting inconsistently
+     * or launching on the caller's thread).
+     *
+     * @return {@code false} when no Activity is bound, so callers can
+     *         surface "not initialised yet — retry" instead of silently
+     *         doing nothing
+     */
+    private static boolean postToUi(Runnable task) {
+        Activity host = activity;
+        if (host == null) {
+            return false;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            host.runOnUiThread(task);
+        }
+        return true;
+    }
+
+    /**
+     * Starts ACTION_OPEN_DOCUMENT.
+     *
+     * @return {@code true} when the launch was performed or posted to the
+     *         UI thread; {@code false} while no Activity/launcher is
+     *         registered yet, so the caller can retry instead of believing
+     *         a picker is showing (WS8 MEDIUM-1: launches are main-thread
+     *         confined and never silently dropped)
+     */
+    public static boolean requestOpen(String[] mimeTypes) {
+        final String[] types = mimeTypes == null ? new String[]{"*/*"} : mimeTypes;
+        return postToUi(() -> {
+            ActivityResultLauncher<String[]> launcher = openLauncher;
+            if (launcher != null) {
+                launcher.launch(types);
+            }
+        });
+    }
+
+    /**
+     * Starts ACTION_OPEN_DOCUMENT_TREE at an initial location.
+     *
+     * @return as {@link #requestOpen(String[])}
+     */
+    public static boolean requestTree(Uri initialUri) {
+        return postToUi(() -> {
+            ActivityResultLauncher<Uri> launcher = treeLauncher;
+            if (launcher != null) {
+                launcher.launch(initialUri);
+            }
+        });
     }
 
     /**
@@ -185,37 +321,54 @@ public final class SafBridge {
      * native thread, but launching goes through the result Fragment
      * ({@code fragment.startActivityForResult} in {@code Registry.onLaunch}),
      * whose state is main-thread confined — the same reason {@link #init}
-     * posts its registrations via {@code runOnUiThread}. Off-main calls are
-     * therefore posted to the Activity's UI thread. No
+     * posts its registrations via {@code runOnUiThread}. All four picker
+     * entry points share the single {@code postToUi} helper (WS8 MEDIUM-1);
+     * this overload keeps its pre-existing {@code ()Z} JNI signature
+     * because {@code gui/native} calls exactly that. No
      * {@code FLAG_ACTIVITY_NEW_TASK} is needed: the launch uses the host
      * Activity/Fragment context, not an application context.
      */
     public static boolean requestTree() {
-        if (treeLauncher == null || activity == null) {
+        if (treeLauncher == null) {
             return false;
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            treeLauncher.launch(null);
-        } else {
-            activity.runOnUiThread(() -> {
-                if (treeLauncher != null) {
-                    treeLauncher.launch(null);
-                }
-            });
-        }
-        return true;
+        return postToUi(() -> {
+            ActivityResultLauncher<Uri> launcher = treeLauncher;
+            if (launcher != null) {
+                launcher.launch(null);
+            }
+        });
     }
 
-    /** Starts ACTION_CREATE_DOCUMENT. */
-    public static void requestCreate(String defaultName) {
-        if (createLauncher != null) {
-            createLauncher.launch(defaultName == null ? "document" : defaultName);
-        }
+    /**
+     * Starts ACTION_CREATE_DOCUMENT.
+     *
+     * @return as {@link #requestOpen(String[])}
+     */
+    public static boolean requestCreate(String defaultName) {
+        final String name = defaultName == null ? "document" : defaultName;
+        return postToUi(() -> {
+            ActivityResultLauncher<String> launcher = createLauncher;
+            if (launcher != null) {
+                launcher.launch(name);
+            }
+        });
     }
 
     /**
      * SAF-8: reports currently persisted grants to Rust so revoked roots can
      * be dropped. Call on resume from the Android shell.
+     *
+     * <p>Known gap (WS8 MEDIUM-2): each {@link UriPermission} also carries
+     * read/write bits ({@code isReadPermission()}/{@code isWritePermission()}),
+     * but the {@code nativeOnSafPermissions(String[])} JNI signature has
+     * nowhere to put them, so restored roots currently come back without
+     * their write capability at the Rust layer. Wiring the bits end-to-end
+     * needs an {@code int[]} parameter in {@code gui/native}'s
+     * {@code Java_..._nativeOnSafPermissions} export — a JNI signature
+     * change outside this file's ownership. Until that lands, the live
+     * per-operation grant checks below remain authoritative for access,
+     * and capabilities must not be trusted from a restore alone.
      */
     public static void reconcilePermissions() {
         if (activity == null) {
@@ -252,24 +405,114 @@ public final class SafBridge {
         try {
             activity.getContentResolver().takePersistableUriPermission(uri, flags);
         } catch (SecurityException denied) {
+            // WS8 MEDIUM-4: never mask a refused persist as RESULT_OK. The
+            // live grant would die with this Activity while Rust believed
+            // it held a persisted root; report the failure and cancel so
+            // the caller retries or falls back honestly. (Whether every
+            // contract's grant is persistable on every provider is a
+            // device-verification item; the masking was wrong regardless.)
             nativeOnSafFailure(requestCode, "persistable grant refused");
+            nativeOnSafResult(requestCode, Activity.RESULT_CANCELED,
+                    new String[0], new int[0]);
+            return;
         }
         nativeOnSafResult(requestCode, Activity.RESULT_OK,
                 new String[]{uri.toString()}, new int[]{flags});
     }
 
-    /** Headless result sink: NativeActivity has no overridable onActivityResult. */
+    /**
+     * Headless result sink: NativeActivity has no overridable
+     * onActivityResult.
+     *
+     * <p>Process-death contract (WS8 HIGH-4): the FragmentManager restores
+     * this fragment by class name after the process was killed behind the
+     * system picker. A restored instance starts with {@code owner == null}
+     * (statics do not survive), which previously dropped the result
+     * silently. Now it rebinds in {@link #onAttach} when a fresh registry
+     * exists, and otherwise hands the result to
+     * {@link SafBridge#deliverRestored} — stashing it in saved state when
+     * even the Activity bridge is not back yet, for {@link #init} to flush
+     * via {@link #flushPending()}.
+     */
     public static final class ResultFragment extends Fragment {
+        private static final String STATE_PENDING_REQUEST = "sovera_saf_pending_request";
+        private static final String STATE_PENDING_RESULT = "sovera_saf_pending_result";
+        private static final String STATE_PENDING_URI = "sovera_saf_pending_uri";
+
         private ActivityResultRegistry owner;
+        private int pendingRequest = -1;
+        private int pendingResult = Activity.RESULT_CANCELED;
+        private String pendingUri;
 
         void bind(ActivityResultRegistry registry) {
             this.owner = registry;
         }
 
         @Override
+        public void onAttach(Activity activity) {
+            super.onAttach(activity);
+            if (owner == null) {
+                ActivityResultRegistry current = SafBridge.currentRegistry();
+                if (current != null) {
+                    bind(current);
+                }
+            }
+        }
+
+        @Override
+        public void onCreate(Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            if (savedInstanceState != null) {
+                pendingRequest = savedInstanceState.getInt(STATE_PENDING_REQUEST, -1);
+                pendingResult = savedInstanceState.getInt(
+                        STATE_PENDING_RESULT, Activity.RESULT_CANCELED);
+                pendingUri = savedInstanceState.getString(STATE_PENDING_URI);
+            }
+        }
+
+        @Override
+        public void onSaveInstanceState(Bundle outState) {
+            super.onSaveInstanceState(outState);
+            if (pendingRequest != -1) {
+                outState.putInt(STATE_PENDING_REQUEST, pendingRequest);
+                outState.putInt(STATE_PENDING_RESULT, pendingResult);
+                outState.putString(STATE_PENDING_URI, pendingUri);
+            }
+        }
+
+        /**
+         * Delivers a result stashed before {@link SafBridge#init} ran.
+         *
+         * @return {@code true} when nothing remains stashed afterwards
+         */
+        boolean flushPending() {
+            if (pendingRequest == -1) {
+                return true;
+            }
+            Uri uri = pendingUri == null ? null : Uri.parse(pendingUri);
+            if (!SafBridge.deliverRestored(pendingRequest, pendingResult, uri)) {
+                return false;
+            }
+            pendingRequest = -1;
+            pendingUri = null;
+            pendingResult = Activity.RESULT_CANCELED;
+            return true;
+        }
+
+        @Override
         public void onActivityResult(int requestCode, int resultCode, Intent data) {
             if (owner != null) {
                 owner.dispatchResult(requestCode, resultCode, data);
+                return;
+            }
+            // Restored after process death with no bound registry: deliver
+            // (or stash) directly instead of dropping the user's pick.
+            Uri uri = data == null ? null : data.getData();
+            if (!SafBridge.deliverRestored(requestCode, resultCode, uri)) {
+                pendingRequest = requestCode;
+                pendingResult = resultCode;
+                pendingUri = uri == null ? null : uri.toString();
+                Log.w("SoveraSaf", "picker result stashed until bridge init");
             }
         }
     }
@@ -285,16 +528,29 @@ public final class SafBridge {
         }
 
         void markResumed() {
-            registry.setCurrentState(Lifecycle.State.RESUMED);
+            if (registry.getCurrentState() != Lifecycle.State.RESUMED) {
+                registry.setCurrentState(Lifecycle.State.RESUMED);
+            }
         }
 
+        /**
+         * Destroys the lifecycle on the main thread, from any caller
+         * thread (WS8 MEDIUM-7): {@code dispose()} reaches here from the
+         * native thread via {@code SoveraBridge.dispose()}, and
+         * {@code LifecycleRegistry} enforces main-thread access — the old
+         * {@code activity == null} branch called {@code setCurrentState}
+         * directly and was a crash path, not a fallback.
+         */
         void destroy() {
-            Activity host = activity;
-            if (host != null) {
-                host.runOnUiThread(() ->
-                        registry.setCurrentState(Lifecycle.State.DESTROYED));
+            Runnable destroy = () -> {
+                if (registry.getCurrentState() != Lifecycle.State.DESTROYED) {
+                    registry.setCurrentState(Lifecycle.State.DESTROYED);
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                destroy.run();
             } else {
-                registry.setCurrentState(Lifecycle.State.DESTROYED);
+                new Handler(Looper.getMainLooper()).post(destroy);
             }
         }
 
@@ -319,6 +575,11 @@ public final class SafBridge {
         @Override
         public <I, O> void onLaunch(int requestCode, ActivityResultContract<I, O> contract,
                                     I input, ActivityOptionsCompat options) {
+            // WS8 LOW-9: a launch racing dispose/re-init must surface the
+            // typed bridge failure, not a NullPointerException.
+            if (fragment == null) {
+                throw failure(ERR_IO, "SAF result fragment is not bound");
+            }
             Intent intent = contract.createIntent(host, input);
             Bundle extras = options == null ? null : options.toBundle();
             fragment.startActivityForResult(intent, requestCode, extras);
@@ -341,12 +602,16 @@ public final class SafBridge {
     // Java -> Rust callbacks
     // -----------------------------------------------------------------
 
-    public static native void nativeOnSafResult(int requestCode, int resultCode,
-                                                String[] uris, int[] grantedFlags);
+    // Package-private (WS8 LOW-10): JNI resolution is by mangled name in
+    // the native library, so visibility changes nothing for the Rust
+    // exports, but arbitrary in-process Java should not be able to forge
+    // picker results or permission reports.
+    static native void nativeOnSafResult(int requestCode, int resultCode,
+                                         String[] uris, int[] grantedFlags);
 
-    public static native void nativeOnSafPermissions(String[] uris);
+    static native void nativeOnSafPermissions(String[] uris);
 
-    public static native void nativeOnSafFailure(int requestCode, String message);
+    static native void nativeOnSafFailure(int requestCode, String message);
 
     // -----------------------------------------------------------------
     // Rust -> Java: exact SafJni surface
@@ -366,19 +631,35 @@ public final class SafBridge {
                 : Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             ContentResolver resolver = activity.getContentResolver();
-            ParcelFileDescriptor pfd;
             if ((flags(uri) & FLAG_VIRTUAL_DOCUMENT) != 0) {
                 // Virtual documents have no stable backing file; use the typed
-                // stream instead of openFileDescriptor (SAF-7).
+                // stream instead of openFileDescriptor (SAF-7). Note the Rust
+                // backend rejects virtual documents before calling open, so
+                // this path is a belt-and-braces fallback for direct callers;
+                // the layer disagreement is deliberate and documented here
+                // rather than silently diverged (WS8 LOW-6).
                 AssetFileDescriptor afd =
                         resolver.openTypedAssetFileDescriptor(uri, "*/*", null);
                 if (afd == null) {
                     throw failure(ERR_NOT_FOUND, "virtual document is unavailable");
                 }
-                pfd = afd.getParcelFileDescriptor();
-            } else {
-                pfd = resolver.openFileDescriptor(uri, mode);
+                ParcelFileDescriptor pfd = afd.getParcelFileDescriptor();
+                if (pfd == null) {
+                    afd.close();
+                    throw failure(ERR_NOT_FOUND, "provider returned no descriptor");
+                }
+                int fd = pfd.detachFd();
+                // Close the AFD wrapper (WS8 LOW-6 leak): detachFd()
+                // transferred sole ownership of the descriptor itself to
+                // Rust, so closing the now-detached wrapper cannot close
+                // Rust's fd. Without this the wrapper leaked until GC.
+                afd.close();
+                if (fd < 0) {
+                    throw failure(ERR_IO, "provider returned an invalid descriptor");
+                }
+                return fd;
             }
+            ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, mode);
             if (pfd == null) {
                 throw failure(ERR_NOT_FOUND, "provider returned no descriptor");
             }
@@ -435,8 +716,14 @@ public final class SafBridge {
                 out.add(kindOf(rowFlags, mime));
                 out.add(Long.toString((rowFlags & FLAG_VIRTUAL_DOCUMENT) != 0
                         ? 0L : (sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L)));
+                // WS8 MEDIUM-3: COLUMN_LAST_MODIFIED is milliseconds since
+                // the epoch, but the Rust wire contract (and
+                // `Entry.modified`) is Unix SECONDS. Convert here, at the
+                // Java boundary, so the JNI adapter passes values through
+                // unchanged and `Compare` policies comparing SAF rows
+                // against local-backend rows judge the same epoch unit.
                 out.add(modifiedCol >= 0 && !cursor.isNull(modifiedCol)
-                        ? Long.toString(cursor.getLong(modifiedCol)) : "");
+                        ? Long.toString(cursor.getLong(modifiedCol) / 1000L) : "");
                 out.add(((rowFlags & FLAG_SUPPORTS_WRITE) != 0) ? "1" : "0");
                 out.add(((rowFlags & FLAG_SUPPORTS_DELETE) != 0) ? "1" : "0");
             }
@@ -468,10 +755,33 @@ public final class SafBridge {
         }
     }
 
+    /**
+     * Hands a persisted grant back to the system (WS8 MEDIUM-4).
+     *
+     * <p>Persisted grants are a finite per-app budget; revoking a root
+     * without releasing its grant leaks budget until the system starts
+     * refusing new takes. This is the Java half of
+     * {@code SafJni::release}: it exists now so the Rust side
+     * ({@code SafBackend::unregister_root}) has a complete path, but the
+     * JNI adapter in {@code gui/native} must route calls to it (default
+     * trait impl reports Unsupported until then).
+     */
+    public static void release(String uriString) {
+        Uri uri = parse(uriString);
+        try {
+            activity.getContentResolver().releasePersistableUriPermission(uri);
+        } catch (SecurityException denied) {
+            throw failure(ERR_PERMISSION_DENIED, "grant cannot be released");
+        }
+    }
+
     /** Permanently deletes a document. SAF has no recycle bin (ADR-0016 D4). */
     public static void delete(String uriString) {
         Uri uri = parse(uriString);
-        requirePermission(uri);
+        // WS8 MEDIUM-5: mutations require WRITE only — a write-only grant
+        // (legitimate for ACTION_CREATE_DOCUMENT results) must not fail
+        // every mutation for lacking READ.
+        requirePermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try {
             if (!DocumentsContract.deleteDocument(activity.getContentResolver(), uri)) {
                 throw failure(ERR_IO, "provider refused delete");
@@ -486,7 +796,7 @@ public final class SafBridge {
     /** Creates a document or directory; returns the new document URI. */
     public static String create(String parentString, String name, String kind) {
         Uri parent = parse(parentString);
-        requirePermission(parent);
+        requirePermission(parent, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         String mime = KIND_DIR.equals(kind) ? DocumentsContract.Document.MIME_TYPE_DIR : "*/*";
         if (KIND_VIRTUAL.equals(kind)) {
             throw failure(ERR_UNSUPPORTED, "virtual documents cannot be created");
@@ -512,7 +822,7 @@ public final class SafBridge {
     /** Renames a document and returns its (possibly updated) URI. */
     public static String rename(String uriString, String name) {
         Uri uri = parse(uriString);
-        requirePermission(uri);
+        requirePermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try {
             Uri renamed = DocumentsContract.renameDocument(activity.getContentResolver(), uri, name);
             if (renamed == null) {
@@ -530,15 +840,18 @@ public final class SafBridge {
     public static String copy(String sourceString, String parentString, String name) {
         Uri source = parse(sourceString);
         Uri parent = parse(parentString);
-        requirePermission(source);
-        requirePermission(parent);
+        // WS8 MEDIUM-5: the source needs READ, the destination parent
+        // needs WRITE — never the READ|WRITE bundle on either side.
+        requirePermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        requirePermission(parent, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        Uri target = null;
         try {
             String parentId = DocumentsContract.isTreeUri(parent)
                     ? DocumentsContract.getTreeDocumentId(parent)
                     : DocumentsContract.getDocumentId(parent);
             Uri document = DocumentsContract.buildDocumentUriUsingTree(parent, parentId);
             ContentResolver resolver = activity.getContentResolver();
-            Uri target = DocumentsContract.createDocument(resolver, document, "*/*", name);
+            target = DocumentsContract.createDocument(resolver, document, "*/*", name);
             if (target == null) {
                 throw failure(ERR_IO, "provider refused copy target");
             }
@@ -556,8 +869,12 @@ public final class SafBridge {
             }
             return target.toString();
         } catch (SecurityException denied) {
+            deletePartialCopy(target);
             throw failure(ERR_PERMISSION_DENIED, "grant expired during copy");
         } catch (IOException error) {
+            // WS8 MEDIUM-9: a stream failure mid-copy must not leave a
+            // partial target document behind at the requested name.
+            deletePartialCopy(target);
             throw failure(ERR_IO, "copy stream failed");
         }
     }
@@ -577,28 +894,84 @@ public final class SafBridge {
         return uri;
     }
 
+    /** Best-effort removal of a partially copied target (WS8 MEDIUM-9). */
+    private static void deletePartialCopy(Uri target) {
+        if (target == null || activity == null) {
+            return;
+        }
+        try {
+            DocumentsContract.deleteDocument(activity.getContentResolver(), target);
+        } catch (Exception ignored) {
+            // Cleanup is best-effort (deleteDocument throws IOException);
+            // the original copy failure is what matters.
+        }
+    }
+
+    /**
+     * The tree-grant ancestor of a document URI, when one can be built.
+     *
+     * <p>Persisted grants live on tree URIs while operations address
+     * document URIs built from them (WS8 MEDIUM-5 sub-risk). The root
+     * document id is the first {@code /}-separated segment of the target
+     * document id (providers encode the separator as {@code /} or
+     * {@code %2F} in raw URIs, but {@code getDocumentId} returns the
+     * decoded form). Returns {@code null} when no ancestor can be derived;
+     * callers then rely on the direct check alone.
+     */
+    private static Uri treeAncestor(Uri uri) {
+        try {
+            String documentId = DocumentsContract.isTreeUri(uri)
+                    ? DocumentsContract.getTreeDocumentId(uri)
+                    : DocumentsContract.getDocumentId(uri);
+            if (documentId == null || documentId.isEmpty()) {
+                return null;
+            }
+            String rootId = documentId.split("/", 2)[0];
+            if (rootId.isEmpty()) {
+                return null;
+            }
+            return DocumentsContract.buildTreeDocumentUri(uri.getAuthority(), rootId);
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
     /**
      * SAF-1/SAF-6: re-check the exact grant on every operation. READ and
      * WRITE are checked separately so a read-only grant still works.
+     *
+     * <p>WS8 LOW-9: a null Activity (pre-init/post-dispose) yields no
+     * flags, so {@link #requirePermission} raises the typed
+     * PERMISSION_DENIED failure instead of a NullPointerException escaping
+     * the bridge's error envelope.
      */
     private static int grantedFlags(Uri uri) {
+        Activity host = activity;
+        if (host == null) {
+            return 0;
+        }
         int pid = Process.myPid();
         int uid = Process.myUid();
+        Uri ancestor = treeAncestor(uri);
         int flags = 0;
-        if (activity.checkUriPermission(uri, pid, uid,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+        if (hasPermission(host, uri, ancestor, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
             flags |= Intent.FLAG_GRANT_READ_URI_PERMISSION;
         }
-        if (activity.checkUriPermission(uri, pid, uid,
-                Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+        if (hasPermission(host, uri, ancestor, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) {
             flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         }
         return flags;
     }
 
-    private static void requirePermission(Uri uri) {
-        requirePermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+    private static boolean hasPermission(Activity host, Uri uri, Uri ancestor, int mode) {
+        if (host.checkUriPermission(uri, mode) == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        // Modern checkUriPermission(Uri, int) honours tree-grant coverage
+        // on most providers, but explicitly probing the tree ancestor
+        // covers providers that only report the grant at the tree URI.
+        return ancestor != null && !ancestor.equals(uri)
+                && host.checkUriPermission(ancestor, mode) == PackageManager.PERMISSION_GRANTED;
     }
 
     private static void requirePermission(Uri uri, int required) {
@@ -609,6 +982,9 @@ public final class SafBridge {
     }
 
     private static int flags(Uri uri) {
+        if (activity == null) {
+            return 0;
+        }
         try (Cursor cursor = activity.getContentResolver()
                 .query(uri, new String[]{COL_FLAGS}, null, null, null)) {
             if (cursor != null && cursor.moveToNext()) {

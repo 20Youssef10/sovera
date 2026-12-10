@@ -18,6 +18,13 @@
 //! splits off that trail and resolves each display name with [`SafJni::list`],
 //! so the JNI facade only ever receives real `content://` URI strings.
 //!
+//! Display names are presentation data, not identity: a provider may return
+//! sibling documents with the same display name (WS8 HIGH-5). Resolution
+//! therefore refuses ambiguous matches instead of guessing the first row, and
+//! every later step of an operation uses the resolved document URI (the
+//! stable identity), never the name again. Carrying document ids in the path
+//! encoding itself is a `path.rs` change, deliberately out of scope here.
+//!
 //! # Root scoping
 //!
 //! [`SafBackend`] keeps an allow-list of persistable roots. Only the explicit
@@ -38,10 +45,10 @@
 //! |---|---|---|
 //! | [`SafJni::open`] | `static int open(String uri, String mode)` | `ContentResolver.openFileDescriptor(uri, mode)` where `mode` is `"r"` or `"w"`; `ParcelFileDescriptor.detachFd()`; return the `jint` fd |
 //! | [`SafJni::list`] | `static String[] list(String uri)` | query `DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)` with columns `DOCUMENT_ID, DISPLAY_NAME, MIME_TYPE, SIZE, LAST_MODIFIED, FLAGS` |
-//! | [`SafJni::persist`] | `static void persist(String uri)` | `takePersistableUriPermission(uri, FLAG_GRANT_READ_URI_PERMISSION \| FLAG_GRANT_WRITE_URI_PERMISSION)` |
+//! | [`SafJni::persist`] | `static void persist(String uri)` | `takePersistableUriPermission(uri, flags)` where `flags` are only the READ/WRITE bits actually held for that URI (checked live); a refused take throws rather than being masked as success |
 //! | [`SafJni::delete`] | `static void delete(String uri)` | `DocumentsContract.deleteDocument(resolver, uri)` |
-//! | [`SafJni::create`] | `static String create(String parent, String name, String kind)` | `DocumentsContract.createDocument(resolver, parent, mime, name)` with `kind` = `"dir"` → `Document.MIME_TYPE_DIR`, else the caller's MIME type |
-//! | [`SafJni::rename`] | `static String rename(String uri, String name)` | `DocumentsContract.renameDocument(resolver, uri, name)`; return the (possibly updated) URI |
+//! | [`SafJni::create`] | `static String create(String parent, String name, String kind)` | `DocumentsContract.createDocument(resolver, parent, mime, name)` with `kind` = `"dir"` → `Document.MIME_TYPE_DIR`, else `"*/*"` (the Java signature carries no caller MIME type) |
+//! | [`SafJni::rename`] | `static String rename(String uri, String name)` | `DocumentsContract.renameDocument(resolver, uri, name)`; return the (possibly updated) URI. Same-parent only: the Rust backend rejects cross-parent moves instead of silently landing in the source directory |
 //! | [`SafJni::copy`] | `static String copy(String source, String parent, String name)` | `createDocument` under `parent`, then stream `openInputStream(source)` → `openOutputStream(target)`; return the new document URI |
 //!
 //! `list` returns a tagged, flattened array. Success is
@@ -70,10 +77,12 @@
 //!
 //! `open` returns a detached fd. Java must not close or reuse it after
 //! `detachFd()`. [`owned_fd_from_jint`] is the single unsafe site in this
-//! crate; it wraps the fd once in [`OwnedFd`], which closes it on drop. Rust
-//! then builds a `tokio::fs::File` with `File::from_std` (Tokio performs file
-//! I/O on its blocking pool, so the fd stays blocking; seekable regular-file
-//! fds are preferred over provider pipes).
+//! crate; it is an `unsafe fn` (WS2 C-1: a safe wrapper around
+//! `OwnedFd::from_raw_fd` would let safe callers double-own a descriptor)
+//! and returns `Result`, closing the fd on the error path instead of leaking
+//! it. Rust then builds a `tokio::fs::File` with `File::from_std` (Tokio
+//! performs file I/O on its blocking pool, so the fd stays blocking;
+//! seekable regular-file fds are preferred over provider pipes).
 
 use std::collections::BTreeSet;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -241,6 +250,19 @@ pub trait SafJni: Send + Sync {
     /// Calls `takePersistableUriPermission` for a picked URI.
     fn persist(&self, uri: &str) -> Result<(), VfsError>;
 
+    /// Releases a persisted URI grant (`releasePersistableUriPermission`).
+    ///
+    /// Default impl reports [`VfsError::Unsupported`] so adapters that
+    /// predate this method keep compiling; [`SafBackend::unregister_root`]
+    /// treats that specific refusal as "allow-list removal only" (see its
+    /// docs). A real adapter overrides this to hand the grant budget back
+    /// to the system (WS8 MEDIUM-4: persisted grants are a finite resource).
+    fn release(&self, _uri: &str) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter cannot release persisted grants".to_owned(),
+        ))
+    }
+
     /// Permanently deletes a document (`DocumentsContract.deleteDocument`).
     fn delete(&self, uri: &str) -> Result<(), VfsError>;
 
@@ -259,35 +281,62 @@ pub trait SafJni: Send + Sync {
 
 /// Wraps a detached `jint` fd from [`SafJni::open`] in [`OwnedFd`].
 ///
-/// # Preconditions
+/// # Safety
 ///
-/// `fd` must be a valid, non-negative descriptor returned by Java's
-/// `ParcelFileDescriptor.detachFd()`. Negative descriptors are rejected with
-/// an assertion. Before taking ownership, Rust sets `FD_CLOEXEC` with
-/// `fcntl(F_SETFD, FD_CLOEXEC)` so the descriptor cannot be inherited by a
-/// child process on `exec`. Rust then takes sole ownership and closes the fd
-/// on drop; Java must never close or reuse it.
+/// The caller must guarantee that:
+///
+/// - `fd` is a valid, open descriptor (negative values are rejected with an
+///   error, but validity of non-negative values cannot be checked here);
+/// - ownership was transferred exclusively to Rust by Java's
+///   `ParcelFileDescriptor.detachFd()`: no other object, thread or std owner
+///   will close, reuse or duplicate this descriptor; and
+/// - `fd` is not a descriptor already owned by std (such as stdin/stdout/
+///   stderr), whose double-close would be undefined behaviour.
+///
+/// This function is `unsafe` precisely because none of that is enforceable
+/// by the type system (WS2 C-1): a safe wrapper would let any safe caller
+/// manufacture a second owner of an arbitrary descriptor. The production
+/// callers are the `open` closures in [`SafBackend`], which satisfy the
+/// contract via the [`SafJni::open`] detach-and-transfer terms.
+///
+/// On success Rust sets `FD_CLOEXEC` with `fcntl(F_SETFD, FD_CLOEXEC)` so
+/// the descriptor cannot be inherited by a child process on `exec`, then
+/// takes sole ownership; [`OwnedFd`] closes it exactly once on drop and
+/// Java must never close or reuse it. On `fcntl` failure the descriptor is
+/// closed before the error is returned, so the error path cannot leak it
+/// (the previous panicking version leaked it and was reachable from safe
+/// code).
 #[allow(unsafe_code)] // ADR-0016 §D5: the single production unsafe site in sovera-vfs.
-pub fn owned_fd_from_jint(fd: i32) -> OwnedFd {
-    // Negative descriptors are errors, not values: reject unconditionally.
-    assert!(
-        fd >= 0,
-        "SafJni::open must report failures as Err, never a negative fd"
-    );
-    // SAFETY: `fcntl(F_SETFD, ...)` only changes descriptor flags. `fd` is a
-    // valid, non-negative, exclusively owned descriptor returned by
-    // `detachFd()`; no other thread or Java object may close or mutate it.
+pub unsafe fn owned_fd_from_jint(fd: i32) -> Result<OwnedFd, VfsError> {
+    // Negative descriptors are errors, not values: reject without touching
+    // the descriptor table (there is nothing valid to close).
+    if fd < 0 {
+        return Err(VfsError::Io(format!(
+            "SafJni::open returned a negative fd ({fd}); failures must be reported as Err"
+        )));
+    }
+    // SAFETY: `fcntl(F_SETFD, ...)` only changes descriptor flags. Per the
+    // caller contract above, `fd` is valid and exclusively owned (returned
+    // by `detachFd()`); no other thread or Java object may close or mutate
+    // it until ownership is taken below.
     let result = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
-    assert!(
-        result >= 0,
-        "fcntl(F_SETFD, FD_CLOEXEC) failed for detached fd {fd}"
-    );
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        // Close the descriptor now: the caller has transferred ownership to
+        // us, so dropping it undisclosed would leak it on this error path.
+        // SAFETY: same contract as above — this is the sole owner, dropping
+        // the wrapper closes the fd exactly once.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        return Err(VfsError::Io(format!(
+            "fcntl(F_SETFD, FD_CLOEXEC) failed for detached fd {fd}: {error}"
+        )));
+    }
     // SAFETY: `ContentResolver.openFileDescriptor(...).detachFd()` transfers
     // sole ownership of this non-negative descriptor to Rust. We have just set
     // `FD_CLOEXEC` on it, so it cannot leak into a child process on exec. The
     // Java bridge never closes or reuses it after detaching, and `OwnedFd`
     // closes it exactly once when dropped.
-    unsafe { OwnedFd::from_raw_fd(fd) }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// A SAF-backed [`VfsBackend`].
@@ -297,6 +346,13 @@ pub fn owned_fd_from_jint(fd: i32) -> OwnedFd {
 /// facade calls run on `spawn_blocking`. No operation touches a URI outside a
 /// registered root subtree, and roots are recorded only by the explicit
 /// [`SafBackend::register_root`] call from the Activity Result callback path.
+///
+/// Documented degradations (WS2 M-15): SAF has no recycle bin, so
+/// [`RemoveMode::Trash`] degrades to a permanent `deleteDocument` — callers
+/// honouring a trash-by-default preference must not assume recoverability
+/// through this backend. [`SafBackend::rename`] replaces nothing: it
+/// refuses destination collisions and cross-parent moves (see its docs)
+/// rather than silently overwriting or landing in the wrong directory.
 #[derive(Clone)]
 pub struct SafBackend {
     jni: Arc<dyn SafJni>,
@@ -340,11 +396,42 @@ impl SafBackend {
     }
 
     /// Lists the registered root URIs (diagnostics only).
-    pub fn roots(&self) -> Vec<String> {
-        self.roots
+    ///
+    /// A poisoned lock is an error, not an empty list: "no roots" and "lock
+    /// poisoned" must stay distinguishable, failing closed like every other
+    /// lock acquisition in this backend (WS2 L-7).
+    pub fn roots(&self) -> Result<Vec<String>, VfsError> {
+        let roots = self
+            .roots
             .read()
-            .map(|roots| roots.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_err(|error| VfsError::Io(format!("SAF root lock poisoned: {error}")))?;
+        Ok(roots.iter().cloned().collect())
+    }
+
+    /// Removes a root from the allow-list and releases its persisted grant.
+    ///
+    /// The allow-list entry is removed first (fail-closed: subsequent
+    /// operations are refused even if releasing then fails), then
+    /// [`SafJni::release`] hands the grant back to the system. Adapters
+    /// that predate `release` report [`VfsError::Unsupported`]; that one
+    /// refusal is treated as success here because the security-relevant
+    /// part (the allow-list removal) has already happened and the stale
+    /// system grant is inert until the user revokes it — any other release
+    /// error is propagated.
+    pub async fn unregister_root(&self, uri: &str) -> Result<(), VfsError> {
+        let trimmed = uri.trim_end_matches('/');
+        {
+            let mut roots = self
+                .roots
+                .write()
+                .map_err(|error| VfsError::Io(format!("SAF root lock poisoned: {error}")))?;
+            roots.remove(trimmed);
+        }
+        let owned = trimmed.to_owned();
+        match self.call("release", move |jni| jni.release(&owned)).await {
+            Ok(()) | Err(VfsError::Unsupported(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Checks that `uri` is a registered root or lies inside a registered
@@ -397,10 +484,25 @@ impl SafBackend {
         }
         let parent = self.resolve(&location, location.names.len() - 1).await?;
         let name = location.names.last().cloned().unwrap_or_default();
-        let _ = self
-            .call("create", move |jni| {
-                jni.create(&parent, &name, SafKind::File)
+        // WS2 M-12: providers may auto-rename on collision (`name (1)`), so
+        // refuse an occupied name up front and verify afterwards that what
+        // landed is really at the requested name.
+        match self.find_child(&parent, &name).await? {
+            Some(_) => {
+                return Err(VfsError::Io(format!(
+                    "{path}: a document named '{name}' already exists"
+                )));
+            }
+            None => {}
+        }
+        let created = self
+            .call("create", {
+                let parent = parent.clone();
+                let name = name.clone();
+                move |jni| jni.create(&parent, &name, SafKind::File)
             })
+            .await?;
+        self.verify_created(&parent, &created, &name, SafKind::File)
             .await?;
         Ok(())
     }
@@ -449,18 +551,106 @@ impl SafBackend {
 
     /// Resolves a path's `!`-separated name trail to a document URI.
     async fn resolve(&self, location: &SafLocation, depth: usize) -> Result<String, VfsError> {
+        let (uri, _) = self.resolve_step(location, depth).await?;
+        Ok(uri)
+    }
+
+    /// Walks `depth` trail components, returning the final URI and — when
+    /// the walk ends on a named component — that component's cursor row.
+    ///
+    /// Returning the final row lets `entry_at`/`open_*` avoid resolving the
+    /// same trail twice (WS2 M-13: each level is a binder IPC `list` call).
+    async fn resolve_step(
+        &self,
+        location: &SafLocation,
+        depth: usize,
+    ) -> Result<(String, Option<SafChild>), VfsError> {
         let mut uri = location.uri.clone();
+        let mut last: Option<SafChild> = None;
         for name in location.names.iter().take(depth) {
             let query = uri.clone();
             let children = self.call("list", move |jni| jni.list(&query)).await?;
-            let child = children
-                .into_iter()
-                .find(|child| child.name == name.as_str())
-                .ok_or_else(|| VfsError::NotFound(format!("{uri}/{name}")))?;
+            let child = unique_named_child(children, name, &uri)?;
             self.authorised(&child.uri)?;
-            uri = child.uri;
+            uri = child.uri.clone();
+            last = Some(child);
         }
-        Ok(uri)
+        Ok((uri, last))
+    }
+
+    /// Resolves the full trail and returns `(uri, final child row)`.
+    ///
+    /// Only meaningful for non-empty trails; callers check `names` first.
+    async fn resolve_final(
+        &self,
+        location: &SafLocation,
+    ) -> Result<(String, SafChild), VfsError> {
+        let (uri, child) = self.resolve_step(location, location.names.len()).await?;
+        match child {
+            Some(child) => Ok((uri, child)),
+            None => Err(VfsError::InvalidPath(
+                "SAF path has no final component".to_owned(),
+            )),
+        }
+    }
+
+    /// Lists `parent` and returns the unique child named `name`, if any.
+    ///
+    /// Ambiguous names (two or more rows with that display name) are an
+    /// error, never a guessed first match (WS8 HIGH-5).
+    async fn find_child(&self, parent: &str, name: &str) -> Result<Option<SafChild>, VfsError> {
+        let children = self.list_children(parent).await?;
+        self.authorised_children(&children)?;
+        let mut matches = children
+            .into_iter()
+            .filter(|child| child.name == name);
+        match (matches.next(), matches.next()) {
+            (None, _) => Ok(None),
+            (Some(only), None) => Ok(Some(only)),
+            (Some(_), Some(_)) => Err(VfsError::Io(format!(
+                "{parent}/{name}: ambiguous SAF display name; refusing to guess"
+            ))),
+        }
+    }
+
+    /// Verifies a provider `create` really landed at the requested name.
+    ///
+    /// Providers may auto-rename on collision, so the returned URI alone is
+    /// not proof: the parent listing must contain the returned URI under
+    /// exactly `name` with the expected kind (WS2 M-12). A mismatch reports
+    /// the provider's chosen name instead of leaving the caller believing a
+    /// document exists at a path where nothing is (or a same-named later
+    /// document silently takes its place).
+    async fn verify_created(
+        &self,
+        parent: &str,
+        created_uri: &str,
+        name: &str,
+        kind: SafKind,
+    ) -> Result<(), VfsError> {
+        self.authorised(created_uri)?;
+        match self.find_child(parent, name).await? {
+            Some(child) if child.uri == created_uri && child.kind == kind => Ok(()),
+            Some(child) => Err(VfsError::Io(format!(
+                "{parent}/{name}: provider created a different document than requested (found '{}')",
+                child.name
+            ))),
+            None => {
+                // The requested name is absent: the provider renamed the
+                // new document. Name the actual row so the caller can
+                // debug the provider's choice instead of guessing.
+                let children = self.list_children(parent).await?;
+                self.authorised_children(&children)?;
+                let landed = children
+                    .iter()
+                    .find(|child| child.uri == created_uri)
+                    .map(|child| child.name.as_str())
+                    .unwrap_or("unknown name");
+                Err(VfsError::Io(format!(
+                    "{parent}/{name}: provider created '{landed}' instead of the requested name"
+                )))
+            }
+        }
     }
 
     /// Validates every URI returned by a cursor before it is used further.
@@ -472,43 +662,65 @@ impl SafBackend {
     }
 
     /// Finds the cursor row addressed by a path, if it names a document.
+    ///
+    /// Resolves the trail once and returns the final row (WS2 M-13);
+    /// a missing final component is `None`, an ambiguous one is an error
+    /// (WS8 HIGH-5).
     async fn child_at(&self, path: &VfsPath) -> Result<Option<SafChild>, VfsError> {
         let location = self.location_for(path)?;
         if location.names.is_empty() {
             return Ok(None);
         }
-        let parent = self.resolve(&location, location.names.len() - 1).await?;
         let wanted = location.names.last().cloned().unwrap_or_default();
-        let children = self.call("list", move |jni| jni.list(&parent)).await?;
-        self.authorised_children(&children)?;
-        Ok(children.into_iter().find(|child| child.name == wanted))
+        let (_, child) = self.resolve_step(&location, location.names.len()).await?;
+        match child {
+            Some(child) if child.name == wanted => Ok(Some(child)),
+            Some(_) => Ok(None),
+            None => Ok(None),
+        }
     }
 
-    /// Rejects virtual documents before any `openFileDescriptor` call.
+    /// Resolves `path` for opening, rejecting virtual documents before any
+    /// `openFileDescriptor` call.
     ///
-    /// `FLAG_VIRTUAL_DOCUMENT` rows are search results: a raw
-    /// `ParcelFileDescriptor` for them has no stable offset/length semantics.
-    async fn ensure_openable(&self, path: &VfsPath) -> Result<(), VfsError> {
-        if let Some(child) = self.child_at(path).await?
-            && child.kind == SafKind::Virtual
-        {
+    /// `FLAG_VIRTUAL_DOCUMENT` rows are search results: a raw detached
+    /// descriptor for them has no stable offset/length semantics. The
+    /// trail is resolved exactly once (WS2 M-13) and the final row reused
+    /// for the virtual check. A root path (empty trail) keeps the previous
+    /// behaviour of opening the root URI directly.
+    async fn resolve_openable(&self, path: &VfsPath) -> Result<String, VfsError> {
+        let location = self.location_for(path)?;
+        if location.names.is_empty() {
+            return Ok(location.uri);
+        }
+        let (uri, child) = self.resolve_final(&location).await?;
+        if child.kind == SafKind::Virtual {
             return Err(VfsError::Unsupported(format!(
                 "{path}: virtual SAF documents cannot be opened as streams"
             )));
         }
-        Ok(())
+        Ok(uri)
     }
 
     /// Resolves a path and returns the entry for its final document.
     ///
     /// A tree/document root has no cursor row of its own, so its metadata is
-    /// synthesised from the capability envelope.
+    /// synthesised. The kind is probed rather than assumed (WS2 L-7): a
+    /// listable root is a directory, a root the provider reports as having
+    /// no children is a single document, and any other listing error
+    /// (including permission loss) propagates instead of being masked by a
+    /// plausible-looking synthesised directory.
     async fn entry_at(&self, path: &VfsPath) -> Result<Entry, VfsError> {
         let location = self.location_for(path)?;
         if location.names.is_empty() {
+            let kind = match self.list_children(&location.uri).await {
+                Ok(_) => EntryKind::Dir,
+                Err(VfsError::NotFound(_)) => EntryKind::File,
+                Err(error) => return Err(error),
+            };
             return Ok(Entry {
                 name: location.uri.rsplit('/').next().unwrap_or("root").to_owned(),
-                kind: EntryKind::Dir,
+                kind,
                 size: 0,
                 modified: None,
                 read_only: !self.caps.write,
@@ -578,10 +790,19 @@ impl VfsBackend for SafBackend {
         if !recursive {
             let parent = self.resolve(&location, location.names.len() - 1).await?;
             let name = location.names.last().cloned().unwrap_or_default();
-            let _ = self
-                .call("create", move |jni| {
-                    jni.create(&parent, &name, SafKind::Dir)
+            if self.find_child(&parent, &name).await?.is_some() {
+                return Err(VfsError::Io(format!(
+                    "{path}: a document named '{name}' already exists"
+                )));
+            }
+            let created = self
+                .call("create", {
+                    let parent = parent.clone();
+                    let name = name.clone();
+                    move |jni| jni.create(&parent, &name, SafKind::Dir)
                 })
+                .await?;
+            self.verify_created(&parent, &created, &name, SafKind::Dir)
                 .await?;
             return Ok(());
         }
@@ -590,21 +811,50 @@ impl VfsBackend for SafBackend {
         let mut children = self.list_children(&parent).await?;
         for name in &location.names {
             self.authorised_children(&children)?;
-            if let Some(existing) = children
+            // Count matches by name first: two directories with the same
+            // display name are ambiguous (WS8 HIGH-5) and must not be
+            // guessed between, and a same-named non-directory is a hard
+            // error rather than a duplicate create beside it.
+            let mut dirs = children
                 .iter()
-                .find(|child| child.name == name.as_str() && child.kind == SafKind::Dir)
-            {
+                .filter(|child| child.name == name.as_str() && child.kind == SafKind::Dir);
+            let existing = dirs.next();
+            let ambiguous = dirs.next().is_some();
+            if ambiguous {
+                return Err(VfsError::Io(format!(
+                    "{parent}/{name}: ambiguous SAF directory name; refusing to guess"
+                )));
+            }
+            if let Some(existing) = existing {
                 self.authorised(&existing.uri)?;
                 parent = existing.uri.clone();
+                // Refresh the cursor for the NEW parent before searching
+                // the next component (WS2 H-2): searching the previous
+                // directory's listing creates duplicates in the wrong
+                // subtree on every idempotent re-run.
+                children = self.list_children(&parent).await?;
                 continue;
+            }
+            if children
+                .iter()
+                .any(|child| child.name == name.as_str())
+            {
+                return Err(VfsError::Io(format!(
+                    "{parent}/{name}: exists and is not a directory"
+                )));
             }
             let target_parent = parent.clone();
             let child_name = name.clone();
-            parent = self
+            let target_parent_for_call = target_parent.clone();
+            let child_name_for_call = child_name.clone();
+            let created = self
                 .call("create", move |jni| {
-                    jni.create(&target_parent, &child_name, SafKind::Dir)
+                    jni.create(&target_parent_for_call, &child_name_for_call, SafKind::Dir)
                 })
                 .await?;
+            self.verify_created(&target_parent, &created, &child_name, SafKind::Dir)
+                .await?;
+            parent = created;
             children = self.list_children(&parent).await?;
             self.authorised_children(&children)?;
         }
@@ -614,6 +864,12 @@ impl VfsBackend for SafBackend {
     async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
         self.require_write(path)?;
         let location = self.location_for(path)?;
+        if location.names.is_empty() {
+            // WS2 M-15: a registered root must never remove itself.
+            return Err(VfsError::Unsupported(format!(
+                "{path}: cannot remove a SAF root"
+            )));
+        }
         let uri = self.resolve(&location, location.names.len()).await?;
         // SAF has no recycle bin. Both modes degrade to a permanent
         // DocumentsContract.deleteDocument; document the choice for callers.
@@ -621,6 +877,19 @@ impl VfsBackend for SafBackend {
         self.call("delete", move |jni| jni.delete(&uri)).await
     }
 
+    /// Renames within the same directory only (WS2 H-3).
+    ///
+    /// `DocumentsContract.renameDocument` changes the display name inside
+    /// the source parent; it cannot move a document between directories.
+    /// The previous implementation resolved the target parent, discarded
+    /// it, and reported `Ok(())` while the document stayed in the source
+    /// directory under the new name — the caller believed it was at `to`.
+    /// Cross-parent moves are therefore rejected with
+    /// [`VfsError::Unsupported`] (a copy+delete move is a `copy_file` +
+    /// `remove` by the caller, never a silent partial rename), an occupied
+    /// target name is rejected instead of composing with provider
+    /// auto-renaming, and the provider's returned URI is verified against
+    /// the parent listing afterwards.
     async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
         self.require_write(from)?;
         self.require_write(to)?;
@@ -631,15 +900,64 @@ impl VfsBackend for SafBackend {
                 "{to}: cannot rename a document to a SAF tree root"
             )));
         }
-        let source_uri = self.resolve(&source, source.names.len()).await?;
-        // Resolve the target parent for existence and root-scope validation;
-        // `SafJni::rename` itself takes the new name, not the parent URI.
-        let _parent = self.resolve(&target, target.names.len() - 1).await?;
+        if source.names.is_empty() {
+            return Err(VfsError::Unsupported(format!(
+                "{from}: cannot rename a SAF root"
+            )));
+        }
+        // Same-parent test on the name trails (the roots themselves are
+        // already scope-checked by `location_for`). Trails of length 1
+        // share the root parent, so `[..len-1]` is empty for both.
+        let source_parent_trail = &source.names[..source.names.len() - 1];
+        let target_parent_trail = &target.names[..target.names.len() - 1];
+        if source_parent_trail != target_parent_trail {
+            return Err(VfsError::Unsupported(format!(
+                "{from} -> {to}: SAF rename cannot move documents between directories"
+            )));
+        }
+        let (source_uri, _source_child) = self.resolve_final(&source).await?;
+        let parent_uri = self.resolve(&target, target.names.len() - 1).await?;
         let name = target.names.last().cloned().unwrap_or_default();
-        let _ = self
-            .call("rename", move |jni| jni.rename(&source_uri, &name))
+        // Collision check before touching anything: renaming onto an
+        // existing sibling would either overwrite it or be auto-renamed
+        // by the provider, desynchronising the caller's view either way.
+        // (The trait's "existing destination is replaced" cannot be
+        // honoured atomically through `renameDocument`, so this backend
+        // refuses instead — documented on the impl.)
+        match self.find_child(&parent_uri, &name).await? {
+            Some(existing) if existing.uri != source_uri => {
+                return Err(VfsError::Io(format!(
+                    "{to}: a document with that name already exists"
+                )));
+            }
+            Some(_) => {
+                // Renaming a document onto its own name: already there.
+                return Ok(());
+            }
+            None => {}
+        }
+        let renamed = self
+            .call("rename", {
+                let source_uri = source_uri.clone();
+                let name = name.clone();
+                move |jni| jni.rename(&source_uri, &name)
+            })
             .await?;
-        Ok(())
+        self.authorised(&renamed)?;
+        // Verify the provider really landed the document at the new name:
+        // list the (shared) parent and require the returned URI to be the
+        // row carrying `name`. Some providers keep the URI, some return a
+        // fresh one — either way the listing is the ground truth.
+        match self.find_child(&parent_uri, &name).await? {
+            Some(child) if child.uri == renamed || child.uri == source_uri => Ok(()),
+            Some(child) => Err(VfsError::Io(format!(
+                "{to}: rename landed on a different document ('{}')",
+                child.name
+            ))),
+            None => Err(VfsError::Io(format!(
+                "{to}: rename did not land at the requested name"
+            ))),
+        }
     }
 
     async fn copy_file(
@@ -656,8 +974,16 @@ impl VfsBackend for SafBackend {
                 "{to}: cannot copy onto a SAF tree root"
             )));
         }
-        let source_uri = self.resolve(&source, source.names.len()).await?;
-        let source_entry = self.entry_at(from).await?;
+        // Resolve the source once, reusing its final cursor row as the
+        // entry instead of resolving the trail a second time (WS2 M-13).
+        // A root source has no row; `entry_at` synthesises it (and the
+        // kind check below rejects it, as before).
+        let (source_uri, source_entry) = if source.names.is_empty() {
+            (source.uri.clone(), self.entry_at(from).await?)
+        } else {
+            let (uri, child) = self.resolve_final(&source).await?;
+            (uri, child.into_entry())
+        };
         if source_entry.kind != EntryKind::File {
             return Err(VfsError::Io(format!("{from}: not a regular SAF document")));
         }
@@ -666,10 +992,25 @@ impl VfsBackend for SafBackend {
         let children = self.list_children(&parent).await?;
         self.authorised_children(&children)?;
         let wanted = target.names.last().cloned().unwrap_or_default();
-        let existing = children.iter().find(|child| child.name == wanted).cloned();
+        // WS8 HIGH-5: an ambiguous destination name must never be acted on
+        // (in particular, Overwrite must not delete a guessed first row).
+        let mut named = children
+            .iter()
+            .filter(|child| child.name == wanted);
+        let existing = named.next().cloned();
+        if named.next().is_some() {
+            return Err(VfsError::Io(format!(
+                "{to}: ambiguous SAF display name; refusing to guess"
+            )));
+        }
 
-        let name = match existing {
-            None => wanted,
+        // Decide the landing name and, for overwrite-style policies, the
+        // incumbent document to swap out afterwards. The incumbent is
+        // deleted only AFTER the replacement copy exists and is verified
+        // (WS2 M-11): the previous delete-first order left the user with
+        // neither file when the copy then failed.
+        let (name, incumbent): (String, Option<SafChild>) = match existing {
+            None => (wanted.clone(), None),
             Some(existing) => match policy {
                 ConflictPolicy::Skip => return Ok(0),
                 ConflictPolicy::Compare => {
@@ -678,59 +1019,118 @@ impl VfsBackend for SafBackend {
                     {
                         return Ok(0);
                     }
-                    wanted
+                    self.authorised(&existing.uri)?;
+                    (wanted.clone(), Some(existing))
                 }
                 ConflictPolicy::Overwrite => {
                     self.authorised(&existing.uri)?;
-                    let victim = existing.uri.clone();
-                    self.call("delete", move |jni| jni.delete(&victim)).await?;
-                    wanted
+                    (wanted.clone(), Some(existing))
                 }
                 ConflictPolicy::Rename => {
                     let taken: BTreeSet<String> =
                         children.iter().map(|child| child.name.clone()).collect();
-                    free_numbered_name(&wanted, &taken)?
+                    (free_numbered_name(&wanted, &taken)?, None)
                 }
             },
         };
 
-        let copied = source_entry.size;
-        let source_owned = source_uri.clone();
-        let parent_owned = parent.clone();
-        let _ = self
-            .call("copy", move |jni| {
-                jni.copy(&source_owned, &parent_owned, &name)
+        let created = self
+            .call("copy", {
+                let source_owned = source_uri.clone();
+                let parent_owned = parent.clone();
+                let name_owned = name.clone();
+                move |jni| jni.copy(&source_owned, &parent_owned, &name_owned)
             })
             .await?;
-        Ok(copied)
+        self.authorised(&created)?;
+        let mut final_uri = created.clone();
+
+        if let Some(incumbent) = incumbent {
+            // Swap: remove the old document, then rename the replacement
+            // onto the wanted name if the provider auto-renamed it while
+            // the incumbent still occupied that name. Until the rename
+            // lands the replacement is simply an extra sibling —
+            // recoverable, unlike a deleted-first destination.
+            let landed_name = self
+                .child_by_uri(&parent, &created)
+                .await?
+                .map(|child| child.name)
+                .unwrap_or_else(|| name.clone());
+            let victim = incumbent.uri.clone();
+            self.call("delete", move |jni| jni.delete(&victim)).await?;
+            if landed_name != wanted {
+                let created_for_rename = created.clone();
+                let wanted_for_rename = wanted.clone();
+                final_uri = self
+                    .call("rename", move |jni| {
+                        jni.rename(&created_for_rename, &wanted_for_rename)
+                    })
+                    .await?;
+                self.authorised(&final_uri)?;
+            }
+        }
+
+        // WS2 M-11: never report the source's indexed size blindly. Verify
+        // the landed document's provider-reported size, clean it up on
+        // mismatch, and return the verified count.
+        let landed = self.child_by_uri(&parent, &final_uri).await?;
+        match landed {
+            Some(child) if child.size == source_entry.size => Ok(child.size),
+            Some(child) => {
+                let bad = child.uri.clone();
+                let _ = self.call("delete", move |jni| jni.delete(&bad)).await;
+                Err(VfsError::Io(format!(
+                    "{to}: copied size {} does not match source size {}",
+                    child.size, source_entry.size
+                )))
+            }
+            None => Err(VfsError::Io(format!(
+                "{to}: provider did not land the copied document"
+            ))),
+        }
     }
 
+    #[allow(unsafe_code)] // Sole caller-side `unsafe` block: wraps the detached fd inside the blocking closure (see body).
     async fn open_read(
         &self,
         path: &VfsPath,
     ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
-        self.ensure_openable(path).await?;
-        let location = self.location_for(path)?;
-        let uri = self.resolve(&location, location.names.len()).await?;
-        let fd = self
-            .call("open", move |jni| jni.open(&uri, SafMode::Read))
+        let uri = self.resolve_openable(path).await?;
+        // The fd is wrapped in `OwnedFd` INSIDE the blocking closure, not
+        // after the await (WS2 M-14): if this future is cancelled while the
+        // blocking task is detached, the task still runs to completion and
+        // its `OwnedFd` is dropped (closing the descriptor) instead of the
+        // raw `jint` being silently lost and leaked.
+        let owned = self
+            .call("open", move |jni| {
+                let fd = jni.open(&uri, SafMode::Read)?;
+                // SAFETY: `SafJni::open` returns a descriptor detached by
+                // Java (`ParcelFileDescriptor.detachFd()`) whose ownership
+                // transfers exclusively to this caller; Java never closes
+                // or reuses it. See `owned_fd_from_jint`.
+                unsafe { owned_fd_from_jint(fd) }
+            })
             .await?;
-        let file = std::fs::File::from(owned_fd_from_jint(fd));
+        let file = std::fs::File::from(owned);
         Ok(Box::new(tokio::fs::File::from_std(file)))
     }
 
+    #[allow(unsafe_code)] // Sole caller-side `unsafe` block: wraps the detached fd inside the blocking closure (see body).
     async fn open_write(
         &self,
         path: &VfsPath,
     ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
         self.require_write(path)?;
-        self.ensure_openable(path).await?;
-        let location = self.location_for(path)?;
-        let uri = self.resolve(&location, location.names.len()).await?;
-        let fd = self
-            .call("open", move |jni| jni.open(&uri, SafMode::Write))
+        let uri = self.resolve_openable(path).await?;
+        // See `open_read` for why the fd is wrapped inside the closure.
+        let owned = self
+            .call("open", move |jni| {
+                let fd = jni.open(&uri, SafMode::Write)?;
+                // SAFETY: same detach-and-transfer contract as `open_read`.
+                unsafe { owned_fd_from_jint(fd) }
+            })
             .await?;
-        let file = std::fs::File::from(owned_fd_from_jint(fd));
+        let file = std::fs::File::from(owned);
         Ok(Box::new(tokio::fs::File::from_std(file)))
     }
 }
@@ -740,6 +1140,21 @@ impl SafBackend {
     async fn list_children(&self, uri: &str) -> Result<Vec<SafChild>, VfsError> {
         let owned = uri.to_owned();
         self.call("list", move |jni| jni.list(&owned)).await
+    }
+
+    /// Finds a child of `parent` by its stable document URI (identity),
+    /// authorising every row in the listing first. Used after provider
+    /// `create`/`copy`/`rename` calls, where the returned URI — not the
+    /// display name, which the provider may have auto-adjusted — is the
+    /// ground truth for what landed.
+    async fn child_by_uri(
+        &self,
+        parent: &str,
+        uri: &str,
+    ) -> Result<Option<SafChild>, VfsError> {
+        let children = self.list_children(parent).await?;
+        self.authorised_children(&children)?;
+        Ok(children.into_iter().find(|child| child.uri == uri))
     }
 }
 
@@ -809,6 +1224,30 @@ fn within_root(uri: &str, root: &str) -> bool {
             }))
 }
 
+/// Selects the unique child row named `name` from a listing (WS8 HIGH-5).
+///
+/// Zero matches is [`VfsError::NotFound`]; two or more rows sharing a
+/// display name is an [`VfsError::Io`] refusal — display names are not
+/// unique keys, and guessing the first row would open, truncate, rename or
+/// delete whichever document happened to sort first. Callers compare by
+/// the returned row's stable URI from then on.
+fn unique_named_child(
+    children: Vec<SafChild>,
+    name: &str,
+    parent_uri: &str,
+) -> Result<SafChild, VfsError> {
+    let mut matches = children
+        .into_iter()
+        .filter(|child| child.name == name);
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => Ok(only),
+        (Some(_), Some(_)) => Err(VfsError::Io(format!(
+            "{parent_uri}/{name}: ambiguous SAF display name; refusing to guess"
+        ))),
+        (None, _) => Err(VfsError::NotFound(format!("{parent_uri}/{name}"))),
+    }
+}
+
 /// Splits a SAF path into its opaque URI and `!`-separated descendant names.
 fn location_of(path: &VfsPath) -> Result<SafLocation, VfsError> {
     if path.scheme() != SAF_SCHEME {
@@ -831,6 +1270,14 @@ fn location_of(path: &VfsPath) -> Result<SafLocation, VfsError> {
     if names.iter().any(|name| name.is_empty()) {
         return Err(VfsError::InvalidPath(format!(
             "{path}: empty SAF name component"
+        )));
+    }
+    // WS2 L-6: parsed paths must not smuggle traversal components past the
+    // checks `VfsPath::join` already applies. `.`/`..` can never be real
+    // SAF display names in a listing, so reaching one means a crafted path.
+    if names.iter().any(|name| name == "." || name == "..") {
+        return Err(VfsError::InvalidPath(format!(
+            "{path}: '.' and '..' are not valid SAF name components"
         )));
     }
     Ok(SafLocation { uri, names })
@@ -909,6 +1356,7 @@ mod tests {
         faults: Mutex<Faults>,
         temp: tempfile::TempDir,
         open_calls: AtomicUsize,
+        released: Mutex<Vec<String>>,
     }
 
     fn io_error(error: std::io::Error) -> VfsError {
@@ -934,6 +1382,7 @@ mod tests {
                 faults: Mutex::new(Faults::default()),
                 temp: tempfile::tempdir().expect("temp directory"),
                 open_calls: AtomicUsize::new(0),
+                released: Mutex::new(Vec::new()),
             };
             // The tree root is a document in its own right, not a child row
             // of itself. Register it at ROOT with an empty child list: listing
@@ -1119,6 +1568,15 @@ mod tests {
 
         fn persist(&self, uri: &str) -> Result<(), VfsError> {
             self.check("persist", Some(uri))
+        }
+
+        fn release(&self, uri: &str) -> Result<(), VfsError> {
+            self.check("release", Some(uri))?;
+            self.released
+                .lock()
+                .expect("released lock")
+                .push(uri.to_owned());
+            Ok(())
         }
 
         fn delete(&self, uri: &str) -> Result<(), VfsError> {
@@ -1535,9 +1993,12 @@ mod tests {
         };
         assert_eq!(meta.kind, SafKind::File);
         assert!(VfsPath::saf(ROOT).as_str().starts_with(SAF_URI_PREFIX));
-        // The fd wrapper is safe to call; its ownership is exercised by the
-        // open_read/open_write test above.
-        let _ = owned_fd_from_jint as fn(i32) -> std::os::fd::OwnedFd;
+        // WS2 C-1: the fd wrapper is deliberately NOT a safe fn — taking
+        // sole ownership of a raw descriptor cannot be checked by the type
+        // system, so callers must opt in via `unsafe`. Its ownership is
+        // exercised by the open_read/open_write test above.
+        let _wrapper: unsafe fn(i32) -> Result<std::os::fd::OwnedFd, VfsError> =
+            owned_fd_from_jint;
     }
 
     #[test]
@@ -1630,16 +2091,24 @@ mod tests {
             backend.register_root("content:///tree/root"),
             Err(VfsError::InvalidPath(_))
         ));
-        assert!(backend.roots().is_empty());
+        assert!(backend.roots().expect("roots").is_empty());
         backend.register_root(ROOT).expect("register root");
-        assert_eq!(backend.roots(), vec![ROOT.to_owned()]);
+        assert_eq!(backend.roots().expect("roots"), vec![ROOT.to_owned()]);
     }
 
     #[test]
+    #[allow(unsafe_code)] // Test-only fd ownership transfer; see SAFETY comments in the body.
     fn detached_fd_rejects_negative_values_and_sets_cloexec() {
-        assert!(std::panic::catch_unwind(|| owned_fd_from_jint(-1)).is_err());
+        // WS2 C-1: a negative fd is a typed error now, not a panic (and
+        // nothing is closed — there is no valid descriptor to close).
+        // SAFETY: negative values involve no descriptor; the contract's
+        // ownership precondition is vacuous for the rejection case.
+        let rejected = unsafe { owned_fd_from_jint(-1) };
+        assert!(matches!(rejected, Err(VfsError::Io(_))));
         let file = tempfile::tempfile().expect("temp file");
-        let owned = owned_fd_from_jint(file.into_raw_fd());
+        // SAFETY: `file` is a live, exclusively owned descriptor created
+        // by this test and never aliased; ownership transfers to the wrap.
+        let owned = unsafe { owned_fd_from_jint(file.into_raw_fd()) }.expect("valid fd");
         let flags = fd_flags(owned.as_raw_fd());
         assert!(flags >= 0, "F_GETFD must succeed");
         assert_eq!(flags & FD_CLOEXEC, FD_CLOEXEC, "fd must be close-on-exec");
@@ -1659,5 +2128,147 @@ mod tests {
             Err(VfsError::Unsupported(_))
         ));
         assert_eq!(jni.open_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Finds a direct child's URI in the fake by display name (test setup
+    /// only — production resolution must go through the backend).
+    fn fake_child_uri(jni: &MemoryJni, parent: &str, name: &str) -> String {
+        let state = jni.state.lock().expect("state lock");
+        state
+            .children
+            .get(parent)
+            .expect("parent children")
+            .iter()
+            .find(|uri| state.nodes[*uri].name == name)
+            .expect("child exists")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn create_dir_recursive_searches_each_level_in_its_own_directory() {
+        // WS2 H-2 regression: root and `beta` both contain a `deep`
+        // directory. Creating `beta/deep/leaf` must descend into
+        // `beta/deep`, not re-search the stale root listing (which finds
+        // the root-level `deep` and creates `leaf` in the wrong subtree).
+        let jni = Arc::new(MemoryJni::new());
+        let backend = backend(jni.clone());
+        let beta_uri = fake_child_uri(&jni, ROOT, "beta");
+        jni.insert(ROOT, "deep", SafKind::Dir, b"", true, true);
+        jni.insert(&beta_uri, "deep", SafKind::Dir, b"", true, true);
+
+        backend
+            .create_dir(&saf("beta/deep/leaf"), true)
+            .await
+            .expect("first recursive create");
+        backend
+            .create_dir(&saf("beta/deep/leaf"), true)
+            .await
+            .expect("idempotent re-run");
+
+        assert!(backend.metadata(&saf("beta/deep/leaf")).await.is_ok());
+        assert!(matches!(
+            backend.metadata(&saf("deep/leaf")).await,
+            Err(VfsError::NotFound(_))
+        ));
+        let beta_names: Vec<String> = backend
+            .read_dir(&saf("beta"))
+            .await
+            .expect("beta listing")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            beta_names.iter().filter(|name| *name == "deep").count(),
+            1,
+            "idempotent re-run must not duplicate `deep` under beta"
+        );
+        let leaf_names: Vec<String> = backend
+            .read_dir(&saf("beta/deep"))
+            .await
+            .expect("beta/deep listing")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            leaf_names.iter().filter(|name| *name == "leaf").count(),
+            1,
+            "exactly one leaf under beta/deep"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_cross_parent_moves_and_occupied_names() {
+        // WS2 H-3: `renameDocument` cannot move between directories, so a
+        // cross-parent rename must error instead of reporting success at
+        // the wrong location.
+        let backend = backend(Arc::new(MemoryJni::new()));
+        assert!(matches!(
+            backend
+                .rename(&saf("alpha.txt"), &saf("beta/renamed.txt"))
+                .await,
+            Err(VfsError::Unsupported(_))
+        ));
+        assert!(backend.metadata(&saf("alpha.txt")).await.is_ok());
+        assert!(matches!(
+            backend.metadata(&saf("beta/renamed.txt")).await,
+            Err(VfsError::NotFound(_))
+        ));
+
+        // Occupied destination names are refused, not overwritten or
+        // silently auto-renamed by the provider.
+        assert!(matches!(
+            backend.rename(&saf("alpha.txt"), &saf("virtual")).await,
+            Err(VfsError::Io(_))
+        ));
+        assert!(backend.metadata(&saf("alpha.txt")).await.is_ok());
+
+        // Renaming onto its own name is a no-op success.
+        backend
+            .rename(&saf("alpha.txt"), &saf("alpha.txt"))
+            .await
+            .expect("same-name rename");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_display_names_are_refused_never_guessed() {
+        // WS8 HIGH-5: two siblings share a display name. Every operation
+        // must refuse rather than acting on whichever row comes first —
+        // and `open` must not even reach the JNI seam.
+        let jni = Arc::new(MemoryJni::new());
+        let backend = backend(jni.clone());
+        jni.insert(ROOT, "dup.txt", SafKind::File, b"one", true, true);
+        jni.insert(ROOT, "dup.txt", SafKind::File, b"two", true, true);
+
+        assert!(matches!(
+            backend.metadata(&saf("dup.txt")).await,
+            Err(VfsError::Io(_))
+        ));
+        assert!(matches!(
+            backend.open_read(&saf("dup.txt")).await,
+            Err(VfsError::Io(_))
+        ));
+        assert_eq!(jni.open_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            backend.remove(&saf("dup.txt"), RemoveMode::Permanent).await,
+            Err(VfsError::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unregister_root_removes_allow_list_and_releases_grant() {
+        // WS8 MEDIUM-4 (Rust half): unregistering fails closed immediately
+        // and hands the persisted grant back via `SafJni::release`.
+        let jni = Arc::new(MemoryJni::new());
+        let backend = backend(jni.clone());
+        backend.unregister_root(ROOT).await.expect("unregister");
+        assert!(backend.roots().expect("roots").is_empty());
+        assert_eq!(
+            jni.released.lock().expect("released lock").as_slice(),
+            [ROOT.to_owned()]
+        );
+        assert!(matches!(
+            backend.read_dir(&VfsPath::saf(ROOT)).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
     }
 }

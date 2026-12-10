@@ -38,10 +38,23 @@ public final class SoveraBridge {
      * <p>Must be called after the Rust side has installed its JniFacade and
      * configured the a11y tree/intent seams; the posted injection happens on
      * the next UI-thread message.
+     *
+     * <p>The guard is keyed on Activity identity (WS8 MEDIUM-6): re-init
+     * against a <em>different</em> Activity instance disposes the stale
+     * binding first instead of silently ignoring the new host, so bridges
+     * never keep targeting a destroyed Activity after an undisposed
+     * recreation (process death, a missed exit path, or a configuration
+     * change outside {@code configChanges}).
      */
     public static synchronized void init(Activity host) {
-        if (host == null || attached) {
+        if (host == null) {
             return;
+        }
+        if (attached && activity == host) {
+            return;
+        }
+        if (attached) {
+            dispose();
         }
         activity = host;
         nativeAttach(host);
@@ -94,9 +107,12 @@ public final class SoveraBridge {
     // Java -> Rust. Implemented in gui/native/src/android/jni.rs.
     // ---------------------------------------------------------------------
 
+    // Package-private (WS8 LOW-10): JNI resolution is unaffected by Java
+    // visibility, and arbitrary in-process Java should not rewire the
+    // cached JavaVM/Activity refs behind the bridges' backs.
     /** Caches the JavaVM and the global refs in Rust. */
-    public static native void nativeAttach(Activity activity);
+    static native void nativeAttach(Activity activity);
 
     /** Clears the cached JavaVM, SafBridge class and Activity refs in Rust. */
-    public static native void nativeDetach();
+    static native void nativeDetach();
 }

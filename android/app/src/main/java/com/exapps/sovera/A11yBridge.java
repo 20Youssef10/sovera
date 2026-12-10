@@ -4,8 +4,8 @@
 package com.exapps.sovera;
 
 import android.app.Activity;
+import android.util.Log;
 import android.view.View;
-import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
  * Root-view helper for the AccessKit injected adapter (ADR-0016 D3, A11-4/A11-5).
@@ -22,6 +22,10 @@ public final class A11yBridge {
     }
 
     private static boolean injected;
+    // Identity of the Activity the one-shot guard belongs to (WS8
+    // MEDIUM-6): a bare boolean would keep blocking injection after the
+    // Activity is replaced without reset() running first.
+    private static Activity injectedActivity;
 
     private A11yBridge() {
     }
@@ -30,7 +34,12 @@ public final class A11yBridge {
      * Finds the root content view and posts injection to the UI thread.
      *
      * <p>Skips injection when the view already has an accessibility delegate
-     * (A11-5) so a hostile or pre-existing delegate is never replaced.
+     * (A11-5) so a hostile or pre-existing delegate is never replaced — but
+     * that skip is now logged (data-free) instead of silent (WS8 MEDIUM-8):
+     * a TalkBack user whose delegate pre-exists must leave a diagnostic a
+     * maintainer can find in logcat rather than an empty surface with no
+     * trace anywhere. Injection also re-runs when the Activity instance
+     * changed since the last successful injection.
      */
     public static void attach(Activity activity) {
         if (activity == null) {
@@ -38,16 +47,32 @@ public final class A11yBridge {
         }
         activity.runOnUiThread(() -> {
             View root = activity.findViewById(android.R.id.content);
-            if (root == null || injected) {
+            if (root == null) {
+                return;
+            }
+            if (injected && injectedActivity == activity) {
                 return;
             }
             if (root.getAccessibilityDelegate() != null) {
+                Log.w("SoveraA11y",
+                        "root view already has an accessibility delegate; "
+                                + "skipping AccessKit injection");
                 return;
+            }
+            if (injected && injectedActivity != activity) {
+                // Previous Activity is gone; drop its adapter before
+                // injecting against the new root view.
+                nativeReleaseA11y();
+                injected = false;
+                injectedActivity = null;
             }
             // The one-shot guard is set only after Rust confirms the adapter
             // was constructed; a failed injection stays retryable.
             if (nativeInjectA11y(root)) {
                 injected = true;
+                injectedActivity = activity;
+            } else {
+                Log.w("SoveraA11y", "native accessibility injection declined");
             }
         });
     }
@@ -58,28 +83,22 @@ public final class A11yBridge {
      * @return {@code true} only when injection succeeded, so Java can set its
      *         one-shot guard after the result rather than before the call.
      */
-    public static native boolean nativeInjectA11y(View root);
+    // Package-private (WS8 LOW-10): injection/release are bridge-internal;
+    // JNI resolution by mangled name is unaffected by Java visibility.
+    static native boolean nativeInjectA11y(View root);
 
     /** Drops the adapter so its accessibility delegate can be removed. */
-    public static native void nativeReleaseA11y();
+    static native void nativeReleaseA11y();
 
-    /**
-     * Applies a live-region property to a node info produced by the adapter.
-     * Kept as the single, explicit live-region entry point for any Java-owned
-     * status view; it is not an announcement mechanism.
-     */
-    public static void markLiveRegion(AccessibilityNodeInfo info, boolean assertive) {
-        if (info == null) {
-            return;
-        }
-        info.setLiveRegion(assertive
-                ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
-                : View.ACCESSIBILITY_LIVE_REGION_POLITE);
-    }
+    // WS8 LOW-10: the former markLiveRegion helper was dead code (zero
+    // callers) that invited exactly the announcement misuse the class
+    // contract forbids. Announcements stay exclusively in the AccessKit
+    // adapter's live-region handling; do not reintroduce a Java helper.
 
     /** Clears the one-shot guard and releases the native adapter. */
     public static synchronized void reset() {
         injected = false;
+        injectedActivity = null;
         nativeReleaseA11y();
     }
 }

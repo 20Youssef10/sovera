@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Explicit cleartext denial (WS8 LOW-3): the shell declares no INTERNET
+     permission and contains no network code, but the posture is now stated
+     rather than inherited from targetSdk defaults. If a future feature
+     needs networking, it must amend this file deliberately. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

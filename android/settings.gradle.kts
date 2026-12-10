@@ -7,9 +7,11 @@ pluginManagement {
 }
 
 dependencyResolutionManagement {
-    // The app module declares its own repositories; PREFER_PROJECT keeps that
-    // declaration legal (FAIL_ON_PROJECT_REPOS would fail configuration).
-    repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
+    // Repositories are declared exactly once, here (WS8 LOW-2): project
+    // build files must not widen resolution. FAIL_ON_PROJECT_REPOS makes
+    // any future module-level repositories{} block a configuration error,
+    // closing the silent project-injection hole PREFER_PROJECT allowed.
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
         mavenCentral()
