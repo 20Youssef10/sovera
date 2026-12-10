@@ -53,7 +53,9 @@ use sovera_vfs::{LocalBackend, VfsBackend};
 use thiserror::Error;
 
 pub use config::{BehaviourConfig, Config, ConfigError, UiConfig};
-pub use grants::{Capability, Grant, GrantError, GrantStore, scope_matches};
+pub use grants::{
+    Capability, Grant, GrantError, GrantStore, canonicalise_path_lexically, scope_matches,
+};
 pub use hooks::{HOOK_BUDGET, HookDecision, NoopHooks, OpContext, OpHook};
 pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};

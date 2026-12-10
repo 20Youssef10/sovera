@@ -27,6 +27,20 @@
 //! copies them onto the extension via
 //! `ExtensionManager::migrate_wildcard_grants`.
 //!
+//! Filesystem scopes are canonicalised before step 2/3 run, and the
+//! canonical path is the one opened afterwards (checked == opened):
+//! `.`/`..` segments resolve lexically, so `/docs/../../.ssh/id_rsa`
+//! never matches a `/docs/**` declaration. For local-scheme paths on
+//! backends that report symbolic links, symlink components are then
+//! resolved through backend metadata and the *resolved* path is what
+//! gets checked — a link inside a granted tree pointing outside it is
+//! denied. That walk is best-effort within the VFS abstraction: it
+//! cannot close the race between resolving a component and the backend
+//! opening it (a native no-follow open in the local backend would be
+//! needed for that), grants on symlinked prefixes must be written
+//! against the resolved prefix, and SAF/archive paths keep their
+//! backends' own containment instead of this walk.
+//!
 //! The gateway is also the [`HostCallHandler`] for WASM guest→host
 //! callbacks and the dispatch behind the JS tier: [`CapabilityGateway::
 //! host_call`] implements the same method whitelist and checks as the Lua
@@ -36,14 +50,17 @@
 //! handler trait, which carries no mounts).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(feature = "registry-http")]
 use std::time::Duration;
 
 use serde_json::Value;
-use sovera_core::{Capability as CoreCapability, GrantStore, MountTable, Store, scope_matches};
-use sovera_vfs::VfsPath;
+use sovera_core::{
+    Capability as CoreCapability, GrantStore, MountTable, Store, canonicalise_path_lexically,
+    scope_matches,
+};
+use sovera_vfs::{EntryKind, VfsBackend, VfsPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::manager::{ExtError, io_error};
@@ -88,9 +105,15 @@ fn capability_name(capability: &Capability) -> &'static str {
 /// JSON host-call dispatch below, so every tier enforces one cap.
 pub(crate) const HOST_CALL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Socket timeout for the minimal built-in HTTP client (see
-/// [`host_net_fetch`]).
+/// Total timeout for one `net.fetch` request (see [`host_net_fetch`]):
+/// ureq's global budget covers DNS, connect, TLS and reading the body,
+/// so a slow-dripping server cannot pin the host thread past it.
+#[cfg(feature = "registry-http")]
 const NET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum symbolic-link resolutions per filesystem host call before
+/// the path is refused (mirrors the usual kernel `MAXSYMLINKS` bound).
+const MAX_SYMLINK_RESOLUTIONS: usize = 40;
 
 /// Runs a backend future to completion on a throwaway current-thread
 /// runtime. Host functions execute on blocking threads (the Lua/JS
@@ -109,6 +132,124 @@ where
     runtime.block_on(future)
 }
 
+/// Parses `path`, resolves it for the scope check and runs the gateway
+/// check on the result — the single authority path shared by every
+/// filesystem host helper, so no tier can check one spelling and open
+/// another.
+///
+/// Resolution is, in order: [`VfsPath::parse`] (lexical `.`/`..`
+/// resolution for local paths, dot rejection for archive paths, opaque
+/// SAF payloads), then — for local-scheme paths on backends that
+/// report symbolic links — component-wise symlink resolution through
+/// backend metadata (see [`resolve_backend_symlinks`]). The returned
+/// path is exactly the path the caller must open, and the check runs
+/// on its string: a traversal spelling fails here as
+/// [`ExtError::NotGranted`] before any backend open happens.
+fn checked_fs_path(
+    gateway: &CapabilityGateway,
+    mounts: &MountTable,
+    ext_id: &str,
+    capability: &Capability,
+    path: &str,
+) -> Result<(VfsPath, Arc<dyn VfsBackend>), ExtError> {
+    let vpath = VfsPath::parse(path).map_err(io_error)?;
+    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
+    let vpath = resolve_backend_symlinks(&backend, vpath)?;
+    gateway.check(ext_id, capability, vpath.as_str())?;
+    Ok((vpath, backend))
+}
+
+/// Resolves symbolic-link components of a local-scheme path through
+/// backend metadata, returning the path the scope check (and the
+/// subsequent open) must use.
+///
+/// The walk is repeated from the root after every link substitution,
+/// because a link target may itself contain links; substitutions are
+/// capped at [`MAX_SYMLINK_RESOLUTIONS`]. A component whose metadata
+/// cannot be read (typically because it does not exist yet, as for a
+/// write target) ends the walk: nothing below a missing component can
+/// be a link on a local backend, and the remainder stays lexical. A
+/// link whose target the backend cannot report fails closed, because
+/// its target cannot be checked against the grant scope.
+///
+/// Limits, honestly: this covers the link structures visible at check
+/// time only. A component swapped for a link between this walk and the
+/// backend's open (TOCTOU), a grant written against a symlinked prefix
+/// (the resolved path will not match the unresolved spelling —
+/// fail-closed, grants should name the resolved prefix), and non-local
+/// schemes (SAF/archive containment is the backends' own job) are
+/// residual risks documented here rather than silently claimed away.
+fn resolve_backend_symlinks(
+    backend: &Arc<dyn VfsBackend>,
+    vpath: VfsPath,
+) -> Result<VfsPath, ExtError> {
+    if vpath.scheme() != "local" || !backend.capabilities().symlink {
+        return Ok(vpath);
+    }
+    block_on(resolve_symlink_components(Arc::clone(backend), vpath))
+}
+
+/// The async component walk behind [`resolve_backend_symlinks`].
+async fn resolve_symlink_components(
+    backend: Arc<dyn VfsBackend>,
+    vpath: VfsPath,
+) -> Result<VfsPath, ExtError> {
+    let mut current = vpath.as_str().to_owned();
+    'resolve: for _ in 0..MAX_SYMLINK_RESOLUTIONS {
+        let absolute = current.starts_with('/');
+        let components: Vec<&str> = current.split('/').filter(|part| !part.is_empty()).collect();
+        let mut prefix = if absolute { "/".to_owned() } else { String::new() };
+        for (index, component) in components.iter().enumerate() {
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            let Ok(prefix_path) = VfsPath::parse(&prefix) else {
+                break;
+            };
+            let Ok(entry) = backend.metadata(&prefix_path).await else {
+                break;
+            };
+            if let EntryKind::Symlink { target } = entry.kind {
+                let Some(target) = target else {
+                    return Err(io_error(format!(
+                        "{vpath}: symbolic link with an unreadable target \
+                         cannot be verified against the grant scope"
+                    )));
+                };
+                let parent = if absolute {
+                    if index == 0 {
+                        "/".to_owned()
+                    } else {
+                        format!("/{}", components[..index].join("/"))
+                    }
+                } else {
+                    components[..index].join("/")
+                };
+                let joined = if target.starts_with('/') || parent.is_empty() {
+                    target
+                } else if parent == "/" {
+                    format!("/{target}")
+                } else {
+                    format!("{parent}/{target}")
+                };
+                let remainder = components[index + 1..].join("/");
+                let combined = if remainder.is_empty() {
+                    joined
+                } else {
+                    format!("{joined}/{remainder}")
+                };
+                current = canonicalise_path_lexically(&combined);
+                continue 'resolve;
+            }
+        }
+        return VfsPath::parse(&current).map_err(io_error);
+    }
+    Err(io_error(format!(
+        "{vpath}: too many symbolic-link levels while resolving the grant scope"
+    )))
+}
+
 /// Reads `path` for `ext_id` after the gateway check (FsRead). Shared by
 /// the Lua host and the JSON host-call dispatch (extracted from lua.rs in
 /// M6 so both tiers run identical authority + backend code).
@@ -119,9 +260,13 @@ pub(crate) fn host_fs_read_bytes(
     path: &str,
 ) -> Result<Vec<u8>, ExtError> {
     let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
+    let (vpath, backend) = checked_fs_path(
+        gateway,
+        mounts,
+        ext_id,
+        &Capability::FsRead(path.clone()),
+        &path,
+    )?;
     block_on(async move {
         let reader = backend.open_read(&vpath).await.map_err(io_error)?;
         let mut buf = Vec::new();
@@ -146,10 +291,13 @@ pub(crate) fn host_fs_list_names(
     ext_id: &str,
     path: &str,
 ) -> Result<Vec<String>, ExtError> {
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsRead(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
+    let (vpath, backend) = checked_fs_path(
+        gateway,
+        mounts,
+        ext_id,
+        &Capability::FsRead(path.to_owned()),
+        path,
+    )?;
     block_on(async move {
         let entries = backend.read_dir(&vpath).await.map_err(io_error)?;
         Ok(entries.into_iter().map(|entry| entry.name).collect())
@@ -171,9 +319,13 @@ pub(crate) fn host_fs_write_bytes(
         )));
     }
     let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
+    let (vpath, backend) = checked_fs_path(
+        gateway,
+        mounts,
+        ext_id,
+        &Capability::FsWrite(path.clone()),
+        &path,
+    )?;
     block_on(async move {
         let mut writer = backend.open_write(&vpath).await.map_err(io_error)?;
         writer.write_all(&content).await.map_err(io_error)?;
@@ -191,90 +343,242 @@ pub(crate) fn host_fs_mkdir(
     ext_id: &str,
     path: &str,
 ) -> Result<(), ExtError> {
-    let path = path.to_owned();
-    gateway.check(ext_id, &Capability::FsWrite(path.clone()), &path)?;
-    let vpath = VfsPath::parse(&path).map_err(io_error)?;
-    let backend = mounts.backend_for(&vpath).map_err(io_error)?;
+    let (vpath, backend) = checked_fs_path(
+        gateway,
+        mounts,
+        ext_id,
+        &Capability::FsWrite(path.to_owned()),
+        path,
+    )?;
     block_on(async move {
         backend.create_dir(&vpath, true).await.map_err(io_error)?;
         Ok(())
     })
 }
 
-/// Minimal HTTP/1.0 GET (the v0 limits from the Lua host apply unchanged):
-/// plain `http://` only, `https://` unsupported, status must be 2xx, body
-/// capped at [`HOST_CALL_MAX_BYTES`]. Callers must run the gateway
-/// NetFetch check first.
+/// Fetches `url` for an extension after the gateway NetFetch check:
+/// https only, global addresses only, status must be 2xx, redirects
+/// are never followed, and the body is capped at
+/// [`HOST_CALL_MAX_BYTES`] under one total timeout.
+///
+/// Egress policy (the SSRF half of the sandbox promise): plain
+/// `http://` is refused outright — cleartext must not carry extension
+/// traffic, and an `http` scope in a manifest therefore fails closed
+/// here rather than downgrading. The host is resolved first and every
+/// resulting address must be globally routable (see
+/// [`is_non_global_ip`]): private, loopback, link-local (including
+/// `169.254.169.254`), CGNAT, documentation, benchmarking, multicast
+/// and reserved ranges are refused before any connection is attempted,
+/// for IP literals and DNS results alike (the system resolver decodes
+/// integer/octal IPv4 spellings into the addresses checked here on
+/// common platforms, and a spelling it cannot resolve fails closed
+/// below). There is deliberately no "the scope named it" exception in
+/// this helper: its signature carries no grant scope (the Lua/JS
+/// callers in `lua.rs`/`js.rs` pass only the URL), and a wildcard
+/// grant must never be able to authorise a metadata address, so the
+/// denial is unconditional and fail-closed. Extensions that need a
+/// LAN or loopback service are refused until a scope-aware exception
+/// can be plumbed through every tier.
+///
+/// HTTPS itself rides the same rustls-backed `ureq` stack as the
+/// registry transport (feature `registry-http`, on for the desktop
+/// faces), with `https_only`, zero redirects (a redirect to any other
+/// host would be a fresh, unchecked egress) and a global timeout;
+/// without that feature every fetch fails closed. Residual limit,
+/// honestly stated: the egress check resolves the host and `ureq`
+/// resolves it again to connect, so a hostile DNS answer that flips
+/// between the two lookups (rebinding) is not fully excluded — pinning
+/// the checked socket address into the TLS dial would close it, but
+/// `ureq` exposes no such hook. The check still removes the direct
+/// and same-answer cases, which is the exploitable bulk of SSRF here.
 pub(crate) fn host_net_fetch(url: &str) -> Result<String, ExtError> {
-    if url.starts_with("https://") {
-        return Err(io_error(
-            "https net.fetch is not supported by the host http client",
-        ));
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| io_error(format!("only http:// URLs are supported: {url}")))?;
     if url.chars().any(|c| c.is_control() || c == ' ') {
         return Err(io_error(format!("malformed URL: {url}")));
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, tail)) => (authority, format!("/{tail}")),
-        None => (rest, "/".to_owned()),
-    };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.contains('[') {
-        return Err(io_error("IPv6 literal URLs are not supported"));
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") {
+        return Err(io_error(
+            "cleartext http:// net.fetch is refused; https:// is required",
+        ));
+    }
+    if !lower.starts_with("https://") {
+        return Err(io_error(format!(
+            "only https:// URLs are supported for net.fetch: {url}"
+        )));
+    }
+    let rest = &url["https://".len()..];
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(io_error(format!(
+            "userinfo in net.fetch URLs is refused: {url}"
+        )));
+    }
+    let (host, port) = parse_url_authority(authority, url)?;
+    let _resolved = resolve_and_check_egress(&host, port)?;
+    fetch_https(url)
+}
+
+/// Performs the https GET itself (the egress policy above has
+/// already passed). Behind the `registry-http` feature this is the
+/// rustls-backed `ureq` stack; without it every fetch fails closed.
+#[cfg(feature = "registry-http")]
+fn fetch_https(url: &str) -> Result<String, ExtError> {
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(NET_TIMEOUT))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|error| io_error(format!("net.fetch {url}: {error}")))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(io_error(format!("net.fetch {url}: http status {status}")));
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(HOST_CALL_MAX_BYTES + 1)
+        .read_to_vec()
+        .map_err(|error| io_error(format!("net.fetch {url}: {error}")))?;
+    if bytes.len() as u64 > HOST_CALL_MAX_BYTES {
+        return Err(io_error(format!(
+            "net.fetch {url}: response exceeds the {HOST_CALL_MAX_BYTES} byte cap"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Without `registry-http` there is no TLS client in this build, so
+/// https fetches fail closed rather than downgrading to cleartext.
+#[cfg(not(feature = "registry-http"))]
+fn fetch_https(url: &str) -> Result<String, ExtError> {
+    let _ = url;
+    Err(io_error(
+        "https net.fetch is not available in this build \
+         (the registry-http feature is disabled)",
+    ))
+}
+
+/// Splits a URL authority into `(host, port)`, defaulting the port to
+/// 443 (https). Bracketed IPv6 literals keep their inner address as
+/// the host; anything malformed (empty host, a stray bracket, an
+/// unbracketed multi-colon host, a non-numeric or zero port) is refused.
+fn parse_url_authority(authority: &str, url: &str) -> Result<(String, u16), ExtError> {
+    let malformed = || io_error(format!("malformed URL authority in {url}"));
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (inner, tail) = rest.split_once(']').ok_or_else(malformed)?;
+        if inner.parse::<IpAddr>().is_err() {
+            return Err(malformed());
+        }
+        let port = if tail.is_empty() {
+            443
+        } else {
+            tail.strip_prefix(':')
+                .ok_or_else(malformed)?
+                .parse::<u16>()
+                .map_err(|_| malformed())?
+        };
+        if port == 0 {
+            return Err(malformed());
+        }
+        return Ok((inner.to_owned(), port));
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return Err(malformed());
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => {
-            let port: u16 = port
-                .parse()
-                .map_err(|_| io_error(format!("invalid port in URL: {url}")))?;
-            (host.to_owned(), port)
+            if host.contains(':') {
+                return Err(malformed());
+            }
+            let port: u16 = port.parse().map_err(|_| malformed())?;
+            (host, port)
         }
-        None => (authority.to_owned(), 80),
+        None => (authority, 443),
     };
-    if host.is_empty() {
-        return Err(io_error(format!("missing host in URL: {url}")));
+    if host.is_empty() || port == 0 {
+        return Err(malformed());
     }
+    Ok((host.to_owned(), port))
+}
 
-    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(io_error)?;
-    stream
-        .set_read_timeout(Some(NET_TIMEOUT))
-        .map_err(io_error)?;
-    stream
-        .set_write_timeout(Some(NET_TIMEOUT))
-        .map_err(io_error)?;
-    let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: sovera-ext (host call)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes()).map_err(io_error)?;
+/// Resolves `(host, port)` and refuses the fetch when *any* answer is
+/// a non-global address (checking all answers, not just the one the
+/// dial might pick, keeps a mixed DNS answer from smuggling a private
+/// address past the check).
+fn resolve_and_check_egress(host: &str, port: u16) -> Result<Vec<SocketAddr>, ExtError> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| io_error(format!("net.fetch: cannot resolve {host}:{port}: {error}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(io_error(format!("net.fetch: no addresses for {host}")));
+    }
+    for addr in &addrs {
+        if is_non_global_ip(addr.ip()) {
+            return Err(io_error(format!(
+                "net.fetch egress refused: {host} resolves to non-global address {}",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(addrs)
+}
 
-    let mut raw = Vec::new();
-    stream
-        .take(HOST_CALL_MAX_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(io_error)?;
-    if raw.len() as u64 > HOST_CALL_MAX_BYTES {
-        return Err(io_error(format!(
-            "response exceeds the {HOST_CALL_MAX_BYTES} byte cap"
-        )));
+/// Whether `ip` is outside globally routable space: unspecified,
+/// loopback, private, link-local, shared/CGNAT, documentation,
+/// benchmarking, multicast or reserved — in either family. IPv4-mapped
+/// IPv6 addresses are judged by their embedded IPv4 address, so
+/// `::ffff:127.0.0.1` cannot slip past as a "v6" address.
+fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_global_ipv4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // IPv4-mapped ::ffff:a.b.c.d is judged by its embedded
+            // IPv4 address, never by its v6 spelling.
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_non_global_ipv4(embedded);
+            }
+            // Only 2000::/3 is global unicast; everything else
+            // (::/128, ::1, fc00::/7, fe80::/10, ff00::/8, 100::/64,
+            // ...) is non-global by construction.
+            !((s[0] & 0xe000) == 0x2000)
+                // Documentation, benchmarking and Teredo space inside
+                // 2000::/3, plus 6to4 (embeds an IPv4 address) and
+                // ORCHIDv2 identifiers.
+                || (s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] <= 0x0002))
+                || s[0] == 0x2002
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+        }
     }
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| ExtError::Protocol("malformed http response".to_owned()))?;
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let status_line = head.lines().next().unwrap_or("");
-    let status: u32 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|token| token.parse().ok())
-        .ok_or_else(|| ExtError::Protocol("malformed http status line".to_owned()))?;
-    if !(200..300).contains(&status) {
-        return Err(io_error(format!("http status {status}")));
-    }
-    Ok(String::from_utf8_lossy(&raw[header_end + 4..]).into_owned())
+}
+
+/// The IPv4 half of [`is_non_global_ip`], by CIDR block.
+fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0 // 0.0.0.0/8 "this network"
+        || a == 10 // 10.0.0.0/8 private
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local (cloud metadata)
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 private
+        || (a == 192 && b == 168) // 192.168.0.0/16 private
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF special
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+        || a >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
 }
 
 /// Extracts a string parameter for a JSON host call: `params[key]` when
@@ -420,7 +724,10 @@ impl CapabilityGateway {
     ///
     /// The capability value's own scope string is advisory; `scope` is
     /// the concrete requested scope that must match both the manifest
-    /// declaration and a user grant.
+    /// declaration and a user grant. Matching canonicalises scopes
+    /// lexically ([`scope_matches`]), and the filesystem host helpers
+    /// additionally resolve local symlinks before calling this, so the
+    /// checked string is the resolved path that gets opened.
     ///
     /// # Errors
     ///
@@ -695,7 +1002,7 @@ mod tests {
 
     use sovera_core::{Capability as CoreCapability, GrantStore, Store};
 
-    use super::CapabilityGateway;
+    use super::{CapabilityGateway, host_net_fetch, is_non_global_ip};
     use crate::manager::ExtError;
     use crate::{Capability, ExtensionManifest, ExtensionTier};
 
@@ -1041,5 +1348,309 @@ mod tests {
             &json!({"path": "/data/alpha.txt"}),
         );
         assert!(matches!(denied, Err(ExtError::NotGranted(_))));
+    }
+
+    #[test]
+    fn traversal_spellings_are_denied_by_check_and_host_calls() {
+        use serde_json::json;
+        use sovera_core::MountTable;
+        use sovera_testkit::MemoryVfs;
+        use sovera_vfs::VfsBackend;
+
+        let (gateway, grants, _store) = setup();
+        gateway.register_manifest(manifest(
+            "dev.example.test",
+            vec![
+                Capability::FsRead("/data/**".to_owned()),
+                Capability::FsWrite("/data/**".to_owned()),
+            ],
+        ));
+        gateway.set_enabled("dev.example.test", true);
+        grants
+            .grant_subject("dev.example.test", CoreCapability::FsRead, "/data/**")
+            .expect("grant read");
+        grants
+            .grant_subject("dev.example.test", CoreCapability::FsWrite, "/data/**")
+            .expect("grant write");
+
+        // Direct checks canonicalise too: even a caller that bypasses
+        // the host helpers cannot smuggle `..` past the scope rule.
+        for escaped in [
+            "/data/../secret.txt",
+            "/data/../../.ssh/id_rsa",
+            "/data-evil/secret.txt",
+        ] {
+            let checked = gateway.check(
+                "dev.example.test",
+                &Capability::FsRead(escaped.to_owned()),
+                escaped,
+            );
+            assert!(
+                matches!(checked, Err(ExtError::NotGranted(_))),
+                "{escaped} must be denied by check: {checked:?}"
+            );
+        }
+
+        let mut vfs = MemoryVfs::new();
+        vfs.insert_dir("/data");
+        vfs.insert_file("/data/alpha.txt", b"hello");
+        vfs.insert_file("/secret.txt", b"secret");
+        let mounts = MountTable::with_default_backend(Arc::new(vfs) as Arc<dyn VfsBackend>);
+
+        for escaped in [
+            "/data/../secret.txt",
+            "/data/sub/../../secret.txt",
+            "/data/../",
+        ] {
+            let read = gateway.host_call(
+                &mounts,
+                "dev.example.test",
+                "fs.read",
+                &json!({"path": escaped}),
+            );
+            assert!(
+                matches!(read, Err(ExtError::NotGranted(_))),
+                "{escaped} must be denied: {read:?}"
+            );
+        }
+        let written = gateway.host_call(
+            &mounts,
+            "dev.example.test",
+            "fs.write",
+            &json!({"path": "/data/sub/../../evil.txt", "content": "x"}),
+        );
+        assert!(matches!(written, Err(ExtError::NotGranted(_))));
+
+        // The same logical inside paths spelled with dot segments are
+        // still served — the opened path is the canonical one checked.
+        for inside in ["/data/alpha.txt", "/data/./alpha.txt", "/data//alpha.txt"] {
+            let read = gateway.host_call(
+                &mounts,
+                "dev.example.test",
+                "fs.read",
+                &json!({"path": inside}),
+            );
+            assert_eq!(read.expect("inside read"), json!("hello"), "{inside}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_components_are_resolved_before_the_grant_check() {
+        use serde_json::json;
+        use sovera_core::MountTable;
+        use sovera_vfs::{LocalBackend, VfsBackend};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Canonical root first, so grant spellings and resolved paths
+        // agree even where the system temp dir itself is a symlink
+        // (for example /var -> /private/var on macOS).
+        let root = std::fs::canonicalize(dir.path()).expect("canonical root");
+        let docs = root.join("docs");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&docs).expect("create docs");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(docs.join("real.txt"), b"real").expect("write real file");
+        std::fs::write(outside.join("secret.txt"), b"secret").expect("write secret file");
+        std::os::unix::fs::symlink(&outside, docs.join("link")).expect("directory symlink");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), docs.join("file-link"))
+            .expect("file symlink");
+
+        let (gateway, grants, _store) = setup();
+        let docs_scope = format!("{}/**", docs.display());
+        gateway.register_manifest(manifest(
+            "dev.example.test",
+            vec![
+                Capability::FsRead(docs_scope.clone()),
+                Capability::FsWrite(docs_scope.clone()),
+            ],
+        ));
+        gateway.set_enabled("dev.example.test", true);
+        grants
+            .grant_subject("dev.example.test", CoreCapability::FsRead, &docs_scope)
+            .expect("grant read");
+        grants
+            .grant_subject("dev.example.test", CoreCapability::FsWrite, &docs_scope)
+            .expect("grant write");
+        let mounts =
+            MountTable::with_default_backend(Arc::new(LocalBackend::new()) as Arc<dyn VfsBackend>);
+
+        let read = |path: &std::path::Path| {
+            gateway.host_call(
+                &mounts,
+                "dev.example.test",
+                "fs.read",
+                &json!({"path": path.display().to_string()}),
+            )
+        };
+        assert_eq!(read(&docs.join("real.txt")).expect("real read"), json!("real"));
+        // Through a symlinked directory, and through a file symlink:
+        // the lexical path is inside the grant, the resolved path is
+        // not, so both must be denied before any open.
+        for escaped in [docs.join("link").join("secret.txt"), docs.join("file-link")] {
+            let result = read(&escaped);
+            assert!(
+                matches!(result, Err(ExtError::NotGranted(_))),
+                "{} must be denied: {result:?}",
+                escaped.display()
+            );
+        }
+        let link_new = docs.join("link").join("new.txt");
+        let written = gateway.host_call(
+            &mounts,
+            "dev.example.test",
+            "fs.write",
+            &json!({"path": link_new.display().to_string(), "content": "x"}),
+        );
+        assert!(matches!(written, Err(ExtError::NotGranted(_))));
+        assert!(
+            !outside.join("new.txt").exists(),
+            "denied symlink write must not create the target file"
+        );
+
+        // A plain write inside the granted tree still works.
+        let written = gateway.host_call(
+            &mounts,
+            "dev.example.test",
+            "fs.write",
+            &json!({"path": docs.join("made.txt").display().to_string(), "content": "made"}),
+        );
+        assert_eq!(written.expect("inside write"), json!(true));
+        assert_eq!(
+            std::fs::read(docs.join("made.txt")).expect("read back"),
+            b"made"
+        );
+    }
+
+    #[test]
+    fn non_global_ip_classification_covers_both_families() {
+        use std::net::IpAddr;
+
+        for denied in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "127.255.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "192.0.2.10",
+            "198.18.0.1",
+            "198.51.100.10",
+            "203.0.113.10",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12::1",
+            "ff02::1",
+            "100::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = denied.parse().expect("parse test address");
+            assert!(is_non_global_ip(ip), "{denied} must be classified non-global");
+        }
+        for allowed in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "11.0.0.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "192.169.0.1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "::ffff:93.184.216.34",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("parse test address");
+            assert!(!is_non_global_ip(ip), "{allowed} must stay global");
+        }
+    }
+
+    #[test]
+    fn net_fetch_refuses_cleartext_userinfo_and_non_global_targets() {
+        // Cleartext is refused before any resolution happens.
+        let http = host_net_fetch("http://93.184.216.34/feed").expect_err("http refused");
+        assert!(
+            matches!(&http, ExtError::Io(msg) if msg.contains("cleartext")),
+            "{http:?}"
+        );
+
+        // Userinfo smuggling is refused outright.
+        let userinfo =
+            host_net_fetch("https://user@93.184.216.34/feed").expect_err("userinfo refused");
+        assert!(
+            matches!(&userinfo, ExtError::Io(msg) if msg.contains("userinfo")),
+            "{userinfo:?}"
+        );
+
+        // Literal non-global https targets are refused from the
+        // resolved address, without any connection attempt (parsing a
+        // literal needs no DNS, so these stay fast and offline).
+        for url in [
+            "https://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/",
+            "https://192.168.1.1/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+        ] {
+            let err = host_net_fetch(url).expect_err("non-global https refused");
+            assert!(
+                matches!(&err, ExtError::Io(msg) if msg.contains("non-global")),
+                "{url}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn granted_cleartext_loopback_fetch_still_fails_at_the_egress_policy() {
+        use serde_json::json;
+        use sovera_core::MountTable;
+
+        // A manifest and grant that *do* cover cleartext loopback
+        // still cannot fetch: the gateway scope check passes, then
+        // the egress policy refuses cleartext/non-global targets.
+        let (gateway, grants, _store) = setup();
+        gateway.register_manifest(manifest(
+            "dev.example.net",
+            vec![Capability::NetFetch("http://127.0.0.1/**".to_owned())],
+        ));
+        gateway.set_enabled("dev.example.net", true);
+        grants
+            .grant_subject(
+                "dev.example.net",
+                CoreCapability::NetFetch,
+                "http://127.0.0.1/**",
+            )
+            .expect("grant net");
+
+        let mounts = MountTable::new();
+        let fetched = gateway.host_call(
+            &mounts,
+            "dev.example.net",
+            "net.fetch",
+            &json!({"url": "http://127.0.0.1/feed"}),
+        );
+        assert!(
+            matches!(&fetched, Err(ExtError::Io(msg)) if msg.contains("cleartext")),
+            "granted cleartext loopback must fail closed: {fetched:?}"
+        );
+
+        let fetched = gateway.host_call(
+            &mounts,
+            "dev.example.net",
+            "net.fetch",
+            &json!({"url": "https://127.0.0.1/feed"}),
+        );
+        // The https loopback URL is outside the http manifest scope,
+        // so the gateway denies it before egress is even consulted.
+        assert!(matches!(fetched, Err(ExtError::NotGranted(_))));
     }
 }

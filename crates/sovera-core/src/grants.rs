@@ -25,9 +25,10 @@ use std::str::FromStr;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use sovera_vfs::VfsPath;
 use thiserror::Error;
 
-use crate::store::{Store, StoreError, sql, unix_now};
+use crate::store::{sql, unix_now, Store, StoreError};
 
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS grants (
@@ -337,12 +338,20 @@ impl GrantStore {
     /// either directly (subject rows for exactly `subject`) or via a
     /// [`WILDCARD_SUBJECT`] row.
     ///
-    /// Scopes are compared as written, with no normalisation: callers must
-    /// pass a normalised path (as produced by [`sovera_vfs::VfsPath`]) and a
-    /// scope in the same form. See [`scope_matches`] for the matching rule.
-    /// Deny by default: no matching grant means `false`. Rows held by other
-    /// subjects — including [`CORE_SUBJECT`] rows when `subject` is an
-    /// extension id — never satisfy the check.
+    /// Scopes and the requested path are lexically canonicalised before
+    /// comparison (see [`canonicalise_path_lexically`] and
+    /// [`scope_matches`]), so a path spelled with `.`/`..` segments or a
+    /// trailing slash resolves to the same target a caller would open.
+    /// Canonicalisation is textual only: it does not resolve symbolic
+    /// links, so a path *through* a symlinked directory onto a target
+    /// outside every granted prefix can still pass this check. Hosts
+    /// that open local paths for an extension must resolve backend
+    /// symlinks themselves and check the resolved path (the extension
+    /// gateway does); see the residual-risk note on
+    /// [`canonicalise_path_lexically`]. Deny by default: no matching
+    /// grant means `false`. Rows held by other subjects — including
+    /// [`CORE_SUBJECT`] rows when `subject` is an extension id — never
+    /// satisfy the check.
     ///
     /// # Errors
     ///
@@ -444,15 +453,48 @@ fn ensure_schema(store: &Store) -> Result<(), GrantError> {
     Ok(())
 }
 
-/// Matches a stored `scope` against a normalised `path`.
+/// Lexically canonicalises a scope or requested path for matching.
+///
+/// This is the textual half of [`VfsPath::canonicalise_path_lexically`],
+/// exposed for scope-shaped strings (filesystem paths, but also origin
+/// URLs such as `https://api.example.com/**` prefixes): `.` components
+/// are dropped, `..` pops the previous component (clamping at the root
+/// or at a pinned scheme authority), duplicate separators collapse and
+/// a trailing separator is dropped. `/docs/../../.ssh/id_rsa`
+/// canonicalises to `/.ssh/id_rsa`, so it cannot match a `/docs/**`
+/// scope, and `/docs-evil` stays a sibling of — never inside — `/docs`
+/// because the `/` boundary is checked after canonicalisation.
+///
+/// Residual limits, honestly: canonicalisation is lexical and does not
+/// resolve symbolic links, does not treat `\` as a separator (a
+/// backslash-bearing Windows spelling therefore fails closed against
+/// `/`-separated scopes rather than being normalised), and resolving
+/// `link/..` can differ from the kernel when `link` is a symlink.
+/// Filesystem-aware hosts must resolve symlinks through their backend
+/// and run [`scope_matches`] (via the grant check) on the resolved
+/// path; the extension gateway does exactly that for local backends.
+pub fn canonicalise_path_lexically(input: &str) -> String {
+    VfsPath::canonicalise_path_lexically(input)
+}
+
+/// Matches a stored `scope` against a requested `path`.
+///
+/// Both sides are lexically canonicalised first (see
+/// [`canonicalise_path_lexically`]), so traversal spellings resolve to
+/// their real target before the rule below applies — in particular a
+/// `/docs/**` scope does not authorise `/docs/../../.ssh/id_rsa`,
+/// `/docs/../etc/passwd` or the sibling prefix `/docs-evil`, while
+/// `/docs/./a.txt`, `/docs/sub/../a.txt` and `/docs/a.txt/` do match
+/// as the same file the caller would open.
 ///
 /// The rule, in order:
 ///
 /// 1. `"*"` matches every path.
-/// 2. An exact scope matches that path and nothing below it.
+/// 2. An exact scope matches that (canonical) path and nothing below it.
 /// 3. A scope ending in `"/**"` matches its prefix itself and everything
 ///    below it, at any depth. `/home/sam/**` matches `/home/sam`,
-///    `/home/sam/Downloads` and `/home/sam/Downloads/a.txt`.
+///    `/home/sam/Downloads` and `/home/sam/Downloads/a.txt`, but not
+///    `/home/samantha/a.txt`.
 /// 4. A scope ending in `"/*"` matches only direct children of its prefix.
 ///    `/home/sam/*` matches `/home/sam/a.txt` but not
 ///    `/home/sam/Downloads/a.txt`.
@@ -460,34 +502,59 @@ fn ensure_schema(store: &Store) -> Result<(), GrantError> {
 ///
 /// Matching is textual and path-separator aware; it does not touch the
 /// filesystem, so a grant on a path that no longer exists still matches.
+/// Symlink traversal is *not* covered here (see
+/// [`canonicalise_path_lexically`]): a path through a symlinked
+/// component must be resolved by the opening host before it is checked.
 pub fn scope_matches(scope: &str, path: &str) -> bool {
     if scope == WILDCARD_ALL {
         return true;
     }
-    if scope == path {
-        return true;
-    }
     if let Some(prefix) = scope.strip_suffix("/**") {
-        return path == prefix
-            || (path.starts_with(prefix) && path[prefix.len()..].starts_with('/'));
+        let prefix = canonicalise_path_lexically(prefix);
+        let path = canonicalise_path_lexically(path);
+        return scope_prefix_contains(&prefix, &path);
     }
     if let Some(prefix) = scope.strip_suffix("/*") {
-        let Some(rest) = path.strip_prefix(prefix) else {
-            return false;
-        };
-        let Some(child) = rest.strip_prefix('/') else {
-            return false;
-        };
-        return !child.is_empty() && !child.contains('/');
+        let prefix = canonicalise_path_lexically(prefix);
+        let path = canonicalise_path_lexically(path);
+        return is_direct_child_of(&prefix, &path);
     }
-    false
+    canonicalise_path_lexically(scope) == canonicalise_path_lexically(path)
+}
+
+/// Whether canonical `path` is canonical `prefix` itself or lies below
+/// it at a `/` boundary (so `/docs` contains neither `/docs-evil` nor,
+/// after canonicalisation, anything a `..` segment smuggled out).
+fn scope_prefix_contains(prefix: &str, path: &str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        // A `/**` scope: every absolute path is below the root.
+        return path.starts_with('/');
+    }
+    let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+    path == prefix || (path.starts_with(prefix) && path[prefix.len()..].starts_with('/'))
+}
+
+/// Whether canonical `path` is a direct child of canonical `prefix`.
+fn is_direct_child_of(prefix: &str, path: &str) -> bool {
+    let prefix = if prefix == "/" {
+        ""
+    } else {
+        prefix.strip_suffix('/').unwrap_or(prefix)
+    };
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(child) = rest.strip_prefix('/') else {
+        return false;
+    };
+    !child.is_empty() && !child.contains('/')
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
-    use super::{Capability, GrantError, GrantStore, scope_matches};
+    use super::{scope_matches, Capability, GrantError, GrantStore};
 
     #[test]
     fn capability_names_round_trip() {
@@ -538,45 +605,152 @@ mod tests {
     }
 
     #[test]
+    fn canonicalise_path_lexically_resolves_dot_segments() {
+        let cases = [
+            ("/docs/../../.ssh/id_rsa", "/.ssh/id_rsa"),
+            ("/docs/../etc/passwd", "/etc/passwd"),
+            ("/docs/./a.txt", "/docs/a.txt"),
+            ("/docs/sub/../a.txt", "/docs/a.txt"),
+            ("/docs//a.txt/", "/docs/a.txt"),
+            ("/docs/", "/docs"),
+            ("/a/b/../../c", "/c"),
+            ("/../../etc/passwd", "/etc/passwd"),
+            ("docs/../../etc", "../etc"),
+            ("./a", "a"),
+            // Scheme authorities stay pinned during resolution.
+            ("https://example.com/a/../b", "https://example.com/b"),
+            ("sovera://local/docs/../etc", "sovera://local/etc"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                super::canonicalise_path_lexically(input),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_matching_resists_traversal_and_prefix_tricks() {
+        // `..` climbs out of a recursive scope no matter how it is spelled.
+        assert!(!scope_matches("/docs/**", "/docs/../../.ssh/id_rsa"));
+        assert!(!scope_matches("/docs/**", "/docs/../etc/passwd"));
+        assert!(!scope_matches("/docs/**", "/docs/sub/../../etc/passwd"));
+        assert!(!scope_matches("/docs/**", "/./docs/../docs-evil/x"));
+        assert!(!scope_matches("/home/sam/**", "/home/sam/../etc/passwd"));
+        assert!(!scope_matches("/docs/**", "/../../etc/passwd"));
+        assert!(!scope_matches("/docs/**", "docs/../../etc/passwd"));
+        // Sibling prefixes share text but not a `/` boundary.
+        assert!(!scope_matches("/docs/**", "/docs-evil"));
+        assert!(!scope_matches("/docs/**", "/docs-evil/secret"));
+        assert!(!scope_matches("/docs/*", "/docs-evil"));
+        // Direct-child scopes lose children to `..` climbs too.
+        assert!(!scope_matches("/docs/*", "/docs/../docs2/secret"));
+        assert!(!scope_matches("/docs/*", "/docs/sub/../sub/a.txt"));
+        assert!(!scope_matches("/home/sam/*", "/home/sam/.."));
+        // Origin scopes: a different host, or a userinfo-disguised host,
+        // is not the granted origin.
+        assert!(!scope_matches(
+            "https://api.example.com/**",
+            "https://api.example.com.evil/feed"
+        ));
+        assert!(!scope_matches(
+            "https://api.example.com/**",
+            "https://evil.example.com@api.example.com/feed"
+        ));
+
+        // The same logical file spelled with dot segments, duplicate
+        // separators or a trailing slash still matches — canonicalising
+        // must not over-deny, because the opener resolves these the same
+        // way when no symlink component is involved.
+        assert!(scope_matches("/docs/**", "/docs/./a.txt"));
+        assert!(scope_matches("/docs/**", "/docs/sub/../a.txt"));
+        assert!(scope_matches("/docs/**", "/docs//a.txt"));
+        assert!(scope_matches("/docs/**", "/docs/a.txt/"));
+        assert!(scope_matches("/docs/**", "/docs/"));
+        assert!(scope_matches("/docs/*", "/docs/./a.txt"));
+        assert!(scope_matches("/docs/*", "/docs/sub/../a.txt"));
+        // Exact scopes compare after canonicalisation, trailing slash
+        // included.
+        assert!(scope_matches("/docs", "/docs/"));
+        assert!(scope_matches("/docs/", "/docs"));
+        assert!(scope_matches("/docs", "/docs/./"));
+        // Dot resolution inside an origin stays inside that origin.
+        assert!(scope_matches(
+            "https://api.example.com/**",
+            "https://api.example.com/./feed"
+        ));
+        assert!(scope_matches(
+            "https://api.example.com/**",
+            "https://api.example.com/a/../feed"
+        ));
+    }
+
+    #[test]
+    fn check_subject_resolves_traversal_before_matching() {
+        let store = GrantStore::open_in_memory().expect("open store");
+        store
+            .grant_subject("dev.example.a", Capability::FsRead, "/docs/**")
+            .expect("grant docs");
+
+        for escaped in [
+            "/docs/../../.ssh/id_rsa",
+            "/docs/../etc/passwd",
+            "/docs/sub/../../../etc/passwd",
+            "/docs-evil/secret",
+        ] {
+            assert!(
+                !store
+                    .check_subject("dev.example.a", Capability::FsRead, escaped)
+                    .expect("check escaped path"),
+                "{escaped} must not be authorised by /docs/**"
+            );
+        }
+        for inside in [
+            "/docs/a.txt",
+            "/docs/./a.txt",
+            "/docs/sub/../a.txt",
+            "/docs/",
+        ] {
+            assert!(
+                store
+                    .check_subject("dev.example.a", Capability::FsRead, inside)
+                    .expect("check inside path"),
+                "{inside} must stay authorised by /docs/**"
+            );
+        }
+    }
+
+    #[test]
     fn check_uses_the_stored_scope() {
         let store = GrantStore::open_in_memory().expect("open store");
 
         store
             .grant(Capability::FsRead, "/home/sam")
             .expect("grant exact");
-        assert!(
-            store
-                .check(Capability::FsRead, "/home/sam")
-                .expect("check exact")
-        );
-        assert!(
-            !store
-                .check(Capability::FsRead, "/home/sam/a.txt")
-                .expect("exact scope must not cover descendants")
-        );
+        assert!(store
+            .check(Capability::FsRead, "/home/sam")
+            .expect("check exact"));
+        assert!(!store
+            .check(Capability::FsRead, "/home/sam/a.txt")
+            .expect("exact scope must not cover descendants"));
 
         store
             .grant(Capability::FsWrite, "/home/sam/**")
             .expect("grant recursive");
-        assert!(
-            store
-                .check(Capability::FsWrite, "/home/sam/Downloads/a.txt")
-                .expect("check recursive")
-        );
+        assert!(store
+            .check(Capability::FsWrite, "/home/sam/Downloads/a.txt")
+            .expect("check recursive"));
 
         store
             .grant(Capability::FsTrash, "/home/sam/*")
             .expect("grant direct child");
-        assert!(
-            store
-                .check(Capability::FsTrash, "/home/sam/a.txt")
-                .expect("check direct child")
-        );
-        assert!(
-            !store
-                .check(Capability::FsTrash, "/home/sam/Downloads/a.txt")
-                .expect("direct child scope must not cover grandchildren")
-        );
+        assert!(store
+            .check(Capability::FsTrash, "/home/sam/a.txt")
+            .expect("check direct child"));
+        assert!(!store
+            .check(Capability::FsTrash, "/home/sam/Downloads/a.txt")
+            .expect("direct child scope must not cover grandchildren"));
     }
 
     #[test]
@@ -586,11 +760,9 @@ mod tests {
             .grant(Capability::NetFetch, "*")
             .expect("grant wildcard");
 
-        assert!(
-            store
-                .check(Capability::NetFetch, "https://example.invalid/feed")
-                .expect("check wildcard")
-        );
+        assert!(store
+            .check(Capability::NetFetch, "https://example.invalid/feed")
+            .expect("check wildcard"));
     }
 
     #[test]
@@ -600,11 +772,9 @@ mod tests {
             .grant(Capability::FsRead, "/home/sam/**")
             .expect("grant read");
 
-        assert!(
-            !store
-                .check(Capability::FsWrite, "/home/sam/a.txt")
-                .expect("different capability must be denied")
-        );
+        assert!(!store
+            .check(Capability::FsWrite, "/home/sam/a.txt")
+            .expect("different capability must be denied"));
     }
 
     #[test]
@@ -617,26 +787,18 @@ mod tests {
             .grant(Capability::FsRead, "/tmp/**")
             .expect("grant second");
 
-        assert!(
-            store
-                .revoke(Capability::FsRead, "/home/sam/**")
-                .expect("revoke first")
-        );
-        assert!(
-            !store
-                .check(Capability::FsRead, "/home/sam/a.txt")
-                .expect("revoked scope must be denied")
-        );
-        assert!(
-            store
-                .check(Capability::FsRead, "/tmp/a.txt")
-                .expect("other scope must survive")
-        );
-        assert!(
-            !store
-                .revoke(Capability::FsRead, "/home/sam/**")
-                .expect("second revoke is a no-op")
-        );
+        assert!(store
+            .revoke(Capability::FsRead, "/home/sam/**")
+            .expect("revoke first"));
+        assert!(!store
+            .check(Capability::FsRead, "/home/sam/a.txt")
+            .expect("revoked scope must be denied"));
+        assert!(store
+            .check(Capability::FsRead, "/tmp/a.txt")
+            .expect("other scope must survive"));
+        assert!(!store
+            .revoke(Capability::FsRead, "/home/sam/**")
+            .expect("second revoke is a no-op"));
     }
 
     #[test]
@@ -677,11 +839,9 @@ mod tests {
         }
 
         let reopened = GrantStore::open(&path).expect("reopen store");
-        assert!(
-            reopened
-                .check(Capability::ExtLoadNative, "/opt/sovera/ext/sample.so")
-                .expect("check persisted grant")
-        );
+        assert!(reopened
+            .check(Capability::ExtLoadNative, "/opt/sovera/ext/sample.so")
+            .expect("check persisted grant"));
         assert_eq!(reopened.list().expect("list persisted grants").len(), 1);
     }
 
@@ -693,22 +853,16 @@ mod tests {
         store
             .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
             .expect("grant a");
-        assert!(
-            store
-                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-                .expect("exact subject check")
-        );
-        assert!(
-            !store
-                .check_subject("dev.example.b", Capability::FsRead, "/data/x.txt")
-                .expect("other subject must not inherit a's grant")
-        );
+        assert!(store
+            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+            .expect("exact subject check"));
+        assert!(!store
+            .check_subject("dev.example.b", Capability::FsRead, "/data/x.txt")
+            .expect("other subject must not inherit a's grant"));
         // Core-subject legacy checks must not see extension-subject rows.
-        assert!(
-            !store
-                .check(Capability::FsRead, "/data/x.txt")
-                .expect("core must not see a's grant")
-        );
+        assert!(!store
+            .check(Capability::FsRead, "/data/x.txt")
+            .expect("core must not see a's grant"));
 
         store
             .grant_subject(WILDCARD_SUBJECT, Capability::FsRead, "/wild/**")
@@ -721,11 +875,9 @@ mod tests {
                 "wildcard row must satisfy {subject}"
             );
         }
-        assert!(
-            store
-                .check(Capability::FsRead, "/wild/x.txt")
-                .expect("legacy core check sees wildcard rows")
-        );
+        assert!(store
+            .check(Capability::FsRead, "/wild/x.txt")
+            .expect("legacy core check sees wildcard rows"));
 
         // Legacy grant delegates to the core subject.
         store
@@ -737,11 +889,9 @@ mod tests {
         assert_eq!(core_rows.len(), 1);
         assert_eq!(core_rows[0].subject, super::CORE_SUBJECT);
         assert_eq!(store.list().expect("legacy list"), core_rows);
-        assert!(
-            !store
-                .check_subject("dev.example.a", Capability::FsWrite, "/core/x.txt")
-                .expect("core rows must not authorise an extension")
-        );
+        assert!(!store
+            .check_subject("dev.example.a", Capability::FsWrite, "/core/x.txt")
+            .expect("core rows must not authorise an extension"));
 
         // list_subject is exact-only: a's rows do not leak into b's list,
         // and wildcard rows are listed under "*" itself.
@@ -762,26 +912,18 @@ mod tests {
         );
 
         // Revoking one subject leaves the others untouched.
-        assert!(
-            store
-                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
-                .expect("revoke a")
-        );
-        assert!(
-            !store
-                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-                .expect("a revoked")
-        );
-        assert!(
-            store
-                .check_subject("dev.example.b", Capability::FsRead, "/wild/x.txt")
-                .expect("wildcard row survives a's revoke")
-        );
-        assert!(
-            !store
-                .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
-                .expect("second revoke is a no-op")
-        );
+        assert!(store
+            .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+            .expect("revoke a"));
+        assert!(!store
+            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+            .expect("a revoked"));
+        assert!(store
+            .check_subject("dev.example.b", Capability::FsRead, "/wild/x.txt")
+            .expect("wildcard row survives a's revoke"));
+        assert!(!store
+            .revoke_subject("dev.example.a", Capability::FsRead, "/data/**")
+            .expect("second revoke is a no-op"));
     }
 
     #[test]
@@ -823,20 +965,16 @@ mod tests {
         assert_eq!(migrated[0].granted_at, 41);
         // Migrated rows still authorise checks (exact-or-wildcard), for the
         // core subject too.
-        assert!(
-            grants
-                .check(Capability::FsRead, "/data/x.txt")
-                .expect("migrated grant checks")
-        );
-        assert!(
-            grants
-                .check_subject(
-                    "dev.example.any",
-                    Capability::NetFetch,
-                    "https://x.invalid/"
-                )
-                .expect("wildcard subject checks for any subject")
-        );
+        assert!(grants
+            .check(Capability::FsRead, "/data/x.txt")
+            .expect("migrated grant checks"));
+        assert!(grants
+            .check_subject(
+                "dev.example.any",
+                Capability::NetFetch,
+                "https://x.invalid/"
+            )
+            .expect("wildcard subject checks for any subject"));
         let version: i32 = grants
             .store()
             .connection()
@@ -857,11 +995,9 @@ mod tests {
         reopened
             .grant_subject("dev.example.a", Capability::FsRead, "/data/**")
             .expect("per-subject grant after migration");
-        assert!(
-            reopened
-                .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
-                .expect("per-subject check after migration")
-        );
+        assert!(reopened
+            .check_subject("dev.example.a", Capability::FsRead, "/data/x.txt")
+            .expect("per-subject check after migration"));
         // The new primary key keeps the wildcard and per-subject rows apart.
         assert_eq!(
             reopened

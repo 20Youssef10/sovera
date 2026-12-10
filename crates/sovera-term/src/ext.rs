@@ -14,10 +14,13 @@
 //!
 //! Face-specific behaviour on top of the manager:
 //!
-//! - `install` grants every scoped manifest capability after printing them
-//!   (the grant prompt for this non-interactive face; `--yes-grant-all` is
-//!   the scripted consent flag) and enables the extension. `--dry-run`
-//!   copies and grants nothing.
+//! - `install` without `--yes-grant-all` prints the manifest
+//!   capabilities and installs nothing — the same print-and-stop consent
+//!   gate as the registry paths (`--yes-grant-all` is the scripted
+//!   consent flag for the grant step, for this non-interactive face).
+//!   With the flag it installs, grants every scoped manifest capability
+//!   and enables the extension. `--dry-run` copies and grants nothing
+//!   either way.
 //! - `install`/`update`/`enable` refuse the native tier with B's
 //!   `TierNotImplemented` message before any state changes (the JS tier
 //!   loads in this build via sovera-ext's default `js` feature — see
@@ -40,14 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
+use sovera_core::{scope_matches, Capability as CoreCapability, GrantStore, Store};
 use sovera_ext::{
-    Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
-    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryClient, RegistryEntry,
-    RegistryIndex, UreqTransport, install_from_index, parse_manifest, verify_index,
+    install_from_index, parse_manifest, verify_index, Capability as ExtCapability,
+    CapabilityGateway, ExtError, ExtStatus, ExtensionManager, ExtensionManifest, ExtensionTier,
+    RegistryClient, RegistryEntry, RegistryIndex, UreqTransport, PRODUCTION_REGISTRY_PUBKEY,
 };
 
-use crate::{CliError, SCHEMA_VERSION, render_command_json};
+use crate::{render_command_json, CliError, SCHEMA_VERSION};
 
 /// Directory holding user configuration and state.
 ///
@@ -405,6 +408,12 @@ fn info_with(manager: &ExtensionManager, id: &str, json: bool) -> Result<String,
 }
 
 /// `sovera ext install <path> [--dry-run] [--yes-grant-all]`.
+///
+/// Without `--yes-grant-all` this only prints the manifest
+/// capabilities and installs nothing (dry-run-shaped output, exit 0),
+/// exactly like the registry install paths; with the flag it
+/// installs, grants every scoped capability and enables the
+/// extension. `--dry-run` never installs or grants.
 pub fn run_ext_install(
     path: &str,
     dry_run: bool,
@@ -421,13 +430,18 @@ fn install_with(
     grant_all: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let _ = grant_all; // Consent flag for scripts; grants always follow the printed list.
     let (src_dir, manifest) = read_source(src)?;
     refuse_unavailable_tier(&manifest)?;
     require_entry_file(&src_dir, &manifest)?;
     let dest = manager.root().join(&manifest.id);
     let capabilities: Vec<String> = manifest.capabilities.iter().map(capability_label).collect();
-    if dry_run {
+    if dry_run || !grant_all {
+        // Print-and-stop, exactly like the registry install paths
+        // below: without the consent flag the capabilities are shown
+        // but nothing is installed, granted or enabled. Printing a
+        // list to a non-interactive stdout is not consent, so the
+        // unconditional grant this replaced silently persisted
+        // fs.write/net.fetch grants for an untrusted local extension.
         let result = ExtInstallResult {
             id: manifest.id.clone(),
             installed: false,
@@ -436,7 +450,7 @@ fn install_with(
             root: dest.display().to_string(),
             capabilities,
         };
-        return render_install(&result, true, json);
+        return render_install(&result, true, !grant_all, json);
     }
     let installed = manager
         .install_dir(&src_dir)
@@ -457,12 +471,18 @@ fn install_with(
         root: dest.display().to_string(),
         capabilities,
     };
-    render_install(&result, false, json)
+    render_install(&result, false, false, json)
 }
 
+/// Renders an install outcome. `dry_run` is the preview rendering (the
+/// JSON envelope's `dry_run` flag, and "would install" in human
+/// output); `needs_consent` marks the preview taken because
+/// `--yes-grant-all` was missing, so the human line says how to
+/// actually install instead of implying the grants already happened.
 fn render_install(
     result: &ExtInstallResult,
     dry_run: bool,
+    needs_consent: bool,
     json: bool,
 ) -> Result<String, CliError> {
     if json {
@@ -472,17 +492,18 @@ fn render_install(
         for capability in &result.capabilities {
             output.push_str(&format!("grant {capability}\n"));
         }
-        output.push_str(&format!(
-            "{} {} {} (enabled={})\n",
-            if dry_run {
-                "would install"
-            } else {
-                "installed"
-            },
-            result.id,
-            result.root,
-            result.enabled
-        ));
+        if dry_run {
+            output.push_str(&format!("would install {} {}", result.id, result.root));
+            if needs_consent {
+                output.push_str("; re-run with --yes-grant-all to install and grant");
+            }
+            output.push('\n');
+        } else {
+            output.push_str(&format!(
+                "installed {} {} (enabled={})\n",
+                result.id, result.root, result.enabled
+            ));
+        }
         Ok(output)
     }
 }
@@ -1123,7 +1144,9 @@ mod tests {
         let root = dir.path().join("extensions");
         let manager = test_manager(&root);
 
-        let output = install_with(&manager, &src, false, false, true).expect("install");
+        // Real installs require the consent flag (see the gate test
+        // below); this round-trip drives the granted path.
+        let output = install_with(&manager, &src, false, true, true).expect("install");
         let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
         assert_eq!(document["schema_version"], 1);
         assert_eq!(document["command"], "ext.install");
@@ -1134,24 +1157,20 @@ mod tests {
 
         let status = manager.info("dev.example.tagger").expect("status");
         assert!(status.enabled && !status.needs_regrant);
-        assert!(
-            manager
-                .gateway()
-                .grants()
-                .check_subject(
-                    "dev.example.tagger",
-                    CoreCapability::FsRead,
-                    &format!("{scope}/a.txt")
-                )
-                .expect("per-extension grant check")
-        );
-        assert!(
-            !manager
-                .gateway()
-                .grants()
-                .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
-                .expect("core grant check")
-        );
+        assert!(manager
+            .gateway()
+            .grants()
+            .check_subject(
+                "dev.example.tagger",
+                CoreCapability::FsRead,
+                &format!("{scope}/a.txt")
+            )
+            .expect("per-extension grant check"));
+        assert!(!manager
+            .gateway()
+            .grants()
+            .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
+            .expect("core grant check"));
 
         let listed = list_with(&manager, true).expect("list json");
         let document: serde_json::Value = serde_json::from_str(&listed).expect("valid JSON");
@@ -1172,6 +1191,85 @@ mod tests {
         assert_eq!(document["result"]["enabled"], false);
         let enabled = toggle_with(&manager, "dev.example.tagger", true, false).expect("enable");
         assert_eq!(enabled, "dev.example.tagger enabled=true\n");
+    }
+
+    #[test]
+    fn install_without_grant_flag_prints_capabilities_and_installs_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scope = format!("{}/**", dir.path().display());
+        let src = write_source_ext(
+            dir.path(),
+            "src-v1",
+            "dev.example.tagger",
+            "0.1.0",
+            "script",
+            "main.lua",
+            &read_capability_block(&scope),
+        );
+        let root = dir.path().join("extensions");
+        let manager = test_manager(&root);
+
+        // JSON preview: capabilities listed, dry-run shaped, and no
+        // state changes behind it — nothing installed, granted or
+        // enabled (the ws3 H-1 regression: printing is not consent).
+        let output = install_with(&manager, &src, false, false, true).expect("install preview");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["command"], "ext.install");
+        assert_eq!(document["dry_run"], true);
+        assert_eq!(document["result"]["installed"], false);
+        assert_eq!(document["result"]["granted"], false);
+        assert_eq!(document["result"]["enabled"], false);
+        assert_eq!(
+            document["result"]["capabilities"][0],
+            format!("fs.read {scope}")
+        );
+        assert!(
+            manager.list().is_empty(),
+            "nothing installed without the flag"
+        );
+        assert!(
+            !manager
+                .gateway()
+                .grants()
+                .check_subject(
+                    "dev.example.tagger",
+                    CoreCapability::FsRead,
+                    &format!("{scope}/a.txt")
+                )
+                .expect("grant check"),
+            "no grant may be persisted without the flag"
+        );
+        assert!(
+            !root.join("dev.example.tagger").exists(),
+            "no extension tree may be copied without the flag"
+        );
+
+        // Human preview lists the would-be grants and says how to
+        // consent, without claiming an install happened.
+        let human = install_with(&manager, &src, false, false, false).expect("human preview");
+        assert!(
+            human.contains(&format!("grant fs.read {scope}\n")),
+            "{human}"
+        );
+        assert!(
+            human.contains("would install dev.example.tagger"),
+            "{human}"
+        );
+        assert!(
+            human.contains("re-run with --yes-grant-all to install and grant"),
+            "{human}"
+        );
+        assert!(manager.list().is_empty(), "human preview installs nothing");
+
+        // With the flag, the same source installs, grants and enables.
+        let output = install_with(&manager, &src, false, true, true).expect("consented install");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["dry_run"], false);
+        assert_eq!(document["result"]["installed"], true);
+        assert_eq!(document["result"]["granted"], true);
+        assert_eq!(document["result"]["enabled"], true);
+        let status = manager.info("dev.example.tagger").expect("status");
+        assert!(status.enabled && !status.needs_regrant);
     }
 
     #[test]
@@ -1196,7 +1294,7 @@ mod tests {
         assert_eq!(document["result"]["installed"], false);
         assert!(manager.list().is_empty(), "dry run must not install");
 
-        install_with(&manager, &src, false, false, true).expect("install");
+        install_with(&manager, &src, false, true, true).expect("install");
 
         let widened_caps = format!(
             "[[capabilities]]\nkind = \"fs-write\"\nvalue = \"{}/out/**\"\n",
@@ -1280,7 +1378,7 @@ mod tests {
             "main.js",
             "",
         );
-        install_with(&manager, &src_js, false, false, true).expect("js tier installs");
+        install_with(&manager, &src_js, false, true, true).expect("js tier installs");
         let status = manager.info("dev.example.js").expect("js info");
         assert_eq!(status.tier, ExtensionTier::Js);
         manager.remove("dev.example.js").expect("remove js");

@@ -60,6 +60,13 @@ impl VfsPath {
     ///   archive, where `<oid>` is 32 lowercase hex characters (ADR-0017);
     /// - any absolute or relative OS path.
     ///
+    /// Local forms (the `local` scheme and plain OS paths) are lexically
+    /// canonicalised: `.`/`..` components are resolved and duplicate or
+    /// trailing separators dropped, so the stored path never carries a
+    /// traversal segment for a backend (or a grant check) to misread.
+    /// SAF payloads stay opaque byte-for-byte, and archive inners keep
+    /// rejecting `.`/`..` outright.
+    ///
     /// Returns [`VfsError::Unsupported`] for unknown schemes and
     /// [`VfsError::InvalidPath`] for empty or malformed input. A raw
     /// `content://` URI without the `sovera://saf/` prefix is *not* a VFS path;
@@ -137,7 +144,7 @@ impl VfsPath {
                 format!("/{tail}")
             };
             return Ok(Self {
-                inner: normalise(&absolute),
+                inner: Self::canonicalise_path_lexically(&absolute),
             });
         }
 
@@ -154,7 +161,7 @@ impl VfsPath {
         }
 
         Ok(Self {
-            inner: normalise(input),
+            inner: Self::canonicalise_path_lexically(input),
         })
     }
 
@@ -300,11 +307,90 @@ impl VfsPath {
     /// Builds a path from an OS path without validation.
     ///
     /// This is infallible because callers already hold a `Path`; non-UTF-8
-    /// components are replaced lossily.
+    /// components are replaced lossily. The text is lexically canonicalised
+    /// (see [`VfsPath::canonicalise_path_lexically`]), so `.` and `..`
+    /// components from a caller-built OS path are resolved in the stored
+    /// form rather than retained for the backend to interpret.
     pub fn local(path: impl AsRef<Path>) -> Self {
         let text = path.as_ref().to_string_lossy();
         Self {
-            inner: normalise(&text),
+            inner: Self::canonicalise_path_lexically(&text),
+        }
+    }
+
+    /// Lexically canonicalises a path-like string without touching the
+    /// filesystem: duplicate `/` separators collapse, a trailing separator
+    /// is dropped (except at the root), `.` components are removed and
+    /// `..` components pop the previous component.
+    ///
+    /// An absolute path clamps at the root, so `/docs/../../etc/passwd`
+    /// canonicalises to `/etc/passwd` and can never match a `/docs/**`
+    /// scope. A relative path instead keeps leading `..` components it
+    /// cannot pop. A `<scheme>://<authority>` prefix (and a Windows drive
+    /// prefix such as `C:`) is pinned: dot segments are resolved only in
+    /// the part after it, so `https://example.com/a/../b` canonicalises
+    /// within its origin and `sovera://local/docs/../etc` keeps `local`.
+    ///
+    /// This is the canonicalisation applied to local [`VfsPath`] values
+    /// and, through `sovera-core`'s grant scopes, to capability scope
+    /// matching. It is deliberately *lexical only*: it does not resolve
+    /// symbolic links (the VFS abstraction has no filesystem-level
+    /// `realpath` operation a scope check could share), it treats `/` as
+    /// the only separator, and resolving `link/..` lexically can differ
+    /// from the kernel's result when `link` is a symbolic link. Callers
+    /// that open the canonicalised path (as the extension gateway does)
+    /// still check exactly the path they open; residual symlink risk is
+    /// documented at those call sites.
+    pub fn canonicalise_path_lexically(input: &str) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        if let Some(pinned) = pinned_scheme_prefix(input) {
+            let (scheme, authority, remainder) = pinned;
+            if remainder.is_empty() {
+                return input.to_owned();
+            }
+            let segments = resolve_path_segments(remainder.split('/'), true);
+            let mut output = String::with_capacity(input.len());
+            output.push_str(scheme);
+            output.push_str(authority);
+            if segments.is_empty() {
+                output.push('/');
+            } else {
+                output.push('/');
+                output.push_str(&segments.join("/"));
+            }
+            return output;
+        }
+        let bytes = input.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = &input[..2];
+            let rest = &input[2..];
+            let absolute = rest.starts_with('/');
+            let segments = resolve_path_segments(rest.split('/'), absolute);
+            if absolute {
+                if segments.is_empty() {
+                    return format!("{drive}/");
+                }
+                return format!("{drive}/{}", segments.join("/"));
+            }
+            if segments.is_empty() {
+                return drive.to_owned();
+            }
+            return format!("{drive}{}", segments.join("/"));
+        }
+        let absolute = input.starts_with('/');
+        let segments = resolve_path_segments(input.split('/'), absolute);
+        if absolute {
+            if segments.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", segments.join("/"))
+            }
+        } else if segments.is_empty() {
+            ".".to_owned()
+        } else {
+            segments.join("/")
         }
     }
 
@@ -439,8 +525,63 @@ fn validate_archive_inner(inner: &str, input: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Splits off a pinned `<scheme>://<authority>` prefix, if `input` has one.
+///
+/// Returns `(prefix-including-://, authority, remainder)` where `remainder`
+/// is empty or starts with `/`. A single-letter scheme is not treated as a
+/// scheme at all: `C://...` is a drive path, handled by the drive branch of
+/// [`VfsPath::canonicalise_path_lexically`]. Anything before `://` that is
+/// not a plausible scheme (empty, or containing separators or other
+/// punctuation) leaves the whole string to plain resolution.
+fn pinned_scheme_prefix(input: &str) -> Option<(&str, &str, &str)> {
+    let scheme_end = input.find("://")?;
+    let scheme = &input[..scheme_end];
+    if scheme.is_empty()
+        || scheme.len() == 1
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let prefix = &input[..scheme_end + 3];
+    let after = &input[scheme_end + 3..];
+    let authority_len = after.find('/').unwrap_or(after.len());
+    let (authority, remainder) = after.split_at(authority_len);
+    Some((prefix, authority, remainder))
+}
+
+/// Resolves `.` and `..` in one pass over `/`-separated components.
+///
+/// Empty components (duplicate or trailing separators) and `.` are
+/// dropped. `..` pops the previous component; when there is nothing to
+/// pop it is dropped for absolute paths (clamping at the root or pinned
+/// prefix) and kept for relative paths.
+fn resolve_path_segments<'a>(parts: impl Iterator<Item = &'a str>, absolute: bool) -> Vec<&'a str> {
+    let mut segments: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if matches!(segments.last(), Some(&last) if last != "..") {
+                    segments.pop();
+                } else if !absolute {
+                    segments.push("..");
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    segments
+}
+
 /// Collapses duplicate separators and removes a trailing separator (except for
 /// the filesystem root). No filesystem access and no `.`/`..` resolution.
+///
+/// This separator-only form is now used solely for archive inner paths,
+/// whose `.`/`..` components are rejected before construction (so the
+/// infallible archive constructor keeps quarantining them). Local paths
+/// use [`VfsPath::canonicalise_path_lexically`] instead.
 fn normalise(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut previous_separator = false;
@@ -463,7 +604,7 @@ fn normalise(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SAF_URI_PREFIX, VfsPath};
+    use super::{VfsPath, SAF_URI_PREFIX};
     use crate::VfsError;
 
     const SAF_ROOT: &str =
@@ -729,5 +870,134 @@ mod tests {
         // path: the result must not parse back.
         assert!(VfsPath::parse(VfsPath::archive("not-hex", "a.txt").as_ref()).is_err());
         assert!(VfsPath::parse(VfsPath::archive(ARCHIVE_OID, "../evil").as_ref()).is_err());
+    }
+
+    #[test]
+    fn local_paths_resolve_dot_segments_lexically() {
+        // Traversal out of a granted-looking prefix resolves to the real
+        // lexical target instead of surviving into the stored path.
+        assert_eq!(
+            VfsPath::parse("/docs/../../.ssh/id_rsa")
+                .expect("traversal path")
+                .as_str(),
+            "/.ssh/id_rsa"
+        );
+        assert_eq!(
+            VfsPath::parse("/docs/../etc/passwd")
+                .expect("parent path")
+                .as_str(),
+            "/etc/passwd"
+        );
+        assert_eq!(
+            VfsPath::parse("/a/b/../../c")
+                .expect("climbing path")
+                .as_str(),
+            "/c"
+        );
+        // `..` at the root clamps instead of escaping above it.
+        assert_eq!(
+            VfsPath::parse("/../../etc/passwd")
+                .expect("root path")
+                .as_str(),
+            "/etc/passwd"
+        );
+        // Dot segments, duplicate separators and trailing slashes.
+        assert_eq!(
+            VfsPath::parse("/docs/./sub//a.txt/")
+                .expect("dotted path")
+                .as_str(),
+            "/docs/sub/a.txt"
+        );
+        assert_eq!(
+            VfsPath::parse("/docs/sub/../a.txt")
+                .expect("inner parent")
+                .as_str(),
+            "/docs/a.txt"
+        );
+        assert_eq!(
+            VfsPath::parse("/a/..").expect("rooted parent").as_str(),
+            "/"
+        );
+        // The URI form resolves the same way.
+        assert_eq!(
+            VfsPath::parse("sovera://local/tmp/../etc")
+                .expect("local URI")
+                .as_str(),
+            "/etc"
+        );
+        // Sibling-prefix names are ordinary components, never collapsed.
+        assert_eq!(
+            VfsPath::parse("/docs-evil/secret")
+                .expect("sibling path")
+                .as_str(),
+            "/docs-evil/secret"
+        );
+        // Relative paths keep leading `..` they cannot pop.
+        assert_eq!(
+            VfsPath::parse("a/b/../c")
+                .expect("relative parent")
+                .as_str(),
+            "a/c"
+        );
+        assert_eq!(VfsPath::parse("./a").expect("relative dot").as_str(), "a");
+        assert_eq!(
+            VfsPath::parse("../a").expect("relative escape").as_str(),
+            "../a"
+        );
+        assert_eq!(
+            VfsPath::parse("a/../../b")
+                .expect("relative climbing")
+                .as_str(),
+            "../b"
+        );
+        // The trusted constructor canonicalises identically.
+        assert_eq!(
+            VfsPath::local(std::path::Path::new("/a/./b/../c")).as_str(),
+            "/a/c"
+        );
+    }
+
+    #[test]
+    fn canonicalise_path_lexically_pins_scheme_and_drive_prefixes() {
+        let cases = [
+            // (input, expected)
+            ("/docs/../../.ssh/id_rsa", "/.ssh/id_rsa"),
+            ("/docs//a.txt/", "/docs/a.txt"),
+            ("", ""),
+            ("/", "/"),
+            (".", "."),
+            ("a/..", "."),
+            // A scheme authority is pinned: `..` cannot pop the host,
+            // and resolution stays inside the origin.
+            ("https://example.com/a/../b", "https://example.com/b"),
+            ("https://example.com/../evil", "https://example.com/evil"),
+            ("https://example.com", "https://example.com"),
+            ("https://example.com/", "https://example.com/"),
+            ("sovera://local/docs/../etc", "sovera://local/etc"),
+            // Drive prefixes are pinned the same way.
+            ("C:/docs/../etc", "C:/etc"),
+            ("C:/../etc", "C:/etc"),
+            ("C:a/../b", "C:b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                VfsPath::canonicalise_path_lexically(input),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_join_resolves_dot_segments_in_the_joined_part() {
+        let base = VfsPath::parse("/tmp/base").expect("base");
+        assert_eq!(
+            base.join("sub/../file.txt").expect("local join").as_str(),
+            "/tmp/base/file.txt"
+        );
+        assert_eq!(
+            base.join("./file.txt").expect("local dot join").as_str(),
+            "/tmp/base/file.txt"
+        );
     }
 }
