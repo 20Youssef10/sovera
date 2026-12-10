@@ -18,8 +18,12 @@
 //! that no Rust unwind may cross into the JVM.
 //!
 //! Descriptor ownership stays in `sovera-vfs`: this adapter validates the
-//! detached `jint`; `owned_fd_from_jint(fd)` is called only for non-negative
-//! descriptors, by `SafBackend` (single safe wrapper, single unsafe block).
+//! detached `jint` (never returning a negative fd) and satisfies the
+//! detach-and-transfer terms of `SafJni::open`. The conversion itself is
+//! `sovera_vfs::saf::owned_fd_from_jint`, an `unsafe fn` (WS2 C-1) whose
+//! caller must guarantee a valid, exclusively owned, detached descriptor —
+//! a contract only `SafBackend`'s `open` closures can discharge, which is
+//! why the single unsafe block lives there and not in this adapter.
 
 #![allow(unsafe_code)]
 
@@ -446,6 +450,21 @@ impl SafJni for AndroidSafBridge {
             ) {
                 Ok(_) => Ok(()),
                 Err(_) => Err(pending_exception(env, "SafBridge.persist")),
+            }
+        })
+    }
+
+    fn release(&self, uri: &str) -> Result<(), VfsError> {
+        with_jni(|env, class| {
+            let jni_uri = new_string(env, uri, "allocate URI")?;
+            match env.call_static_method(
+                class,
+                "release",
+                "(Ljava/lang/String;)V",
+                &[(&jni_uri).into()],
+            ) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(pending_exception(env, "SafBridge.release")),
             }
         })
     }
@@ -1063,25 +1082,37 @@ pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafResult(
 fn native_on_saf_permissions_impl(
     env: *mut jni::sys::JNIEnv,
     uris: JObject<'static>,
+    flags: JObject<'static>,
 ) -> Result<(), JniBridgeError> {
     let mut env = env_from_raw(env)?;
     let array = JObjectArray::from(uris);
     let values =
         java_strings(&mut env, &array).map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+    // Per-URI grant bits parallel to `values` (WS8 MEDIUM-2): a null,
+    // empty or short `int[]` reads back as no bits, which downstream
+    // treats conservatively as "unknown" (never as a write claim).
+    let grant_flags = read_grant_flags(&mut env, flags);
     if let Some(bridge) = facade() {
-        bridge.on_saf_permissions_changed(&values);
+        bridge.on_saf_permissions_changed(&values, &grant_flags);
     }
     Ok(())
 }
 
+/// `SafBridge.nativeOnSafPermissions(String[], int[])`.
+///
+/// The `int[]` carries the live READ/WRITE grant bits for each URI in the
+/// `String[]` (computed Java-side by `reconcilePermissions` via
+/// `grantedFlags`, which probes the URI and its tree ancestor), so restored
+/// roots keep their write capability instead of silently losing it.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafPermissions(
     env: *mut jni::sys::JNIEnv,
     _class: jclass,
     uris: JObject<'static>,
+    flags: JObject<'static>,
 ) {
     run_guarded("nativeOnSafPermissions", || {
-        native_on_saf_permissions_impl(env, uris)
+        native_on_saf_permissions_impl(env, uris, flags)
     });
 }
 

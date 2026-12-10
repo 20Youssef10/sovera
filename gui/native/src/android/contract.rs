@@ -139,7 +139,13 @@ pub trait JniFacade: Send + Sync + 'static {
     fn on_saf_result(&self, request: SafRequestKind, uris: &[String]);
 
     /// Java reconciled persisted grants on resume; stale roots must be dropped.
-    fn on_saf_permissions_changed(&self, uris: &[String]);
+    ///
+    /// `granted_flags` runs parallel to `uris`: entry *i* is the live
+    /// `Intent.FLAG_GRANT_*` bitmask held for `uris[i]` at reconciliation
+    /// time (WS8 MEDIUM-2), so a restored root keeps its persisted
+    /// READ/WRITE bits. A shorter slice (or zeros) means "unknown" for the
+    /// missing entries and must never be read as a capability claim.
+    fn on_saf_permissions_changed(&self, uris: &[String], granted_flags: &[i32]);
 
     /// A SAF picker, grant or provider operation failed.
     fn on_saf_failure(&self, request: SafRequestKind, message: &str);
@@ -390,7 +396,10 @@ pub enum JniEvent {
         request: SafRequestKind,
         uris: Vec<String>,
     },
-    SafPermissions(Vec<String>),
+    SafPermissions {
+        uris: Vec<String>,
+        granted_flags: Vec<i32>,
+    },
     SafFailure {
         request: SafRequestKind,
         message: String,
@@ -432,11 +441,14 @@ impl JniFacade for FakeJni {
             });
     }
 
-    fn on_saf_permissions_changed(&self, uris: &[String]) {
+    fn on_saf_permissions_changed(&self, uris: &[String], granted_flags: &[i32]) {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(JniEvent::SafPermissions(uris.to_vec()));
+            .push(JniEvent::SafPermissions {
+                uris: uris.to_vec(),
+                granted_flags: granted_flags.to_vec(),
+            });
     }
 
     fn on_saf_failure(&self, request: SafRequestKind, message: &str) {
@@ -555,7 +567,10 @@ mod tests {
         fake.on_bridge_attached();
         let uri = "content://com.example.provider/document/42".to_owned();
         fake.on_saf_result(SafRequestKind::OpenDocument, std::slice::from_ref(&uri));
-        fake.on_saf_permissions_changed(std::slice::from_ref(&uri));
+        fake.on_saf_permissions_changed(
+            std::slice::from_ref(&uri),
+            &[SAF_GRANT_READ | SAF_GRANT_WRITE],
+        );
         fake.on_a11y_action(A11yAction::Activate(42));
         fake.on_a11y_injected(true);
 
@@ -567,7 +582,10 @@ mod tests {
                     request: SafRequestKind::OpenDocument,
                     uris: vec![uri.clone()],
                 },
-                JniEvent::SafPermissions(vec![uri]),
+                JniEvent::SafPermissions {
+                    uris: vec![uri],
+                    granted_flags: vec![SAF_GRANT_READ | SAF_GRANT_WRITE],
+                },
                 JniEvent::A11yAction(A11yAction::Activate(42)),
                 JniEvent::A11yInjected(true),
             ]

@@ -14,7 +14,7 @@
 //! [`UiCommand`] values and touches the window there. No JNI callback ever
 //! captures a Slint handle, and no `unsafe` is needed in this crate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
@@ -41,8 +41,13 @@ pub(crate) enum UiCommand {
         caps: SafCaps,
         persistable: bool,
     },
-    /// Currently held SAF URIs after a permissions reconciliation.
-    SafPermissions(BTreeSet<String>),
+    /// Currently held SAF URIs after a permissions reconciliation, with
+    /// the per-URI live grant bits probed at reconciliation time
+    /// (WS8 MEDIUM-2; a missing entry means "unknown", never a claim).
+    SafPermissions {
+        retained: BTreeSet<String>,
+        granted_flags: BTreeMap<String, i32>,
+    },
     /// Navigate to an already-validated path.
     Open(String),
     /// Host-side status text to apply on the UI thread via
@@ -469,6 +474,27 @@ fn action_for_wire(
     seams::map_a11y_intent(wire, row_count, &label)
 }
 
+/// Releases persisted grants for roots a reconciliation dropped, on a
+/// worker thread against the previous backend (whose allow-list
+/// `unregister_root` also fails closed). Best-effort by design: a root the
+/// user revoked in system settings makes the Java release refuse, and the
+/// wholesale backend rebuild that follows has already removed the root
+/// from every allow-list that matters. URIs are never logged (SAF-3).
+fn release_dropped_roots(backend: SafBackend, dropped: Vec<String>) {
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            for uri in &dropped {
+                if let Err(error) = runtime.block_on(backend.unregister_root(uri)) {
+                    eprintln!("sovera-gui-android: releasing a dropped SAF root failed: {error}");
+                }
+            }
+        }
+    });
+}
+
 /// Applies one queued command. Called only on the Slint UI thread.
 pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCommand) {
     match command {
@@ -531,7 +557,10 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
             // Navigation is already queued by `on_saf_result`; do not open twice.
         }
         UiCommand::StatusHint(text) => app.set_status(text),
-        UiCommand::SafPermissions(retained) => {
+        UiCommand::SafPermissions {
+            retained,
+            granted_flags,
+        } => {
             // Recorded even when unchanged: the first reconciliation is
             // what makes "no grant" authoritative for the auto-pick gate
             // (the empty-at-startup case previously early-returned here).
@@ -539,13 +568,29 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 .saf_reconciled
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = true;
-            let changed = state.roots() != retained;
-            if changed {
-                // Restored grants carry their persisted/tree capabilities;
-                // rebuilding with the startup `none` envelope would make
-                // `read_dir` refuse a perfectly valid restored tree.
-                let caps = seams::restored_caps(state.caps(), &retained);
-                state.rebuild_saf_backend(caps, &retained);
+            // The envelope is rebuilt from the retained set and its live
+            // grant bits (WS8 MEDIUM-2): a caps-only change (e.g. the
+            // write bit revoked while the URI was retained) rebuilds too,
+            // while navigation below keys off the root set changing.
+            let new_caps = seams::restored_caps(&granted_flags, &retained);
+            let previous_roots = state.roots();
+            let changed = previous_roots != retained;
+            if changed || new_caps != state.caps() {
+                if changed {
+                    // Hand grants for roots this reconciliation dropped
+                    // back to the system (WS8 MEDIUM-4) on the previous
+                    // backend, best-effort and off the UI thread: a root
+                    // the user already revoked in system settings makes
+                    // the release refuse, which is not an error here.
+                    let dropped: Vec<String> =
+                        previous_roots.difference(&retained).cloned().collect();
+                    if !dropped.is_empty()
+                        && let Some(backend) = state.backend()
+                    {
+                        release_dropped_roots(backend, dropped);
+                    }
+                }
+                state.rebuild_saf_backend(new_caps, &retained);
             }
             if !retained.is_empty() {
                 state.note_saf_grant();
@@ -615,12 +660,27 @@ impl JniFacade for SoveraJniFacade {
         });
     }
 
-    fn on_saf_permissions_changed(&self, uris: &[String]) {
+    fn on_saf_permissions_changed(&self, uris: &[String], granted_flags: &[i32]) {
         let retained = uris
             .iter()
             .map(|uri| uri.trim_end_matches('/').to_owned())
             .collect();
-        self.0.enqueue(UiCommand::SafPermissions(retained));
+        // Parallel arrays (WS8 MEDIUM-2); a short flags slice leaves the
+        // tail unknown (0), never a capability claim.
+        let granted_flags = uris
+            .iter()
+            .enumerate()
+            .map(|(index, uri)| {
+                (
+                    uri.trim_end_matches('/').to_owned(),
+                    granted_flags.get(index).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        self.0.enqueue(UiCommand::SafPermissions {
+            retained,
+            granted_flags,
+        });
     }
 
     fn on_saf_failure(&self, request: SafRequestKind, message: &str) {

@@ -359,16 +359,17 @@ public final class SafBridge {
      * SAF-8: reports currently persisted grants to Rust so revoked roots can
      * be dropped. Call on resume from the Android shell.
      *
-     * <p>Known gap (WS8 MEDIUM-2): each {@link UriPermission} also carries
-     * read/write bits ({@code isReadPermission()}/{@code isWritePermission()}),
-     * but the {@code nativeOnSafPermissions(String[])} JNI signature has
-     * nowhere to put them, so restored roots currently come back without
-     * their write capability at the Rust layer. Wiring the bits end-to-end
-     * needs an {@code int[]} parameter in {@code gui/native}'s
-     * {@code Java_..._nativeOnSafPermissions} export — a JNI signature
-     * change outside this file's ownership. Until that lands, the live
-     * per-operation grant checks below remain authoritative for access,
-     * and capabilities must not be trusted from a restore alone.
+     * <p>Two-argument contract (WS8 MEDIUM-2, landed together with the Rust
+     * half): {@code nativeOnSafPermissions(String[], int[])} carries, in
+     * parallel arrays, each retained URI and the grant bits actually held
+     * for it. Bits come from the same {@link #grantedFlags(Uri)} live probe
+     * every other operation uses — {@code FLAG_GRANT_READ_URI_PERMISSION}
+     * (1) and/or {@code FLAG_GRANT_WRITE_URI_PERMISSION} (2) — which the
+     * Rust {@code SAF_GRANT_READ}/{@code SAF_GRANT_WRITE} constants mirror,
+     * so a restored read+write tree keeps its write capability instead of
+     * coming back read-only. A URI whose live probe finds no grant (for
+     * example revoked between listing and probing) reports {@code 0};
+     * Rust treats missing/short bits conservatively as no capability.
      */
     public static void reconcilePermissions() {
         if (activity == null) {
@@ -376,10 +377,13 @@ public final class SafBridge {
         }
         List<UriPermission> permissions = activity.getContentResolver().getPersistedUriPermissions();
         String[] uris = new String[permissions.size()];
+        int[] grantedFlags = new int[permissions.size()];
         for (int i = 0; i < permissions.size(); i++) {
-            uris[i] = permissions.get(i).getUri().toString();
+            Uri uri = permissions.get(i).getUri();
+            uris[i] = uri.toString();
+            grantedFlags[i] = grantedFlags(uri);
         }
-        nativeOnSafPermissions(uris);
+        nativeOnSafPermissions(uris, grantedFlags);
     }
 
     /**
@@ -609,7 +613,7 @@ public final class SafBridge {
     static native void nativeOnSafResult(int requestCode, int resultCode,
                                          String[] uris, int[] grantedFlags);
 
-    static native void nativeOnSafPermissions(String[] uris);
+    static native void nativeOnSafPermissions(String[] uris, int[] grantedFlags);
 
     static native void nativeOnSafFailure(int requestCode, String message);
 

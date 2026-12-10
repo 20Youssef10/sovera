@@ -22,7 +22,7 @@
 //! `A11yBridge` (root `View`) and `SafBridge` are owned by that agent and are
 //! intentionally absent from this crate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -189,6 +189,15 @@ pub struct SafResult {
 /// Callback invoked on the Slint UI thread with a SAF result.
 pub type SafResultSink = Arc<dyn Fn(SafResult) + Send + Sync>;
 
+/// `Intent.FLAG_GRANT_READ_URI_PERMISSION`: mirrors
+/// `sovera_gui_native::android::contract::SAF_GRANT_READ` (kept local for
+/// the same seam-mirroring reason as the shapes above).
+pub const SAF_GRANT_READ: i32 = 1;
+
+/// `Intent.FLAG_GRANT_WRITE_URI_PERMISSION`: mirrors
+/// `sovera_gui_native::android::contract::SAF_GRANT_WRITE`.
+pub const SAF_GRANT_WRITE: i32 = 2;
+
 /// Builds the backend capability envelope from a delivered root's flags.
 pub fn saf_caps_from_flags(write: bool, persist: bool, list_tree: bool) -> SafCaps {
     SafCaps::new(write, persist, list_tree)
@@ -218,24 +227,33 @@ pub fn is_tree_uri(uri: &str) -> bool {
 ///
 /// The retained set comes from `ContentResolver.getPersistedUriPermissions`
 /// (Java `SafBridge.reconcilePermissions`) and is authoritative: every
-/// retained URI is by definition persisted (`persist`), tree URIs add
-/// `list_tree` (without it `SafBackend::read_dir` refuses a restored tree),
-/// and write is **never** claimed from a restore — persisted grants carry
-/// no write flag, so only a live flag-bearing delivery may set it.
+/// retained URI is by definition persisted (`persist`), and tree URIs add
+/// `list_tree` (without it `SafBackend::read_dir` refuses a restored tree).
 ///
-/// The envelope is rebuilt from the retained set alone; `current` is
-/// intentionally *not* merged in. Merging would let the envelope only grow,
-/// so after a write-capable root was revoked while a read-only root
-/// remained, `caps.write` stayed true session-wide and the backend claimed
-/// write for roots never granted it. The `current` parameter is retained
-/// for call-site compatibility and ignored; an empty retained set is
-/// `SafCaps::none()`.
-pub fn restored_caps(_current: SafCaps, retained: &BTreeSet<String>) -> SafCaps {
+/// `granted_flags` carries, per retained URI, the live
+/// `Intent.FLAG_GRANT_*` bits probed at reconciliation time (the URI and
+/// its tree ancestor; WS8 MEDIUM-2): `write` is claimed only when some
+/// retained URI's bits carry [`SAF_GRANT_WRITE`]. A URI with no entry (or
+/// zero bits — the pre-flags reconciliation path) contributes no write
+/// claim, preserving the old conservative behaviour for that root.
+///
+/// The envelope is rebuilt from the retained set and its flags alone —
+/// never merged with a previous envelope — so revoking the last
+/// write-capable root shrinks `write` back to false instead of letting the
+/// backend claim write session-wide. An empty retained set is
+/// `SafCaps::none()` regardless of any flags supplied for other URIs.
+pub fn restored_caps(
+    granted_flags: &BTreeMap<String, i32>,
+    retained: &BTreeSet<String>,
+) -> SafCaps {
     if retained.is_empty() {
         return SafCaps::none();
     }
+    let write = retained
+        .iter()
+        .any(|uri| granted_flags.get(uri).copied().unwrap_or(0) & SAF_GRANT_WRITE != 0);
     let list_tree = retained.iter().any(|uri| is_tree_uri(uri));
-    SafCaps::new(false, true, list_tree)
+    SafCaps::new(write, true, list_tree)
 }
 
 /// SAF host seam, implemented by the Java `SafBridge` plus a Rust facade.
@@ -517,41 +535,76 @@ mod tests {
     }
 
     #[test]
-    fn restored_caps_come_from_the_persisted_set_only() {
+    fn restored_caps_come_from_the_persisted_set_and_its_flags() {
         let tree = String::from("content://com.example.documents/tree/primary%3ADocuments");
         let document = String::from("content://com.example.documents/document/primary%3Afile.txt");
 
         assert!(is_tree_uri(&tree));
         assert!(!is_tree_uri(&document));
 
-        // Empty retained set: the authoritative envelope is empty, even if
-        // a live delivery previously claimed write (revocation shrinks the
-        // envelope instead of letting it only grow).
+        let flags = |entries: &[(&String, i32)]| -> BTreeMap<String, i32> {
+            entries.iter().map(|(uri, bits)| ((*uri).clone(), *bits)).collect()
+        };
+
+        // Empty retained set: the authoritative envelope is empty, even
+        // when flags claim write for URIs that are not retained.
         assert_eq!(
-            restored_caps(SafCaps::none(), &BTreeSet::new()),
+            restored_caps(&BTreeMap::new(), &BTreeSet::new()),
             SafCaps::none()
         );
-        let writable = saf_caps_from_flags(true, false, false);
         assert_eq!(
-            restored_caps(writable, &BTreeSet::new()),
+            restored_caps(
+                &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
+                &BTreeSet::new()
+            ),
             SafCaps::none()
         );
 
-        // A restored tree is persisted and listable, but never writable.
-        let restored = restored_caps(SafCaps::none(), &BTreeSet::from([tree.clone()]));
+        // No flags entry (the pre-flags reconciliation path): persisted and
+        // listable, but no write claim is invented.
+        let restored = restored_caps(&BTreeMap::new(), &BTreeSet::from([tree.clone()]));
         assert!(restored.persist);
         assert!(restored.list_tree);
         assert!(!restored.write);
 
-        // A restored single document persists without tree listing.
-        let restored = restored_caps(SafCaps::none(), &BTreeSet::from([document]));
-        assert!(restored.persist);
-        assert!(!restored.list_tree);
-        assert!(!restored.write);
+        // READ alone never claims write.
+        let restored = restored_caps(
+            &flags(&[(&tree, SAF_GRANT_READ)]),
+            &BTreeSet::from([tree.clone()]),
+        );
+        assert!(restored.persist && restored.list_tree && !restored.write);
 
-        // A previously live write claim does not survive a restore: the
-        // envelope is rebuilt from the retained set only.
-        let restored = restored_caps(writable, &BTreeSet::from([tree]));
+        // WRITE in the reconciled bits survives the restore (WS8 MEDIUM-2).
+        let restored = restored_caps(
+            &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
+            &BTreeSet::from([tree.clone()]),
+        );
+        assert!(restored.persist && restored.list_tree && restored.write);
+
+        // A restored writable document persists and writes, without tree
+        // listing.
+        let restored = restored_caps(
+            &flags(&[(&document, SAF_GRANT_WRITE)]),
+            &BTreeSet::from([document.clone()]),
+        );
+        assert!(restored.persist && restored.write && !restored.list_tree);
+
+        // The envelope is the union over retained URIs only: a write bit
+        // on a retained document upgrades the shared envelope even when
+        // the tree itself is read-only, and flags for non-retained URIs
+        // never leak in.
+        let restored = restored_caps(
+            &flags(&[
+                (&tree, SAF_GRANT_READ),
+                (&document, SAF_GRANT_READ | SAF_GRANT_WRITE),
+            ]),
+            &BTreeSet::from([tree.clone(), document.clone()]),
+        );
+        assert!(restored.write && restored.persist && restored.list_tree);
+        let restored = restored_caps(
+            &flags(&[(&String::from("content://other/tree/x"), SAF_GRANT_WRITE)]),
+            &BTreeSet::from([tree.clone()]),
+        );
         assert!(!restored.write && restored.persist && restored.list_tree);
     }
 
