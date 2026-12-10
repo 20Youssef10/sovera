@@ -6925,7 +6925,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-a11y"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "accesskit",
  "serde",
@@ -6934,7 +6934,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-archive"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "bzip2",
@@ -6955,7 +6955,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "dirs",
@@ -6973,7 +6973,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-ext"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "ed25519-dalek",
  "mlua",
@@ -6995,7 +6995,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-extwasm"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -7009,7 +7009,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "i-slint-backend-testing",
  "insta",
@@ -7029,7 +7029,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui-android"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "accesskit",
  "slint",
@@ -7044,7 +7044,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-gui-native"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -7058,7 +7058,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-hash"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "blake3",
  "md-5",
@@ -7071,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-preview"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "image",
  "pdfium-render",
@@ -7083,7 +7083,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-search"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "regex",
  "sovera-vfs",
@@ -7093,7 +7093,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-term"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -7114,7 +7114,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-testkit"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "sovera-vfs",
@@ -7125,14 +7125,14 @@ dependencies = [
 
 [[package]]
 name = "sovera-theme"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sovera-tui"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "crossterm 0.28.1",
  "dirs",
@@ -7151,7 +7151,7 @@ dependencies = [
 
 [[package]]
 name = "sovera-vfs"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "sovera-testkit",

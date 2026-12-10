@@ -9,6 +9,7 @@
 //! `.slint` tree. No GUI logic is forked: every mutation still goes through
 //! `GuiApp::handle_action`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
@@ -23,6 +24,25 @@ use crate::{ExtensionRow, FileRow, MobileWindow, SoveraTheme};
 /// Replaceable: when a grant is revoked we rebuild the backend with a smaller
 /// root allow-list, so a stale `Arc` can never keep a revoked root usable.
 static SAF_BACKEND: RwLock<Option<Arc<dyn VfsBackend>>> = RwLock::new(None);
+
+/// Whether the user has acted in the app at least once this session.
+///
+/// Set from the Slint `request-*` callbacks (and from canonical a11y
+/// intents in the bridge) — never from passive rendering or the command
+/// pump's refresh — so a cold start that is merely displayed or inspected
+/// does not count. The first-run SAF auto-pick gates on this: a
+/// focus-stealing system picker launches only after demonstrable intent.
+static USER_INTERACTED: AtomicBool = AtomicBool::new(false);
+
+/// Records a user-visible interaction (see [`USER_INTERACTED`]).
+pub(crate) fn note_user_interaction() {
+    USER_INTERACTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether any user-visible interaction has been recorded this session.
+pub(crate) fn user_interacted() -> bool {
+    USER_INTERACTED.load(Ordering::SeqCst)
+}
 
 /// Installs (or replaces) the SAF backend used for preview/listing of SAF roots.
 pub(crate) fn install_saf_backend(backend: Arc<dyn VfsBackend>) {
@@ -127,6 +147,10 @@ fn start_command_pump(
                 let _ = refresh(&ui, &mut app);
             }
         }
+        // First-run SAF auto-pick: evaluated on the same 16 ms UI tick,
+        // after this tick's commands (including any grant reconciliation)
+        // have been applied. Cheap atomic/mutex gates when it must not fire.
+        bridge.maybe_auto_pick();
     });
     // The caller keeps this Timer alive until the event loop returns.
     timer
@@ -208,6 +232,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            note_user_interaction();
             let Ok(mut app) = controller.lock() else {
                 return;
             };
@@ -223,6 +248,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            note_user_interaction();
             let Ok(mut app) = controller.lock() else {
                 return;
             };
@@ -238,6 +264,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            note_user_interaction();
             ui.set_active_tab(index);
             let tab = ui
                 .get_tabs()
@@ -256,6 +283,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
 
 /// Maps a mobile callback command onto the shared state machine.
 fn dispatch(app: &mut GuiApp, command: &str) {
+    note_user_interaction();
     if let Some(index) = command.strip_prefix("toggle-mark:") {
         let index = index.parse::<usize>().unwrap_or(0);
         app.handle_action(GuiAction::ToggleMark(index));

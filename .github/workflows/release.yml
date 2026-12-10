@@ -22,7 +22,7 @@ on:
         description: 'Version to prepare (also used in the single artefact name)'
         type: string
         required: false
-        default: '0.1.0-alpha.3'
+        default: '0.1.0-alpha.4'
       publish:
         description: 'Publish a GitHub Release at the end (default false = prepare only; owner requested publish capability 2026-12-10 — first public release 0.1.0-alpha.1 publishes as a pre-release)'
         type: boolean

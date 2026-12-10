@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
-    A11yAction, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot, configure_a11y,
-    default_root_path, jni_entry_points, register_android_saf, set_facade,
+    A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
+    configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
+    set_facade,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -45,7 +46,14 @@ pub(crate) enum UiCommand {
     SafPermissions(BTreeSet<String>),
     /// Navigate to an already-validated path.
     Open(String),
+    /// Host-side status text to apply on the UI thread via
+    /// `GuiApp::set_status` (Rust-side string; no Slint change).
+    StatusHint(String),
 }
+
+/// Status shown when the user picks no folder (cancel/failure): the
+/// app-owned folder stays browsable, nothing else was granted.
+const NO_FOLDER_HINT: &str = "No folder picked: browsing the app folder only";
 
 /// Send + Sync state behind [`SoveraJniFacade`]. No Slint types live here.
 pub(crate) struct FacadeState {
@@ -60,6 +68,11 @@ pub(crate) struct FacadeState {
     /// Mirror of the delivered roots, used to rebuild after a grant is revoked.
     saf_roots: Mutex<BTreeSet<String>>,
     saf_caps: Mutex<SafCaps>,
+    /// Once-per-session guard for the first-run SAF tree auto-pick.
+    auto_pick: Mutex<AutoPickGuard>,
+    /// Whether a permissions reconciliation has been applied this session,
+    /// making "no grant" an authoritative answer rather than "unknown yet".
+    saf_reconciled: Mutex<bool>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -78,6 +91,8 @@ impl FacadeState {
             saf: RwLock::new(None),
             saf_roots: Mutex::new(BTreeSet::new()),
             saf_caps: Mutex::new(SafCaps::none()),
+            auto_pick: Mutex::new(AutoPickGuard::new()),
+            saf_reconciled: Mutex::new(false),
             tx,
         }
     }
@@ -138,6 +153,64 @@ impl FacadeState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = caps;
         mobile::install_saf_backend(Arc::new(backend));
+    }
+
+    /// Consumes the one-shot auto-pick for this grant cycle (launch,
+    /// cancel or failure — never re-armed except by `note_saf_grant`).
+    fn note_auto_pick_requested(&self) {
+        self.auto_pick
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .record_request();
+    }
+
+    /// Re-arms the auto-pick guard after a grant success (picked now or
+    /// restored from persisted permissions).
+    fn note_saf_grant(&self) {
+        self.auto_pick
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .record_grant();
+    }
+
+    /// Evaluates the first-run SAF tree auto-pick on the UI pump tick.
+    ///
+    /// Fires at most once per grant cycle and only when every gate in
+    /// `AutoPickGuard::should_request` is open (no grant, reconciled,
+    /// user interacted, not yet requested). A `false` from Java means the
+    /// launcher is not registered yet, so the next tick retries; a JNI
+    /// error consumes the shot instead of retrying every 16 ms. Never
+    /// logs a URI (SAF-3).
+    pub(crate) fn maybe_auto_pick(&self) {
+        if !mobile::user_interacted() {
+            return;
+        }
+        let reconciled = *self
+            .saf_reconciled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !reconciled {
+            return;
+        }
+        let has_grant = !self.roots().is_empty();
+        let should = {
+            let guard = self
+                .auto_pick
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.should_request(has_grant, reconciled, mobile::user_interacted())
+        };
+        if !should {
+            return;
+        }
+        match request_open_tree() {
+            Ok(true) => self.note_auto_pick_requested(),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("sovera-gui-android: SAF auto-pick unavailable: {error}");
+                self.note_auto_pick_requested();
+            }
+        }
     }
 }
 
@@ -328,12 +401,14 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
     match command {
         UiCommand::Open(target) => app.handle_action(GuiAction::Open(target)),
         UiCommand::Intent(intent) => {
+            mobile::note_user_interaction();
             let root = app.snapshot_state().root;
             if let Some(action) = action_for_intent(state, intent, &root) {
                 app.handle_action(action);
             }
         }
         UiCommand::A11yAction(wire) => {
+            mobile::note_user_interaction();
             let root = app.snapshot_state().root;
             if let Some(action) = action_for_wire(state, wire, &root) {
                 app.handle_action(action);
@@ -360,6 +435,9 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 .saf_roots
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = roots;
+            // A delivered root is a grant success: re-arm the auto-pick
+            // guard for a possible later revocation in this session.
+            state.note_saf_grant();
 
             if persistable {
                 if let Some(backend) = state.backend() {
@@ -379,19 +457,44 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
             }
             // Navigation is already queued by `on_saf_result`; do not open twice.
         }
+        UiCommand::StatusHint(text) => app.set_status(text),
         UiCommand::SafPermissions(retained) => {
-            if state.roots() == retained {
-                return;
+            // Recorded even when unchanged: the first reconciliation is
+            // what makes "no grant" authoritative for the auto-pick gate
+            // (the empty-at-startup case previously early-returned here).
+            *state
+                .saf_reconciled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = true;
+            let changed = state.roots() != retained;
+            if changed {
+                // Restored grants carry their persisted/tree capabilities;
+                // rebuilding with the startup `none` envelope would make
+                // `read_dir` refuse a perfectly valid restored tree.
+                let caps = seams::restored_caps(state.caps(), &retained);
+                state.rebuild_saf_backend(caps, &retained);
             }
-            let caps = state.caps();
-            state.rebuild_saf_backend(caps, &retained);
+            if !retained.is_empty() {
+                state.note_saf_grant();
+            }
             let root = app.snapshot_state().root;
             if root.starts_with(&VfsPath::saf("").to_string())
                 && !retained.iter().any(|uri| root.ends_with(uri))
             {
                 // A revoked SAF root must not fall back to "/" (unlistable
                 // under scoped storage); reopen the app-owned default root.
+                // The auto-pick guard still bounds any re-prompt to one
+                // request per grant cycle in this session.
                 app.handle_action(GuiAction::Open(resolve_default_root()));
+            } else if changed && !retained.is_empty() && root == resolve_default_root() {
+                // Restore navigation: still browsing the seeded app-owned
+                // default root, so open the restored tree root. (Document
+                // grants have no browsable tree root and stay unopened.)
+                if let Some(uri) = retained.iter().find(|uri| seams::is_tree_uri(uri)) {
+                    if let Ok(saf_root) = VfsPath::try_saf(uri) {
+                        app.handle_action(GuiAction::Open(saf_root.to_string()));
+                    }
+                }
             }
         }
     }
@@ -401,13 +504,23 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
 struct SoveraJniFacade(Arc<FacadeState>);
 
 impl JniFacade for SoveraJniFacade {
-    fn on_saf_result(&self, _request: SafRequestKind, uris: &[String]) {
+    fn on_saf_result(&self, request: SafRequestKind, uris: &[String]) {
         let Some(uri) = uris.first() else {
+            // Empty means the user cancelled (the Java deliver path sends
+            // RESULT_CANCELED with no URIs). For the tree picker with no
+            // grant held, consume the auto-pick shot and hint on the UI
+            // thread; the app-folder listing stays usable.
+            if matches!(request, SafRequestKind::OpenTree) && self.0.roots().is_empty() {
+                self.0.note_auto_pick_requested();
+                self.0
+                    .enqueue(UiCommand::StatusHint(String::from(NO_FOLDER_HINT)));
+            }
             return;
         };
         // `try_saf` quarantines malformed URIs; `VfsPath::saf` would not.
+        // Never log the URI itself (SAF-3).
         let Ok(root) = VfsPath::try_saf(uri) else {
-            eprintln!("sovera-gui-android: rejecting invalid SAF root '{uri}'");
+            eprintln!("sovera-gui-android: rejecting invalid SAF root");
             return;
         };
         self.0.enqueue(UiCommand::Open(root.to_string()));
@@ -417,10 +530,8 @@ impl JniFacade for SoveraJniFacade {
         // Validation only: navigation comes from `on_saf_result`, which the
         // JNI agent delivers before this root-registration callback.
         if VfsPath::try_saf(&root.uri).is_err() {
-            eprintln!(
-                "sovera-gui-android: rejecting invalid SAF root '{}'",
-                root.uri
-            );
+            // Never log the URI itself (SAF-3).
+            eprintln!("sovera-gui-android: rejecting invalid SAF root");
             return;
         }
         let (write, persist, list_tree) = root.capabilities();
@@ -440,8 +551,17 @@ impl JniFacade for SoveraJniFacade {
     }
 
     fn on_saf_failure(&self, request: SafRequestKind, message: &str) {
-        // GuiSnapshot has no status setter; never mutate state off the UI thread.
+        // Never mutate state off the UI thread: the hint is enqueued for
+        // the pump, which applies it via `GuiApp::set_status`. Java failure
+        // messages are fixed strings (no URIs, SAF-3). A persist-refused
+        // failure is immediately followed by a successful result delivery,
+        // whose `Open` then overwrites this hint in the same drain.
         eprintln!("sovera-gui-android: SAF {request:?} failed: {message}");
+        if matches!(request, SafRequestKind::OpenTree) {
+            self.0.note_auto_pick_requested();
+            self.0
+                .enqueue(UiCommand::StatusHint(String::from(NO_FOLDER_HINT)));
+        }
     }
 
     fn on_a11y_action(&self, action: A11yAction) {

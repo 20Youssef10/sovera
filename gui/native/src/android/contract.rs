@@ -245,6 +245,68 @@ pub fn select_default_root(external_files: Option<&str>, files_dir: Option<&str>
     String::from("/")
 }
 
+/// Whether the first-run SAF tree picker may fire now.
+///
+/// All four conditions are required:
+///
+/// * `has_grant` is false — a persisted/live grant already exists, so
+///   restoring it (not picking again) is the right move;
+/// * `already_requested` is false — the picker fires at most once per
+///   grant cycle: cancel/failure can never loop-launch it;
+/// * `reconciled` is true — the persisted-permission set has been reported
+///   at least once this session, so "no grant" is authoritative rather
+///   than "not yet known";
+/// * `user_interacted` is true — the picker is a focus-stealing system
+///   activity, so it launches only after the user has actually acted in
+///   the app. A passive cold start (window just shown, accessibility tree
+///   being inspected) is never pre-empted by a picker.
+pub fn should_auto_pick(
+    has_grant: bool,
+    already_requested: bool,
+    reconciled: bool,
+    user_interacted: bool,
+) -> bool {
+    !has_grant && !already_requested && reconciled && user_interacted
+}
+
+/// Once-per-session guard for the first-run SAF tree picker.
+///
+/// `record_request` consumes the one shot (on launch, cancel or failure);
+/// only `record_grant` — a grant actually arriving or being restored —
+/// re-arms it, so a later revocation in the same session may prompt once
+/// more while a cancel can never loop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AutoPickGuard {
+    requested: bool,
+}
+
+impl AutoPickGuard {
+    /// A fresh guard that has not requested the picker this session.
+    pub const fn new() -> Self {
+        Self { requested: false }
+    }
+
+    /// Whether the picker was already requested in this grant cycle.
+    pub const fn requested(&self) -> bool {
+        self.requested
+    }
+
+    /// Whether the picker may fire now; see [`should_auto_pick`].
+    pub fn should_request(&self, has_grant: bool, reconciled: bool, user_interacted: bool) -> bool {
+        should_auto_pick(has_grant, self.requested, reconciled, user_interacted)
+    }
+
+    /// Consumes the one shot for this grant cycle.
+    pub fn record_request(&mut self) {
+        self.requested = true;
+    }
+
+    /// Re-arms the guard after a grant success (picked or restored).
+    pub fn record_grant(&mut self) {
+        self.requested = false;
+    }
+}
+
 /// JNI-free mirror of `sovera_a11y::A11yIntent`.
 ///
 /// The authoritative enum lives in `sovera-a11y` (ADR-0016 D3). This is the
@@ -572,6 +634,39 @@ mod tests {
         assert_eq!(select_default_root(Some(""), Some("")), "/");
         assert_eq!(select_default_root(Some(""), None), "/");
         assert_eq!(select_default_root(None, Some("")), "/");
+    }
+
+    #[test]
+    fn auto_pick_requires_all_gates_open() {
+        // The one firing combination: no grant, never requested,
+        // reconciled, and the user has interacted.
+        assert!(should_auto_pick(false, false, true, true));
+        // Any single gate closed blocks the picker.
+        assert!(!should_auto_pick(true, false, true, true));
+        assert!(!should_auto_pick(false, true, true, true));
+        assert!(!should_auto_pick(false, false, false, true));
+        assert!(!should_auto_pick(false, false, true, false));
+        assert!(!should_auto_pick(true, true, false, false));
+    }
+
+    #[test]
+    fn auto_pick_guard_is_once_until_a_grant_succeeds() {
+        let mut guard = AutoPickGuard::new();
+        assert!(!guard.requested());
+        assert!(guard.should_request(false, true, true));
+
+        guard.record_request();
+        assert!(guard.requested());
+        assert!(!guard.should_request(false, true, true));
+
+        // Only a grant success re-arms it.
+        guard.record_grant();
+        assert!(!guard.requested());
+        assert!(guard.should_request(false, true, true));
+
+        // A fresh grant cycle can consume the shot again, exactly once.
+        guard.record_request();
+        assert!(!guard.should_request(false, true, true));
     }
 
     #[test]

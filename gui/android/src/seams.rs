@@ -20,6 +20,7 @@
 //! `A11yBridge` (root `View`) and `SafBridge` are owned by that agent and are
 //! intentionally absent from this crate.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -191,6 +192,32 @@ pub fn merge_saf_caps(current: SafCaps, added: SafCaps) -> SafCaps {
         current.persist || added.persist,
         current.list_tree || added.list_tree,
     )
+}
+
+/// Whether a SAF URI addresses a document tree rather than a single document.
+///
+/// Tree URIs are built by `DocumentsContract` tree helpers and structurally
+/// carry a `/tree/` segment (`content://…/tree/…`), unlike document URIs
+/// (`content://…/document/…`). Only the segment position is inspected; the
+/// opaque remainder is never interpreted (or logged).
+pub fn is_tree_uri(uri: &str) -> bool {
+    uri.contains("/tree/")
+}
+
+/// Capability envelope for grants restored from persisted permissions.
+///
+/// The retained set comes from `ContentResolver.getPersistedUriPermissions`
+/// (Java `SafBridge.reconcilePermissions`), so every retained URI is by
+/// definition persisted (`persist`). Tree URIs add `list_tree` — without it
+/// `SafBackend::read_dir` refuses to list a restored tree at all. Write is
+/// never claimed from a restore (`false` added): capability only ever grows
+/// from live, flag-bearing deliveries, and the Java side re-checks the live
+/// grant on every operation regardless. `current` is preserved via
+/// [`merge_saf_caps`], so an empty retained set changes nothing.
+pub fn restored_caps(current: SafCaps, retained: &BTreeSet<String>) -> SafCaps {
+    let persist = !retained.is_empty();
+    let list_tree = retained.iter().any(|uri| is_tree_uri(uri));
+    merge_saf_caps(current, SafCaps::new(false, persist, list_tree))
 }
 
 /// SAF host seam, implemented by the Java `SafBridge` plus a Rust facade.
@@ -450,6 +477,39 @@ mod tests {
         let partial = saf_caps_from_flags(true, false, false);
         assert!(!merge_saf_caps(none, partial).persist);
         assert!(!merge_saf_caps(none, partial).list_tree);
+    }
+
+    #[test]
+    fn restored_caps_come_from_the_persisted_set_only() {
+        let tree = String::from("content://com.example.documents/tree/primary%3ADocuments");
+        let document = String::from("content://com.example.documents/document/primary%3Afile.txt");
+
+        assert!(is_tree_uri(&tree));
+        assert!(!is_tree_uri(&document));
+
+        // Empty retained set: nothing gained, nothing lost.
+        assert_eq!(
+            restored_caps(SafCaps::none(), &BTreeSet::new()),
+            SafCaps::none()
+        );
+        let writable = saf_caps_from_flags(true, false, false);
+        assert_eq!(restored_caps(writable, &BTreeSet::new()), writable);
+
+        // A restored tree is persisted and listable, but never writable.
+        let restored = restored_caps(SafCaps::none(), &BTreeSet::from([tree.clone()]));
+        assert!(restored.persist);
+        assert!(restored.list_tree);
+        assert!(!restored.write);
+
+        // A restored single document persists without tree listing.
+        let restored = restored_caps(SafCaps::none(), &BTreeSet::from([document]));
+        assert!(restored.persist);
+        assert!(!restored.list_tree);
+        assert!(!restored.write);
+
+        // Existing capabilities survive a restore merge.
+        let merged = restored_caps(writable, &BTreeSet::from([tree]));
+        assert!(merged.write && merged.persist && merged.list_tree);
     }
 
     #[test]

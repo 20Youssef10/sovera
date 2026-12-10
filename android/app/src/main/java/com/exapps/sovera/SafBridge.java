@@ -170,6 +170,23 @@ public final class SafBridge {
         }
     }
 
+    /**
+     * Rust &rarr; Java: starts ACTION_OPEN_DOCUMENT_TREE with no initial
+     * location (the system picker default). Returns {@code true} only when
+     * the picker was actually launched; {@code false} while the launcher is
+     * not yet registered ({@link #init} posts registration to the UI
+     * thread), so the Rust caller can retry instead of believing a picker
+     * is showing. The result still arrives through
+     * {@link #deliver(int, Uri)} like every other request.
+     */
+    public static boolean requestTree() {
+        if (treeLauncher == null) {
+            return false;
+        }
+        treeLauncher.launch(null);
+        return true;
+    }
+
     /** Starts ACTION_CREATE_DOCUMENT. */
     public static void requestCreate(String defaultName) {
         if (createLauncher != null) {

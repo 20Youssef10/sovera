@@ -829,6 +829,39 @@ pub fn reconcile_saf_permissions() -> Result<(), JniBridgeError> {
     })
 }
 
+/// Launches `ACTION_OPEN_DOCUMENT_TREE` via `SafBridge.requestTree()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the `default_root_path`
+/// pattern (activity class loader, pending exceptions cleared). Returns
+/// `Ok(true)` only when the picker was actually launched, `Ok(false)` when
+/// the Java launcher is not registered yet (registration is posted to the
+/// UI thread during `SafBridge.init`), and `Err` when no Activity is
+/// attached. The result is delivered asynchronously through
+/// `nativeOnSafResult`, as for every other SAF request.
+pub fn request_open_tree() -> Result<bool, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SafBridge")?;
+        let value = match env.call_static_method(class, "requestTree", "()Z", &[]) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "SafBridge.requestTree");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        value
+            .z()
+            .map_err(|error| JniBridgeError::Jni(format!("SafBridge.requestTree result: {error}")))
+    })
+}
+
 /// Resolves the app-owned default root via `SoveraBridge.defaultRootPath()`.
 ///
 /// Rust&nbsp;&rarr;&nbsp;Java static call, following the `attach_java_bridge` /
