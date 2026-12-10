@@ -12,16 +12,10 @@ high-contrast theme ([docs/design.md](design.md), ADR-0015). Reading the
 code surfaced one drift that brand consumers must know about:
 
 - **Canonical M3 values** are supplied by `gui/app/src/preview.rs`
-  (`theme_tokens()`, comment: "`sovera_theme::bundled()` still carries the
-  M0 seed values; ADR-0015 fixes the M3 values recorded in
-  `docs/design.md`") and mirrored in `gui/app/ui/app.slint`
+  (`theme_tokens()`) and mirrored in `gui/app/ui/app.slint`
   (`SoveraTheme`). These are the values used throughout this brand system.
-- **Seed values** in `crates/sovera-theme/src/lib.rs::bundled()` differ
-  (light `#f7f8fa/#1b1e26/#2f6fed`, dark `#14161c/#e6e9f0/#5b9dff`). They are
-  recorded in `packaging/brand/palette.json` under
-  `seed_values_in_sovera_theme_crate` for auditability. Aligning
-  `bundled()` with M3 is a theme-owner follow-up; it is out of scope for
-  brand prep and no code was changed here.
+- **`bundled()` now returns the same M3 values** (`crates/sovera-theme/src/lib.rs:41` ff.: `sovera.dark` `#0b1326/#dae2fd/#06b6d4`, `sovera.light` `#f8f9ff/#0b1c30/#2563eb`, `sovera.high-contrast` `#ffffff/#000000/#003d99`, doc-commented as the canonical ADR-0015 values matching `preview.rs::theme_tokens`). An earlier revision of this section (and the `drift_note` still present in `packaging/brand/palette.json`, outside this pass's file ownership) described `bundled()` as still carrying M0 seeds — that narrative is superseded by the alignment above; the seed triples below are retained as history only.
+- **Historical seed values** (no longer returned by `bundled()`): light `#f7f8fa/#1b1e26/#2f6fed`, dark `#14161c/#e6e9f0/#5b9dff`, recorded in `packaging/brand/palette.json` under `seed_values_in_sovera_theme_crate` for auditability.
 
 ## The mark
 
@@ -136,7 +130,7 @@ CSS `color`.
 The social card tagline reuses the README wording verbatim — headline
 "One file manager for every platform" with the README subline "A native
 GUI, a terminal UI, and a scriptable CLI on a single Rust core."
-(`README.md` line 3). A shorter suggested variant ("A native file
+(`README.md` line 5). A shorter suggested variant ("A native file
 manager for every platform") was **not** used, to keep one tagline.
 
 ## Do / don't
@@ -211,5 +205,4 @@ types, generators) for the release workflow.
   assets.
 - **Wordmark font**: Inter is referenced, not embedded; lockup metrics
   vary slightly under fallback fonts (see Typography).
-- **Theme seed drift**: `crates/sovera-theme::bundled()` M0 seeds vs
-  canonical M3 values (see Provenance) — flagged for the theme owner.
+- **Theme seed drift (historical)**: `bundled()` has been aligned to the canonical M3 values (see Provenance); the stale `drift_note` in `packaging/brand/palette.json` still describes the pre-alignment state and is flagged for its owner — the token tables themselves verify against the code.

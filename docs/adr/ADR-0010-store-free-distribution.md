@@ -49,3 +49,7 @@ package-manager entries reference Release URLs so there is exactly one source of
 - M7 "store submissions" milestones are replaced by "package-manager publishing" (doc 14).
 - winget manifests must track Release asset URLs — automated in CI via `wingetcreate update
   --submit` with a GitHub PAT, hashed against the same SHA-256 artifacts.
+
+## Amendment (2026-12-11, documentation honesty pass)
+
+The decision above stands for 1.0, but two details as written do not match the tree and are corrected here rather than by rewriting the decision: (1) `cargo install sovera` names a package that does not exist in this workspace (the binary crate is `sovera-term`, `[[bin]] name = "sovera"`, and no `sovera`/`sovera-term` crate is published on crates.io) — install from a checkout with `cargo install --locked --path crates/sovera-term`; the cargo-dist tarballs in the table remain prepared-only/plain-`cargo build` artefacts until M7. (2) Scoop, MSI and AppImage do not exist under `packaging/` today, and NSIS (ADR-0018 D1D) replaced MSI for Windows; those channels are 1.0 intentions, not current artefacts. Current channel state is tracked truthfully in `packaging/README.md` and the root `README.md`.

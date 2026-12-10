@@ -10,7 +10,7 @@ SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.100](https://img.shields.io/badge/rust-1.100-orange.svg)](rust-toolchain.toml)
 
-> **Status: M6 — Hardening complete, with recorded waivers (pre-alpha).** The cargo-deny supply-chain gate, published performance measurements (device numbers deferred to the M7 RC under waiver M6-PERF-01), GUI internationalisation for en/de/fr/es/zh-CN plus a pseudo-locale with a frozen Rust-face string inventory, post-M5 extensions (per-extension grants, WASM guest→host callbacks, JS tier, registry transport) and prepared signing-gated packaging channels (NSIS/winget, Homebrew, signed apt/rpm repositories, Flatpak/AUR/IzzyOnDroid) are green in GitHub Actions alongside M0–M5, and the first public pre-release, [v0.1.0-alpha.4](https://github.com/20Youssef10/sovera/releases/tag/v0.1.0-alpha.4) (2026-12-10, superseding alpha.1–alpha.3), is published on GitHub Releases with Ed25519-signed artefacts. Channel submissions, physical-device TalkBack/performance evidence and external security review remain owner handoffs. Next: M7 (GA). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
+> **Status: M6 — Hardening, with recorded waivers (pre-alpha).** The current workspace version is **0.1.0-alpha.5** (`Cargo.toml`, matching the release workflow default); **v0.1.0-alpha.4** (2026-12-10) is the last published pre-release on GitHub Releases. The cargo-deny supply-chain gate, published performance measurements (physical-device numbers deferred to the M7 release candidate under waiver **M6-PERF-01**), GUI internationalisation for en/de/fr/es/zh-CN plus a pseudo-locale with a frozen Rust-face string inventory, post-M5 extension libraries (per-extension grants, WASM guest→host callback protocol, JS tier, registry transport — see the honest execution status in [docs/architecture.md](docs/architecture.md)) and prepared, signing-gated packaging channels (NSIS/winget manifests, Homebrew formula render, apt/rpm repository preparation, Flatpak/AUR/IzzyOnDroid metadata) are in GitHub Actions alongside M0–M5. **Open, not waived as complete:** the Android TalkBack two-device journeys and the manual desktop screen-reader journeys still lack device evidence and an owner waiver (see [docs/m6-a11y-matrix.md](docs/m6-a11y-matrix.md), open waiver item M6-A11Y-01 in [docs/roadmap.md](docs/roadmap.md)), so M6 accessibility sign-off is **not granted**. Channel submissions, physical-device performance evidence and external security review also remain owner handoffs. Next: M7 (GA). See [docs/design.md](docs/design.md) for the reviewed mockup decision. Milestones and exit criteria are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Contents
 
@@ -28,41 +28,49 @@ SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in 
 | Layer | Technology |
 |---|---|
 | Language | Rust, edition 2024, toolchain pinned to 1.100.0 |
-| Core runtime | tokio for async I/O; rayon for CPU-bound work; notify for filesystem watching |
-| GUI | Slint 1.19 on the winit backend — femtovg default, Skia opt-in, software fallback; no webview |
-| TUI | ratatui |
+| Core runtime | tokio for async I/O (no rayon or notify dependency is used today; filesystem watching is a backend capability flag, not a watcher implementation) |
+| GUI | Slint 1.19 on the winit backend (desktop) / Android Activity backend (Android); no Skia dependency and no webview |
+| TUI | ratatui (the separate `sovera-tui` library, linked by the `sovera` binary) |
 | CLI | clap 4.5, dispatched from the same `sovera` binary as the TUI |
-| VFS | `sovera-vfs`: one `VfsBackend` trait, URI mount registry, caches and watchers |
-| Extensions | Sandboxed WASM in the `sovera-extwasm` companion host; Lua/JS in-process; native add-ons behind an explicit trust gate |
-| Build and release | Cargo workspace; GitHub Actions for build, test and release; cargo-dist for artifacts |
+| VFS | `sovera-vfs`: one `VfsBackend` trait (`metadata` returns `Entry`; `open_read`/`open_write`; `copy_file`), scheme-keyed `BackendRegistry`, local backend and opt-in Android SAF backend |
+| Extensions | Extension libraries exist for all tiers (WASM via the `sovera-extwasm` companion, in-process Lua/JS hosts, native refuse-load stub), but no shipped face constructs the Lua/JS/WASM hosts yet — see [docs/architecture.md](docs/architecture.md) |
+| Build and release | Cargo workspace; GitHub Actions for build, test and release with plain `cargo build --release` (release.yml), **not** cargo-dist (`dist-workspace.toml` is intent-only until M7) |
 | License | GPL-3.0-or-later |
 
 ## Platforms
 
-| Platform | Minimum version | Status | Architectures |
-|---|---|---|---|
-| Windows | 10 1809+ / 11 | **GA** | x86_64 (Tier 1), aarch64 (Tier 2) |
-| macOS | 12 Monterey+ | **GA** | Universal: aarch64 + x86_64 |
-| Linux | Kernel 5.x, glibc 2.31+ | **GA** | x86_64, aarch64 (X11 and Wayland) |
-| Android | 8.0 (API 26)+ | **GA** | arm64-v8a, armeabi-v7a, x86_64 |
-| iOS / iPadOS | 15+ | **Optional, best-effort** — not a GA gate | arm64 device; simulator builds in nightly CI |
+**1.0 targets** (goal, not current artefacts): Windows, macOS, Linux and Android are the four GA platforms that ship together at 1.0; iOS is optional and best-effort and does not gate milestones, budgets or release readiness ([ADR-0014](docs/adr/ADR-0014-ios-optional.md)).
 
-The four GA platforms ship together at 1.0. iOS is built and published only when it passes smoke; it does not gate milestones, budgets or release readiness ([ADR-0014](docs/adr/ADR-0014-ios-optional.md)).
+**Current pre-release artefacts** (`.github/workflows/release.yml`, verified 2026-12-11):
+
+| Platform | Current build reality |
+|---|---|
+| Windows | x86_64 only (`x86_64-pc-windows-msvc`); no aarch64 desktop artefact |
+| macOS | x86_64 only (`x86_64-apple-darwin`, Intel runner); no universal binary and no `lipo` step |
+| Linux | x86_64 only (`x86_64-unknown-linux-gnu`, `amd64` for `.deb`/`.rpm`); built on `ubuntu-latest` |
+| Android | Per-ABI APKs for `arm64-v8a`, `armeabi-v7a` and `x86_64` (`minSdk` 26, `targetSdk` 35, `android/app/build.gradle.kts`) |
+| iOS / iPadOS | No artefact in the release workflow; optional/nightly only ([ADR-0014](docs/adr/ADR-0014-ios-optional.md)) |
+
+No minimum OS/glibc versions are claimed for current artefacts: earlier minimums (Windows 10 1809, macOS 12, glibc 2.31) appeared in no build configuration and are not corroborated by the x86_64-only, `ubuntu-latest`-built release workflow, so they are withdrawn until a build actually targets them.
 
 ## Distribution
 
-Store-free by decision ([ADR-0010](docs/adr/ADR-0010-store-free-distribution.md)). GitHub Releases is the single source of truth for signed artifacts, checksums and the SBOM; package-manager entries reference those release URLs.
+Store-free by decision ([ADR-0010](docs/adr/ADR-0010-store-free-distribution.md), channel list as planned for 1.0). GitHub Releases is the single source of truth for artefacts, `SHA256SUMS`, `MANIFEST.json` and Ed25519 `.sig` sidecars where the workflow is configured with the signing key; package-manager entries reference those release URLs. **No SBOM is currently generated** by `release.yml`. Third-party licence notices are collected in [packaging/third-party-notices.md](packaging/third-party-notices.md).
 
-| Platform | Channels |
+Current reality is **prepare-only** (see [packaging/README.md](packaging/README.md)): the release workflow prepares artefacts, renders manifests and uploads them as CI artefacts, and publishes a GitHub Release only when dispatched with `publish=true`; store/package submissions additionally need their PAT secrets. Nothing below labelled *prepared* is live until that gate passes.
+
+| Platform | Channels (current state) |
 |---|---|
-| Windows | winget, scoop bucket, NSIS/MSI installer and portable zip from GitHub Releases |
-| macOS | Homebrew cask from the `sovera/tap` tap; notarized DMG/PKG from GitHub Releases |
-| Linux | apt and dnf repositories, AUR, AppImage, Flathub |
-| Android | Per-ABI APKs on GitHub Releases, plus the IzzyOnDroid repository |
-| CLI / TUI | `cargo install sovera`, cargo-dist tarballs, Homebrew formula, AUR `sovera-cli` |
-| iOS (optional) | Signed `.ipa` on GitHub Releases only when a build passes smoke; sideload or EU web distribution |
+| Windows | NSIS per-user installer prepared (`packaging/windows/sovera.nsi`, ADR-0018 chose NSIS over MSI); winget manifests rendered, submission gated on `WINGET_PAT` *(prepared)*; portable zip from GitHub Releases. **No scoop bucket and no MSI exist under `packaging/`** |
+| macOS | Homebrew formula/cask rendering prepared, tap push gated on tap secrets *(prepared)*; codesign/notarisation are secret-gated stubs — **no notarised DMG/PKG is published** while Apple account credentials are pending |
+| Linux | `.deb`/`.rpm` (x86_64/amd64, numeric version `0.1.0` with the pre-release suffix stripped by the workflow) and signed apt/RPM repository trees prepared *(prepared)*; Flatpak/AUR metadata prepared for manual submission. **No AppImage exists under `packaging/`** |
+| Android | Per-ABI APKs on GitHub Releases (signed from the `ANDROID_KEYSTORE_*` CI secrets where configured — see [SECURITY.md](SECURITY.md)); IzzyOnDroid metadata prepared *(prepared, manual submission)* |
+| CLI / TUI | From a checkout: `cargo install --locked --path crates/sovera-term` (installs the `sovera` binary; there is no `sovera` or `sovera-term` crate published on crates.io — see below); plain `cargo build --release` archives prepared by `release.yml`, **not** cargo-dist tarballs |
+| iOS (optional) | No `.ipa` prepared by the release workflow; sideload/EU-web channels in [ADR-0010](docs/adr/ADR-0010-store-free-distribution.md) remain 1.0 intentions, not current artefacts |
 
 **Not used:** Apple App Store, Google Play, Microsoft Store, and TestFlight. TestFlight is excluded even for the optional iOS build.
+
+> `cargo install sovera` (as previously documented here and in ADR-0010) does not work: no workspace package is named `sovera` (the binary crate is `sovera-term`, `crates/sovera-term/Cargo.toml`, `[[bin]] name = "sovera"`), and neither `sovera` nor `sovera-term` is published on crates.io. Install from a checkout instead with `cargo install --locked --path crates/sovera-term`.
 
 ## Quick start
 
@@ -82,7 +90,7 @@ The `sovera-term` package builds the multi-call `sovera` binary (CLI and TUI; se
 cargo run -p sovera-gui --features gui
 ```
 
-`cargo test` builds the portable `default-members` from the workspace manifest. The GUI crates (`gui/app`, `gui/native`), the Android cdylib (`gui/android`) and `sovera-extwasm` need platform SDKs, are excluded from `default-members`, and are built explicitly (locally with the toolchains in [CONTRIBUTING.md](CONTRIBUTING.md), and in CI).
+`cargo test` builds the 13 portable `default-members` from the workspace manifest — which **include** `sovera-extwasm` (wasmtime), `sovera-archive` (C codecs) and `sovera-ext` with its default Lua/JS/registry features. Only the GUI crates and the Android cdylib (`gui/app`, `gui/native`, `gui/android`) are excluded from `default-members`; they need platform SDKs and are built explicitly (locally with the toolchains in [CONTRIBUTING.md](CONTRIBUTING.md), and in CI).
 
 For per-crate tests, formatting and lint commands, the GUI/Android prerequisites and the CI gate list, see [CONTRIBUTING.md](CONTRIBUTING.md) (build from source).
 
@@ -92,29 +100,36 @@ For per-crate tests, formatting and lint commands, the GUI/Android prerequisites
 
 ```
 sovera/
-├── Cargo.toml                 # workspace members and default-members
+├── Cargo.toml                 # workspace: 16 members, 13 default-members
 ├── rust-toolchain.toml        # pinned Rust 1.100.0, rustfmt + clippy
-├── LICENSE                    # GPL-3.0
+├── LICENSE                    # GPL-3.0-or-later
 ├── README.md
+├── packaging/
+│   └── third-party-notices.md # bundled third-party licence notices (incl. UnRAR)
 ├── docs/
 │   ├── README.md              # documentation index
-│   ├── architecture.md        # crate map, processes, capabilities, budgets
+│   ├── architecture.md        # crate map, processes, capabilities, budgets (as-built)
 │   ├── roadmap.md             # M0-M7 exit criteria
 │   ├── CONTRIBUTING.md        # build, review and commit rules
-│   └── adr/                   # ADR-0001 .. ADR-0014, immutable
+│   └── adr/                   # ADR-0001 .. ADR-0019 (append-only; see adr/README.md)
 ├── crates/
-│   ├── sovera-core/           # session, panes, operations engine, undo, tasks
-│   ├── sovera-vfs/            # Vfs trait, entry model, mounts, caches, watchers
-│   ├── sovera-search/         # fuzzy filter, name and content search
-│   ├── sovera-ext/            # extension gateway: grants, Lua/JS hosts, native loader
+│   ├── sovera-a11y/           # canonical AccessKit tree and mobile adapters
+│   ├── sovera-archive/        # zip/tar/7z/rar/iso archive VFS backend (rar opt-in)
+│   ├── sovera-core/           # Session, operations engine, transfers, hooks, mounts
+│   ├── sovera-ext/            # extension gateway, grants, Lua/JS hosts, registry
 │   ├── sovera-extwasm/        # companion host binary: wasmtime, JSONL over stdio
-│   ├── sovera-theme/          # theme tokens, loader, hot-swap
-│   ├── sovera-term/           # multi-call `sovera` binary: CLI + TUI
-│   ├── sovera-a11y/           # AccessKit tree and mobile screen-reader bridges
-│   └── sovera-testkit/        # fixtures, VFS fakes, benchmark harness
+│   ├── sovera-hash/           # streaming file hashing and checksum verification
+│   ├── sovera-preview/        # preview descriptors (text/code/image/markdown/…)
+│   ├── sovera-search/         # fuzzy filter, name and content search
+│   ├── sovera-term/           # multi-call `sovera` binary: CLI + TUI face
+│   ├── sovera-testkit/        # fixtures, VFS fakes, conformance suite
+│   ├── sovera-theme/          # theme tokens and the three bundled themes
+│   ├── sovera-tui/            # ratatui TUI library (linked by sovera-term)
+│   └── sovera-vfs/            # VfsBackend trait, Entry model, local + SAF backends
 └── gui/
-    ├── app/                   # Slint 1.19 application
-    └── native/                # sovera-gui-native: menus, tray, dialogs, share/SAF
+    ├── app/                   # sovera-gui: Slint 1.19 desktop application
+    ├── native/                # sovera-gui-native: dialogs, hotkeys, Android bridge
+    └── android/               # sovera-gui-android: Android cdylib (libsovera_android)
 ```
 
 ## Documentation
@@ -125,8 +140,16 @@ sovera/
 | [docs/architecture.md](docs/architecture.md) | Workspace crates, process topology, capability facade, VFS, renderers, budgets |
 | [docs/roadmap.md](docs/roadmap.md) | Milestones M0-M7, GA criteria, post-GA releases |
 | [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | CI verification, commits, SPDX headers, unsafe policy, PR checklist |
-| [docs/adr/README.md](docs/adr/README.md) | Architecture decision records ADR-0001 .. ADR-0014 |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture decision records ADR-0001 .. ADR-0019 |
+| [docs/design.md](docs/design.md) | GUI design direction and token decisions behind the mockups |
 | [docs/brand.md](docs/brand.md) | Brand identity: the mark, logo assets in `packaging/brand/` and usage rules |
+| [docs/i18n-strings.md](docs/i18n-strings.md) | Frozen GUI string inventory and break-glass log |
+| [docs/m6-a11y-matrix.md](docs/m6-a11y-matrix.md) | M6 accessibility evidence matrix (TalkBack/manual journeys open) |
+| [docs/m6-performance.md](docs/m6-performance.md) | M6 budget evidence and waiver M6-PERF-01 |
+| [docs/m6-security.md](docs/m6-security.md) | M6 STRIDE delta review and sign-off checklist |
+| [docs/registry-signing.md](docs/registry-signing.md) | Extension registry Ed25519 signing and custody |
+| [docs/release-signing.md](docs/release-signing.md) | Android release signing (published alphas use the GA-labelled keystore) |
+| [packaging/third-party-notices.md](packaging/third-party-notices.md) | Bundled third-party notices, including the required UnRAR paragraph |
 
 ## Community and support
 

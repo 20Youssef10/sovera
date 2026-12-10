@@ -1,6 +1,8 @@
 # M4 security — design review and acceptance checklist
 
 Status: **design review (pre-implementation)** | 2026-12-05 | Scope: M4's **new** boundaries only
+
+> **Superseded in part (2026-12-11 honesty refresh):** this is the pre-implementation M4 record. The alpha it describes as "prepared, not published" has since been published (alpha.1–alpha.4, 2026-12-10) via the gated `publish=true` release step, superseding REL-4's "no `gh release create`" line; the CI-1 SHA-pinning mitigation in §4 is still unmet (`uses:` are tags/moving refs, not commit SHAs); and Android signing truth is now recorded in [`release-signing.md`](release-signing.md) / [`m6-security.md`](m6-security.md) (published APKs use the GA-labelled keystore; the Gradle build silently debug-signs without secrets). The STRIDE rows below stand as the M4 design record; current state is in the M6 documents. The TalkBack item is still open there (M6-A11Y-01).
 STRIDE method. Baseline: the security baseline in the local research suite (doc 10, not committed), [ADR-0016](adr/ADR-0016-android-m4-architecture.md). Owner decisions: alpha **prepared, not published**; self-signed gitignored key; iOS non-gating; TalkBack sign-off manual; CI asserts the tree, not speech. No secret value appears here or belongs in a log. L/I = likelihood/impact; "Where" = file or step where the control must appear at code review.
 
 ## 1. Android SAF JNI bridge (foreign `content://` URI → `JniFacade` → `SafBackend`)

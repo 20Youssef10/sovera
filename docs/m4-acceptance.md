@@ -2,6 +2,8 @@
 
 Status: draft for owner sign-off | Milestone: M4 ([roadmap](roadmap.md)) | 2026-12
 
+> **Superseded in part (2026-12-11 honesty refresh):** the TalkBack journeys below remain **NT/open** — carried into M6 as open waiver item M6-A11Y-01 (see [`m6-a11y-matrix.md`](m6-a11y-matrix.md) and [`roadmap.md`](roadmap.md)); no device evidence exists and no sign-off is claimed. §4's "prepared but NOT published" alpha statement is stale: alpha.1–alpha.4 were published on GitHub Releases on 2026-12-10 through the gated release workflow (workspace version is now `0.1.0-alpha.5`). This checklist stands as the acceptance record; current status lives in the M6 documents.
+
 M4 is Android-first. Android is a first-class GA platform, so the TalkBack journeys below are **blocking** acceptance tests ([ADR-0013](adr/ADR-0013-mobile-screen-reader-bridge.md) §4; accessibility spec §7). iOS is optional and nightly-only and **never gates** a milestone, budget, release or a11y sign-off ([ADR-0014](adr/ADR-0014-ios-optional.md)); VoiceOver journeys are out of scope here and apply only if an optional build is published.
 
 Physical-device TalkBack testing cannot run in this environment. This document is the checklist the owner executes; result cells are placeholders. Signing notes live in a separate document at [`docs/release-signing.md`](release-signing.md), maintained by another workstream — not created by this one.

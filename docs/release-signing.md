@@ -1,14 +1,15 @@
-# Android release signing — alpha key (M4)
+# Android release signing — published alphas use the GA-labelled keystore
 
 ## Scope and status
 
-This documents the **alpha** signing material prepared for M4 (for a future public alpha on GitHub Releases). Read this before building a signed Android artefact; publishing is gated on explicit owner approval.
+> **Corrected 2026-12-11 (documentation honesty pass).** This page previously described only the M4-preparation `CN=SOVERA Alpha` keystore and said the alpha was "prepared only, not published". Both statements are stale: pre-releases **alpha.1–alpha.4 were published** on GitHub Releases on 2026-12-10, and the single truth for their signing — checked against `.github/workflows/release.yml` and `android/app/build.gradle.kts` — is as follows.
 
-> **Caveat:** the alpha is **prepared only, not published**. No tag or GitHub Release is created until the owner gives explicit approval. Every publish-flavoured step below (including any `.sha256` upload and any future `gh release create`) is conditional on that approval; do not publish by default.
+- **Published alpha APKs are signed with the GA-labelled keystore.** `release.yml` signs from the five `ANDROID_KEYSTORE_*` CI secrets when all are present, and the release notes / `MANIFEST.json` it generates say so explicitly: "Signed Android APKs (GA keystore, CN=SOVERA GA)" / `"android_apks": "ga-keystore CN=SOVERA GA"`. That is the identity users should expect on published pre-release APKs, and it is the identity recorded in [../SECURITY.md](../SECURITY.md). (The certificate of a downloaded APK is always the final arbiter: verify with `apksigner verify --print-certs` — see Verification below.)
+- **Without the secrets there is no GA signing.** `android/app/build.gradle.kts` falls back to the AGP **debug** signing config when any `ANDROID_KEYSTORE_*` variable is missing (lines 78–92 at audit time), so a locally or CI-built release APK with no secrets is debug-signed, not GA-signed; `release.yml` likewise notes "UNSIGNED in this run" when the secrets are absent. Never describe such an artefact as signed. See [../android/README.md](../android/README.md), which has always described this fallback correctly.
+- **The M4 `CN=SOVERA Alpha` keystore below is legacy local material.** It was the throwaway, self-signed alpha identity prepared before any publication. It is retained here (parameters only, never secret values) so the history is auditable, but it is **not** the signing identity of published release APKs, and SECURITY.md no longer tells users to expect it.
+- Publishing remains gated: `release.yml` is `workflow_dispatch`-only and creates a GitHub Release only when dispatched with `publish=true`.
 
-- **No production key is claimed here.** This is a throwaway/alpha identity, not a GA or store identity.
-- **The alpha key is self-signed.** Its certificate chains to no CA, so it provides integrity and a stable development identity, not third-party trust. Sideloaded alpha builds require the user to accept an unknown source.
-- A distinct production key with controlled custody, backup and an explicit rotation plan must be generated before GA (M6/M7). Do **not** reuse `sovera-alpha` for production or for Play Store / IzzyOnDroid submission.
+## Legacy M4 alpha keystore (local material, not the published identity)
 
 ## Local artefacts (gitignored)
 
@@ -72,33 +73,50 @@ Do not use `gh secret set NAME --body "$VALUE"`, do not run `env`/`set` afterwar
 
 ## Gradle signing config shape
 
-Use the Kotlin DSL (`app/build.gradle.kts`, AGP 8.x). Signing credentials come from the environment; **only the release build type is wired**. Debug is deliberately left alone so it keeps AGP's default `~/.android/debug.keystore`.
+The committed config (`android/app/build.gradle.kts`, AGP 8.7.0) is env-driven with a **debug-signing fallback** — this replaces an earlier snippet in this document that `error(...)`ed on missing passwords and did not match the tree:
 
 ```kotlin
-android {
-    signingConfigs {
-        create("release") {
-            storeFile = System.getenv("ANDROID_KEYSTORE_FILE")
-                ?.let(::File)
-                ?: rootProject.file("secrets/sovera-alpha.jks") // local only, gitignored
-            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                ?: error("ANDROID_KEYSTORE_PASSWORD is required for release builds")
-            keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "sovera-alpha"
-            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-                ?: error("ANDROID_KEY_PASSWORD is required for release builds")
-            enableV1Signing = true
-            enableV2Signing = true
+signingConfigs {
+    create("release") {
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_FILE")
+        val keystoreBase64 = System.getenv("ANDROID_KEYSTORE_BASE64")
+        if (!keystorePath.isNullOrBlank()) {
+            storeFile = file(keystorePath)
+        } else if (!keystoreBase64.isNullOrBlank()) {
+            val decoded = layout.buildDirectory.file("release-keystore.jks").get().asFile
+            decoded.parentFile.mkdirs()
+            decoded.writeBytes(Base64.getDecoder().decode(keystoreBase64))
+            storeFile = decoded
         }
+        storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+        keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
     }
+}
 
-    buildTypes {
-        getByName("release") {
-            signingConfig = signingConfigs.getByName("release")
+buildTypes {
+    getByName("debug") {
+        isDebuggable = true
+    }
+    getByName("release") {
+        isMinifyEnabled = false
+        // Unsigned/dev-signed by default so CI and local dev both work.
+        // Real signing is exclusively env-driven; no keystore is committed.
+        val canSign = !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
+            !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&
+            !System.getenv("ANDROID_KEY_PASSWORD").isNullOrBlank() &&
+            (!System.getenv("ANDROID_KEYSTORE_FILE").isNullOrBlank() ||
+                !System.getenv("ANDROID_KEYSTORE_BASE64").isNullOrBlank())
+        signingConfig = if (canSign) {
+            signingConfigs.getByName("release")
+        } else {
+            signingConfigs.getByName("debug") // silent fallback: NOT GA-signed
         }
-        // getByName("debug") intentionally unchanged: AGP default debug keystore.
     }
 }
 ```
+
+Consequence to internalise: **`assembleRelease` without the env vars succeeds silently with debug signing.** Anyone describing such an APK as a signed release is wrong; check the signer before believing any notes.
 
 For local release builds, map the local dotenv names into the Gradle environment without printing anything:
 
@@ -142,7 +160,7 @@ APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -perm -u+x
 "$APKSIGNER" verify --verbose --print-certs app-release.apk
 ```
 
-Require: `verified using v1 scheme ... true`, `verified using v2 scheme ... true`, a single signer with subject `CN=SOVERA Alpha, ...`, and a certificate SHA-256 digest matching the keystore. Compute the expected digest from the keystore (this prints only the public certificate fingerprint, which is not a secret):
+Require: `verified using v1 scheme ... true`, `verified using v2 scheme ... true`, a single signer with subject **`CN=SOVERA GA, ...`** for published release APKs (the legacy `CN=SOVERA Alpha` subject applies only to the retired M4 local keystore above), and a certificate SHA-256 digest matching the keystore. A debug-signed artefact (see the Gradle fallback above) will fail this check — that is the point. Compute the expected digest from the keystore (this prints only the public certificate fingerprint, which is not a secret):
 
 ```bash
 keytool -list -v -keystore "$ANDROID_KEYSTORE_FILE" \
@@ -159,7 +177,7 @@ sha256sum app-release.apk > app-release.apk.sha256
 sha256sum --check app-release.apk.sha256
 ```
 
-macOS: use `shasum -a 256 app-release.apk > app-release.apk.sha256` and `shasum -a 256 --check app-release.apk.sha256`. Only after explicit owner approval, publish the `.sha256` file alongside the APK on the GitHub Release, and check it again on the download side before installing; until then retain both files as prepared artefacts only.
+macOS: use `shasum -a 256 app-release.apk > app-release.apk.sha256` and `shasum -a 256 --check app-release.apk.sha256`. Published releases carry `SHA256SUMS` alongside the APKs (plus Ed25519 `.sig` sidecars when the registry key secret is configured); check it again on the download side before installing.
 
 ### 3. Keystore integrity after decode
 
@@ -172,7 +190,7 @@ In CI the `sha256sum --check --status` step above already compares the decoded k
 - Android's APK Signature Scheme v3 allows key rotation only on Android 9+ and only when a signed proof-of-rotation chain is present (`apksigner rotate`). For store-free alpha distribution, assume users must uninstall and reinstall when the signing identity changes; state this clearly in the release notes.
 - Keep the old keystore and its passwords in an offline, access-controlled backup. You cannot re-sign or verify historical builds without them, and a lost key is unrecoverable.
 - If a secret is suspected leaked: rotate all four values immediately, invalidate old alpha artefacts by rebuilding, and record the incident. Do not "fix" it by disabling the verification or signing gate.
-- Before GA, generate a production key under controlled custody and repeat the secret wiring with production secret names; never promote the alpha key to production.
+- The published-alpha keystore labelled `CN=SOVERA GA` above is already the production-labelled identity in CI use; before GA, confirm its custody/backup/rotation plan explicitly and record it here — do not silently promote the legacy `sovera-alpha` keystore, and do not re-label consumed key material in the docs without re-checking `release.yml`.
 
 ## Hygiene checklist
 

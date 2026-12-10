@@ -67,8 +67,8 @@ Only the current pre-alpha development line is supported (mirroring
 
 | Version | Supported |
 |---|---|
-| `main` (pre-alpha, unreleased) | Yes — fixes land here |
-| Tagged pre-alpha builds | Best effort from `main`; no backport promise |
+| `main` (pre-alpha, workspace version `0.1.0-alpha.5`) | Yes — fixes land here |
+| Tagged pre-alpha builds (`v0.1.0-alpha.4` is the last published tag) | Best effort from `main`; no backport promise |
 | Anything older | No |
 
 There is no stable release yet, so there is no long-term-support

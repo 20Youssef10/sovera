@@ -97,11 +97,15 @@ be pasted into an issue, pull request or log.
 ## Building and testing
 
 The workspace `default-members` in [Cargo.toml](Cargo.toml) are the
-portable crates: they build without platform SDKs. The GUI crates
-(`gui/app`, `gui/native`), the Android cdylib (`gui/android`) and
-`sovera-extwasm` (wasmtime) are excluded from default builds and
-explicitly excluded again in the portable CI commands, because they need
-platform toolchains.
+13 portable crates (`crates/*`): they build without platform SDKs, and
+a plain `cargo test` therefore **does** build `sovera-extwasm`
+(wasmtime), `sovera-archive` (bzip2/xz2/zstd C codecs) and
+`sovera-ext` with its default vendored Lua/QuickJS features. Only the
+GUI crates (`gui/app`, `gui/native`) and the Android cdylib
+(`gui/android`) are excluded from default builds because they need
+platform toolchains; the portable CI commands additionally pass
+`--exclude sovera-extwasm` explicitly (see below), which is CI
+discipline, not a workspace exclusion.
 
 ### Format, lint and test
 

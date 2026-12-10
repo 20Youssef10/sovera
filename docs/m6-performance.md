@@ -2,7 +2,8 @@
 
 Status: **M6 evidence record** | 2026-12 | Normative basis:
 [ADR-0018 D1A/D4](adr/ADR-0018-m6-hardening.md); targets from
-doc 12 §2 (local research suite). This page maps every
+the performance spec (doc 12 §2 — a gitignored local research suite,
+historical pointer only; budgets below restate the targets in-repo). This page maps every
 Tier-1 budget to its spec target, the CI evidence M6 actually collects,
 and what remains owed on reference hardware.
 
@@ -10,7 +11,7 @@ and what remains owed on reference hardware.
 
 M6 budget tests **publish** measurements; they do not gate on absolute
 values. Shared CI runners are noisy, run debug profiles, and are not
-the D1/D2/M1 reference hardware of doc 12 §1, so an absolute gate there
+the D1/D2/M1 reference hardware of the performance spec §1, so an absolute gate there
 would be either flaky or vacuous. What CI *does* gate:
 
 - **Correctness** where correctness is the real risk: P-S1 result-set
@@ -35,10 +36,10 @@ P-T1/P-T2/P-M1 construction bounds, GUI P-G* budgets in `gui-spike`).
 
 ## Budget map
 
-Spec targets are doc 12 §2 verbatim. "M6 evidence" is the artefact a
+Spec targets are the performance-spec §2 targets. "M6 evidence" is the artefact a
 reader can open from CI; "+handoff" rows are owed on hardware (§ below).
 
-| ID | Spec target (doc 12 §2) | M6 CI evidence | Hardware status |
+| ID | Spec target (performance spec §2) | M6 CI evidence | Hardware status |
 |---|---|---|---|
 | P-C1 | CLI subcommand on 10k-entry dir, warm: p95 < 50 ms | Existing `budgets` job, "CLI overhead budgets": median `sovera ls` over 10 samples asserted < 300 ms shared-runner bound | p95 on D1/D2 +handoff |
 | P-C2 | CLI cold start (10k entries): p95 < 100 ms | Same existing step publishes the warm median; no cold-start split in CI | +handoff (cold page-in cannot be reproduced on reused runners) |
@@ -60,12 +61,12 @@ reader can open from CI; "+handoff" rows are owed on hardware (§ below).
 | P-M1 | TUI RSS with 100k entries: < 30 MB | Structural bound in `crates/sovera-tui/tests/budgets.rs` (pre-existing; RSS sampling deliberately avoided in-process) | +handoff RSS sampler |
 | P-M2 | GUI desktop RSS idle, 2 panes: < 250 MB | **Manual procedure below**; not CI-gated (ADR-0018 D1A) | +handoff procedure, then D1/D2 runs |
 | P-M3 | Android PSS baseline: < 300 MB | Emulator PSS sample in `android-ui` is informational only | +handoff M1 macrobenchmark |
-| P-B1 | `sovera` binary stripped, no JIT: < 8 MB | Release job via `packaging/release/budget_sizes.sh` (workstream D). The published-budgets CI job also prints **debug** binary sizes labelled debug, non-gating — a debug size is not evidence against a stripped-release budget | +handoff release measurement |
-| P-B2 | `sovera-gui` desktop stripped: < 20 MB | Same release-job script (D) | +handoff |
+| P-B1 | `sovera` binary stripped, no JIT: < 8 MB | **No measurement path exists in-tree today:** `packaging/release/budget_sizes.sh`, cited here in earlier revisions, does not exist (`packaging/release/` contains only `make_archive.sh`), so no CI job measures the stripped release size. The published-budgets CI job also prints **debug** binary sizes labelled debug, non-gating — a debug size is not evidence against a stripped-release budget | +handoff release measurement (script to land under Wave 2/CI work; until then P-B1 has no documented measurement path) |
+| P-B2 | `sovera-gui` desktop stripped: < 20 MB | Same — no `budget_sizes.sh` script exists (see P-B1) | +handoff |
 | P-B3 | `sovera-extwasm` companion stripped: < 15 MB | **New:** `crates/sovera-extwasm/tests/budgets.rs` — binary size via metadata + `--help` cold-start latency; publishes `P-B3` (`unit=MiB`, release profile) / `unit=MiB_debug` (debug, non-gating), and `P-B3-help` ms. The 64 MiB sanity gate applies release-only because the debug artefact carries full debuginfo; debug runs also happen in the `extwasm` job. Authoritative stripped-release number: release job script (D) | +handoff release measurement |
 | P-E1 | Extension wake < 50 ms / interactive < 16 ms incl. one companion IPC round-trip | **New:** `crates/sovera-ext/tests/budget_invoke.rs` — Lua-tier trivial script latency only (no companion), warm-up + timed run, publishes `P-E1`; gates result + 5 s sanity. The IPC-inclusive number needs the companion path, which workstream B's callback work also touches | +handoff resident-host bench |
 
-Binary-size note for P-B1/P-B2/P-B3: doc 12 budgets are for **stripped
+Binary-size note for P-B1/P-B2/P-B3: the spec budgets are for **stripped
 release** artefacts. Nothing measured in a debug-profile CI job —
 gated or published — is evidence for or against them.
 
@@ -103,18 +104,22 @@ above stays open and waiver M6-PERF-01 is the operative position.
       procedure above.
 - [ ] **M1 Android (6 GB, UFS 2.2):** P-G2 macrobenchmark, P-G4 scroll
       harness with the 32 ms frame rule, P-M3 PSS, thermal state frozen
-      in performance mode per doc 12 §8; long-press/swipe journeys
+      in performance mode per the performance spec §8; long-press/swipe journeys
       included.
 - [ ] **Search/transfer at spec scale:** P-S1 on the 10 GB mixed corpus
       vs `rg` (≥ 80%), P-X1 on a multi-GB file vs `cp`; publish corpus
-      and scripts with the numbers (doc 12 §3 reproducibility rule).
+      and scripts with the numbers (performance-spec §3 reproducibility rule).
 - [ ] **Release binaries:** P-B1/P-B2/P-B3 from the release job's
-      stripped artefacts (`packaging/release/budget_sizes.sh`), with
-      the stripping step recorded; debug sizes explicitly excluded.
+      stripped artefacts, with the stripping step recorded; debug
+      sizes explicitly excluded. Note: the previously cited
+      `packaging/release/budget_sizes.sh` does not exist — land the
+      script (or an equivalent release-job step) before claiming
+      P-B1/P-B2 measurement; P-B3's companion-size path is the
+      `sovera-extwasm` budget test.
 - [ ] **Extensions:** P-E1 with a resident companion including one IPC
       round-trip (wake and interactive return separately), plus a
       WASM-tier leg once B's callback rounds land.
 - [ ] **Regression rule:** compare against the M7 RC baseline; a > 10%
       regression on any Tier-1 budget blocks the release (NFR-P11,
-      doc 12 §1) — this rule re-activates with hardware baselines, it
+      performance-spec §1) — this rule re-activates with hardware baselines, it
       does not apply to shared-runner published numbers.

@@ -1,7 +1,9 @@
 # M6 accessibility — evidence matrix
 
-Status: **evidence record for M6 sign-off** | 2026-12 | Baseline:
-doc 11 (accessibility spec, local research suite),
+Status: **evidence record for M6 sign-off** | 2026-12 (honesty refresh 2026-12-11) | Baseline:
+the local research suite (accessibility spec — a gitignored,
+non-repository collection; historical pointer only, not in-repo
+evidence),
 [`ADR-0013`](adr/ADR-0013-mobile-screen-reader-bridge.md) (screen-reader
 bridge), [`ADR-0016`](adr/ADR-0016-android-m4-architecture.md) (Android
 contract), and the M4 acceptance checklist in
@@ -38,7 +40,7 @@ with no row are not claimed.
 
 ## Carried OPEN item (M4 → M6)
 
-**TalkBack two-device sign-off remains OPEN.** `m4-acceptance.md` §2
+**TalkBack two-device sign-off remains OPEN — open waiver item M6-A11Y-01 (owner, 2026-12-11).** `m4-acceptance.md` §2
 records that no TalkBack-capable device was available, no device
 result has been observed, and no evidence exists; the item closes only
 when the owner supplies device information plus per-journey
@@ -46,9 +48,18 @@ recordings/logs for **both** devices across journeys 1–7. M6 does not
 alter that state: the new contrast lint and the published budget tests
 add CI evidence elsewhere in the matrix, but they produce no TalkBack
 evidence, and the emulator (`android-ui`) remains tree/UI evidence
-only by design. Until the two-device evidence lands, Android a11y
-sign-off — and therefore any WCAG 2.2 AA claim for the mobile GUI —
-is **not granted**, regardless of CI colour.
+only by design. Until the two-device evidence lands — **or the owner
+records an explicit dated waiver in the sign-off block below** —
+Android a11y sign-off — and therefore any WCAG 2.2 AA claim for the
+mobile GUI — is **not granted**, regardless of CI colour.
+
+> **Open waiver item M6-A11Y-01 (2026-12-11):** Android TalkBack
+> two-device journeys 1–7 and the manual desktop screen-reader
+> journeys are unevidenced. No waiver is recorded and no sign-off
+> evidence is invented in this refresh; the item stays open here and
+> in [`roadmap.md`](roadmap.md) until device evidence is attached or
+> the owner signs a waiver below. This mirrors waiver M6-PERF-01's
+> style (named, dated, scoped) without claiming its outcome.
 
 ## Sign-off block
 
@@ -84,8 +95,8 @@ explicit owner waiver with a date — silence is not a waiver.
 | Serious defects open | None known from CI evidence; manual rows unevidenced |
 | CI rows (tree/labels/contrast/scripted keys) | Evidenced by the jobs/tests in the matrix |
 | Manual desktop SR journeys (Narrator/JAWS, VoiceOver, Orca, TUI terminals) | **Not evidenced** — owner to execute and attach |
-| TalkBack two-device journeys 1–7 | **OPEN (carried from M4)** |
-| Owner waiver (if any) for unevidenced manual rows | _none recorded_ |
+| TalkBack two-device journeys 1–7 | **OPEN (carried from M4; open waiver item M6-A11Y-01)** |
+| Owner waiver (if any) for unevidenced manual rows | _none recorded_ — M6 completes **without** a11y sign-off; see M6-A11Y-01 above and in [`roadmap.md`](roadmap.md). Roadmap/README "M6 complete" wording must be read subject to this block |
 
 Signed (owner): ______________________  Date: ____________
 

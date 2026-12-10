@@ -21,5 +21,9 @@ ADRs capture the *why* behind every significant SOVERA decision. Each is immutab
 | [ADR-0013](ADR-0013-mobile-screen-reader-bridge.md) | Mobile screen-reader bridge (resolves TalkBack/VoiceOver M4 gates) | Accepted |
 | [ADR-0014](ADR-0014-ios-optional.md) | iOS is an optional, best-effort target | Accepted |
 | [ADR-0015](ADR-0015-gui-design-direction.md) | GUI design direction: light default, dark Pro, high-contrast theme | Accepted |
+| [ADR-0016](ADR-0016-android-m4-architecture.md) | Android M4 architecture — Slint native, AccessKit bridge, SAF and release preparation | Accepted (implemented) |
+| [ADR-0017](ADR-0017-m5-archives-extensions.md) | M5 archives and extensions | Accepted (**D3 codec pins superseded by ADR-0019**) |
+| [ADR-0018](ADR-0018-m6-hardening.md) | M6 hardening, post-M5 extensions, i18n and packaging | Accepted |
+| [ADR-0019](ADR-0019-archive-codec-pins.md) | Archive codec pins (zip 9.x, sevenz-rust2) supersede ADR-0017 D3 | Accepted |
 
 Template: Context / Decision / Consequences / Alternatives considered. New ADRs follow the same structure and are numbered sequentially.

@@ -35,7 +35,7 @@ openssl pkey -in secrets/registry-ed25519.pem -pubout -outform PEM \
 # split the wire file back into signature + index bytes, then:
 openssl pkeyutl -verify -pubin -inkey /tmp/registry-pub.pem -rawin \
   -sigfile index.sig -in index.json
-sovera ext registry verify index.signed   # once the CLI command ships
+sovera ext registry verify index.signed   # CLI command exists (crates/sovera-term/src/main.rs ExtAction::Registry)
 ```
 
 ## Rotation
@@ -50,5 +50,12 @@ release, since clients pin exactly one key.
 
 CI and unit tests sign fixtures with a fixed-seed test key
 (`SigningKey::from_bytes([7u8; 32])` in `sovera-ext` tests), injected
-explicitly — never the production key. The production private key
-must never be used in CI.
+explicitly — never the production key for fixtures. Note the precise
+production-key rule as built: `release.yml` *does* use the production
+key in CI, via the `REGISTRY_ED25519_PEM` secret, to Ed25519-sign
+release artefacts and `SHA256SUMS` (decoding to `$RUNNER_TEMP`, 0600,
+self-verifying against the pubkey derived from the same PEM, then
+deleting it). Verify release signatures against the **pinned**
+public key above, not only against that self-derived check. The
+registry-index signing flow itself (this document) must not reuse
+the production key in ordinary PR CI.

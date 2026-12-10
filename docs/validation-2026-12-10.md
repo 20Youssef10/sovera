@@ -3,6 +3,8 @@
 Status: **read-only M7-prep audit (workstream C)** | Codebase at HEAD
 `baa6437` (M6 complete) | CI run `48374947318`
 
+> **Superseded in part (banner added 2026-12-11):** this snapshot is pinned to HEAD `baa6437` / alpha.1-era state. Several P0s it records (workspace version `0.0.0`, release-workflow default version) have since been fixed — the workspace is now `0.1.0-alpha.5` and alpha.4 is the last published tag — and its ADR-range/links observations have been addressed in the Wave 4 docs pass. Read findings against the current tree ([architecture.md](architecture.md), [roadmap.md](roadmap.md)) before acting on them.
+
 ## 0. Scope and methodology
 
 - Anchor: `git rev-parse --short HEAD` → `baa6437`. File claims are

@@ -2,6 +2,8 @@
 
 Status: **read-only follow-up audit, 2026-12-10** | Release
 `v0.1.0-alpha.1` (published 2026-12-10T14:06:51Z, prerelease,
+
+> **Superseded in part (banner added 2026-12-11):** this snapshot validates the alpha.1 artefacts only. The workspace is now `0.1.0-alpha.5` with alpha.4 the last published tag, and several alpha.1 observations (version `0.1.0` presentation in `.deb`/`.rpm`, signing-label wording) are now documented explicitly in [../README.md](../README.md#distribution) and [release-signing.md](release-signing.md). Artefact hashes below are alpha.1 facts, not current-release claims.
 built from commit `902ae5f931c0e451e37d9d0d2bad5838237f3078`,
 run 48559596093, per release body and `MANIFEST.json`) |
 Downloads kept outside the repo in `/tmp/opencode/release-validate/`.

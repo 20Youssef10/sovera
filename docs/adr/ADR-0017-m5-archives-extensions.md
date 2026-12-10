@@ -1,6 +1,7 @@
 # ADR-0017: M5 archives and extensions
 
 Status: Accepted (owner decisions final, 2026-12) | Extends ADR-0003/0005/0006/0012 | Baseline: M0–M4 done, CI run 48200610360 green (15 jobs)
+> **Superseded in part:** D3's codec pins (zip 2.x, sevenz-rust) are superseded by [ADR-0019](ADR-0019-archive-codec-pins.md) (zip 9.x, sevenz-rust2; RUSTSEC rationale recorded there). All other decisions in this ADR stand. This banner is the only in-place change, per the ADR-0001/ADR-0008 precedent in [README.md](README.md).
 
 ## Context and public M5 scope
 

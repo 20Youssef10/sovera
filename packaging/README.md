@@ -25,7 +25,8 @@ prepare. No secret value is ever printed by the workflow.
 | Flatpak | `flatpak/` manifest + AppStream metadata + `vendor.sh` (offline vendored build); linted by the `packaging` CI job | Manual Flathub submission (M7); GUI not yet sandboxed |
 | AUR | `aur/generate.py` renders `PKGBUILD` + `.SRCINFO` | Manual AUR submission (M7) |
 | IzzyOnDroid | `android/fastlane/` metadata + `android/izzyonandroid.yml` | Manual submission (M7); needs published Release APK URLs |
-| Android APKs | `android-apks` job (alpha/GA keystores unchanged since M4) | Android signing secrets (all five) |
+| Android APKs | `android-apks` job; signed from the `ANDROID_KEYSTORE_*` secrets and labelled `CN=SOVERA GA` by the workflow, unsigned/debug-fallback when secrets are absent (see [../docs/release-signing.md](../docs/release-signing.md)) | Android signing secrets (all five) |
+| Third-party notices | [third-party-notices.md](third-party-notices.md) — bundled-code attributions incl. the required UnRAR paragraph; `rar` stays opt-in/not in shipped builds | — (in-repo record) |
 | macOS signing | `desktop-archives` stubs: codesign + notarytool when secrets present | `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`, `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` |
 
 ## Helpers

@@ -45,8 +45,8 @@ Only the current pre-alpha development line is supported:
 
 | Version | Supported |
 |---|---|
-| `main` (pre-alpha, unreleased) | Yes — fixes land here |
-| Tagged pre-alpha builds | Best effort from `main`; no backport promise |
+| `main` (pre-alpha, workspace version `0.1.0-alpha.5`) | Yes — fixes land here |
+| Tagged pre-alpha builds (`v0.1.0-alpha.4` is the last published tag) | Best effort from `main`; no backport promise |
 | Anything older | No |
 
 There is no stable release yet, so there is no long-term-support
@@ -62,8 +62,9 @@ signing key" is never legitimate.
 |---|---|---|
 | Extension registry index (Ed25519) | `79f657a2a5f9786b47ae8238b5bd17275a87900e4b97974640873e0b354500e6` | Pinned in the binary as `PRODUCTION_REGISTRY_PUBKEY` (`crates/sovera-ext/src/registry.rs`). Index signatures verify against this key before parsing; see `docs/registry-signing.md`. |
 | Debian/RPM repository signing (GnuPG) | `1C23EA459E6BE0EDD6E862D221340396B1D04F73` | Used by the apt repository (`packaging/apt/releaserc`, `SignWith:`) once repo publishing is enabled. Public key: `packaging/apt/repo-public-key.asc`. |
-| Android alpha builds (APK Signature Scheme) | Certificate subject `CN=SOVERA Alpha` | Self-signed alpha identity (`docs/release-signing.md`). Integrity/stability only — it proves continuity with the alpha builds, not a CA-backed identity. Android builds require accepting an unknown source. |
-| Android GA builds (planned) | Certificate subject `CN=SOVERA GA` | Distinct production identity planned for GA; the alpha key must never be promoted to it. Until a GA key exists and is announced here, treat any "GA" artefact signed otherwise as unauthenticated. |
+| Android pre-release APKs published on GitHub Releases (APK Signature Scheme) | Certificate subject `CN=SOVERA GA` | **Single truth (checked against `.github/workflows/release.yml` and `android/app/build.gradle.kts`, 2026-12-11):** the release workflow signs APKs from the `ANDROID_KEYSTORE_*` CI secrets when all five are present, and its generated release notes and `MANIFEST.json` label that keystore `ga-keystore CN=SOVERA GA` (`release.yml`). Published alphas (alpha.1–alpha.4) were therefore signed with the **GA-labelled keystore**, not a separate alpha identity. Verify any downloaded APK yourself with `apksigner verify --print-certs` before installing; sideloaded builds require accepting an unknown source. The earlier M4 `CN=SOVERA Alpha` local keystore described in `docs/release-signing.md` is legacy pre-publication material and is **not** the identity of published release APKs. |
+| Android builds without the signing secrets | Unsigned, or debug-signed | `android/app/build.gradle.kts` falls back to the AGP debug signing config when any `ANDROID_KEYSTORE_*` variable is missing, so local/CI builds without secrets are **not** GA-signed and must not be described as such. `release.yml` likewise skips signing and says so in its notes when the secrets are absent. |
+| Android GA builds (1.0, planned) | Certificate subject `CN=SOVERA GA` (same configured keystore family) | No distinct GA identity beyond the table above is announced yet; treat any artefact signed otherwise as unauthenticated. |
 
 If a downloaded artefact's signer does not match the table above, do
 not install it; report it through the channel above.
@@ -77,6 +78,8 @@ not install it; report it through the channel above.
   except through the capability gateway, and WASM guests run in the
   separate `sovera-extwasm` companion process holding no credentials.
   See `docs/m6-security.md` for the current STRIDE delta review.
-- No telemetry is collected by SOVERA itself (see
-  `sovera-docs/docs/10-security.md` §1, §7); there is therefore no
-  SOVERA-operated service to report data exposure against.
+- No telemetry is collected by SOVERA itself, and there is no
+  SOVERA-operated service to report data exposure against. (An earlier
+  version of this page pointed at `sovera-docs/docs/10-security.md`;
+  that suite is a gitignored local research collection, not part of
+  this repository — do not follow that reference.)

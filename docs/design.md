@@ -45,9 +45,9 @@ High-contrast theme: near-black on near-white, ≥7:1, thick focus ring, icons *
 
 - Slint 1.19 markup compiled into `gui/app`; no webview, no HTML runtime.
 - The light face is the default; Pro is toggled with `F8` (same verb as the TUI).
-- Preview renderers: images via `image`, text/code via `syntect`, Markdown via `pulldown-cmark`, PDF via `pdfium-render` behind an optional feature with an honest fallback.
+- Preview renderers: images via `image`, text/code via `syntect`, Markdown via `pulldown-cmark`; PDF is currently descriptor-only (`pages: 0` — the optional `pdfium-render` feature declares the dependency but no code links libpdfium, so no page count is invented; see `docs/architecture.md`).
 - Native dialogs only through `gui/native` (`rfd`), with no-op fallbacks for CI.
 - Every element declares `accessible-role` and `accessible-label`; contrast and focus tokens are CI-checked.
 - RTL mirroring must be explicit (Slint has no automatic full layout mirroring): mirrored component variants for Arabic/Hebrew, validated with pseudo-RTL CI.
 
-Mockup source: Stitch project `2514025464881383607`, exports in `~/stitch_sovera_gui_m3_desktop_mockups.zip`.
+Mockup source: Stitch project `2514025464881383607` (exports were held in a local `~/stitch_sovera_gui_m3_desktop_mockups.zip` at authoring time; that path is not in this repository and is not needed to build the GUI — the tokens and layout above are the in-repo record).

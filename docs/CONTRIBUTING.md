@@ -36,7 +36,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`cargo` uses `default-members` from the workspace manifest, which excludes `gui/app` and `gui/native`. The CI `core` job runs the equivalent checks across the workspace.
+`cargo` uses `default-members` from the workspace manifest (the 13 `crates/*`, including `sovera-extwasm`), which excludes only `gui/app`, `gui/native` and `gui/android`. The CI `core` job runs the equivalent checks across the workspace with explicit `--exclude` flags for the GUI/Android crates and `sovera-extwasm`.
 
 **GUI and Android builds need extra toolchains.** They require the Slint desktop toolchain, Android NDK, JNI and platform SDKs; install them as the relevant job in [`ci.yml`](../.github/workflows/ci.yml) does, which is the source of truth for exact versions and packages. If a change touches `gui/` or a mobile bridge, say so in the pull request and let CI exercise it.
 
@@ -65,7 +65,7 @@ Keep commits focused. A commit that changes behavior and its documentation toget
 
 ## SPDX headers
 
-Every new source file starts with an SPDX header using the comment syntax of the file type:
+Every new **Rust** source file starts with an SPDX header (103/103 tracked `.rs` files are headered at audit time), and new files of other types should carry one too where the file type has a comment syntax — the historic patchiness in `.toml`/`.sh`/`.lua`/`.kts` and workflow YAML (see the audit) is a known gap, not a licence to add more unheadered files. Header syntax by file type:
 
 ```rust
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -81,8 +81,8 @@ Do not remove or reword existing headers. Generated files carry the header of th
 
 ## Unsafe code
 
-- `#![forbid(unsafe_code)]` is required at the crate root of `sovera-core`, `sovera-search`, `sovera-theme`, `sovera-term` and `gui/app`.
-- `unsafe` is confined to `gui/native` and backend FFI crates. It is not permitted in core logic, tests, benchmarks or examples as a shortcut.
+- `#![forbid(unsafe_code)]` is required at the crate root of `sovera-core`, `sovera-search`, `sovera-theme`, `sovera-term`, `sovera-a11y`, `sovera-testkit`, `sovera-hash`, `sovera-tui`, `sovera-preview`, `sovera-archive` and `sovera-ext` (the last five share the same root form). `#![deny(unsafe_code)]` — which, unlike `forbid`, can be relaxed locally — is what `sovera-vfs`, `gui/app`, `gui/native` and `gui/android` actually carry, because ADR-0016 sanctions specific sites there; do not describe `gui/app` as `forbid`.
+- `unsafe` is confined to `gui/native` and backend FFI crates (the sanctioned SAF/JNI sites). It is not permitted in core logic, tests, benchmarks or examples as a shortcut.
 - Every `unsafe` block carries a `// SAFETY:` comment that states the invariant being relied on and why the surrounding code upholds it.
 - Removing an `unsafe` block is always welcome. Adding one requires the review rule below.
 
@@ -108,7 +108,7 @@ A pull request must satisfy all of the following before merge:
 - `cargo fmt --all --check` passes.
 - `cargo clippy --all-targets -- -D warnings` passes.
 - `cargo test` passes, and new behavior has a test.
-- Line coverage stays at or above 85% for `sovera-core`, `sovera-vfs*` and `sovera-search`; a decrease needs a justification in the pull request.
+- No line-coverage gate is currently enforced in CI (no coverage tool runs in `ci.yml` — the only "coverage" hits are the i18n catalogue checks). An earlier 85% line-coverage requirement for `sovera-core`/`sovera-vfs*`/`sovera-search` is therefore **withdrawn as unenforced**: do not claim a coverage percentage in a pull request unless you actually measured it with the tool you name. New behaviour still needs a test (above).
 - Public items in core crates have documentation; doc examples compile or are marked `no_run`.
 - No unbounded channels or queues are introduced; backpressure is required at every boundary.
 - No blocking I/O, lock acquisition or hashing on a UI thread.
