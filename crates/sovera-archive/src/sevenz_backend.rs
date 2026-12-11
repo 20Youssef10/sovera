@@ -126,7 +126,23 @@ impl FormatDriver for SevenZDriver {
             )));
         }
         let mut reader = open_reader(source)?;
-        let target = entry.inner.clone();
+        // The recorded locator is the winning occurrence's index into
+        // `archive().files`; match that exact entry by identity (the
+        // pointer comparison sevenz-rust2's own `read_file` uses).
+        // Counting yielded candidates cannot reproduce files-order
+        // positions: `for_each_entries` yields block by block, with
+        // streamless entries last.
+        let target_offset = entry.offset as usize;
+        let target_ptr = match reader.archive().files.get(target_offset) {
+            Some(file) => file as *const sevenz_rust2::ArchiveEntry,
+            None => {
+                return Err(ArchiveError::Io(format!(
+                    "7z locator {} out of range (archive has {} entries)",
+                    target_offset,
+                    reader.archive().files.len()
+                )));
+            }
+        };
         let found: RefCell<Option<Vec<u8>>> = RefCell::new(None);
         // First decode/size failure wins and is reported with the entry
         // name; masking it as NotFound sent users to the wrong layer
@@ -134,18 +150,26 @@ impl FormatDriver for SevenZDriver {
         let captured: RefCell<Option<ArchiveError>> = RefCell::new(None);
         // The closure runs once per entry with that entry's byte stream and
         // returns whether to continue. Non-target entries are consumed fully
-        // so solid folder streams stay in sync. Duplicate names keep
-        // walking: each match replaces the captured bytes, so the last
-        // occurrence (the index winner) is returned, never the first
-        // (audit H-4). Accumulation is bounded by max_bytes throughout;
-        // an over-cap occurrence is drained discarding and only reported
-        // if it turns out to be the last one.
+        // so solid folder streams stay in sync. Only the entry at the
+        // recorded locator is captured (the index winner for duplicate
+        // names, audit H-4); its normalised name is re-validated, so an
+        // archive changed since indexing fails closed instead of
+        // serving a different occurrence. Accumulation is bounded by
+        // max_bytes throughout; an over-cap target is drained discarding
+        // and reported after the walk.
         let result = reader.for_each_entries(|candidate, stream| {
             if candidate.is_directory() || candidate.is_anti_item() {
                 return Ok(true);
             }
-            let name = normalize_entry_name(&candidate.name().replace('\\', "/"));
-            if name == target {
+            if std::ptr::eq(candidate, target_ptr) {
+                let name = normalize_entry_name(&candidate.name().replace('\\', "/"));
+                if name != entry.inner {
+                    *captured.borrow_mut() = Some(ArchiveError::Io(format!(
+                        "7z entry at locator {} now names {name:?} (archive changed on disk?)",
+                        entry.offset
+                    )));
+                    return Ok(false);
+                }
                 let mut counting = CountingReader::new(&mut *stream, candidate.size());
                 let mut bytes = Vec::new();
                 let mut overflow = false;

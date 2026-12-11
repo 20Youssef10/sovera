@@ -216,11 +216,18 @@ impl ArchiveIndex {
             .collect()
     }
 
-    /// Total uncompressed size of all file entries (bomb accounting).
+    /// Total uncompressed size of all entries (bomb accounting).
+    ///
+    /// Every recorded entry size counts, whatever its kind: file
+    /// payloads and symlink target payloads alike (zip records a
+    /// symlink's size as its target length; tar symlink headers carry
+    /// 0 with the target in the link name, so they contribute 0).
+    /// Repack retains every entry's bytes, so the retained sum —
+    /// not just the file sum — is what the mount-time bomb total
+    /// must bound. Per-entry caps are unaffected.
     pub fn total_uncompressed(&self) -> u64 {
         self.entries
             .iter()
-            .filter(|e| e.kind == ArchiveEntryKind::File)
             .fold(0u64, |total, e| total.saturating_add(e.size))
     }
 }
@@ -281,6 +288,31 @@ mod tests {
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.warnings.len(), 1);
         assert!(index.warnings[0].contains("a.txt"));
+    }
+
+    #[test]
+    fn total_uncompressed_includes_symlink_and_dir_sizes() {
+        let mut index = ArchiveIndex::new();
+        index.insert(entry("a.txt", ArchiveEntryKind::File, 10));
+        index.insert(entry("link", ArchiveEntryKind::Symlink, 700));
+        index.insert(entry("dir", ArchiveEntryKind::Dir, 5));
+        assert_eq!(index.total_uncompressed(), 715);
+    }
+
+    #[test]
+    fn large_symlink_entries_trip_the_bomb_total() {
+        use crate::guard::Limits;
+
+        let limits = Limits::default();
+        let mut index = ArchiveIndex::new();
+        index.insert(entry(
+            "big-link",
+            ArchiveEntryKind::Symlink,
+            limits.max_total_uncompressed_bytes + 1,
+        ));
+        let total = index.total_uncompressed();
+        assert!(limits.check_bomb(1, total).is_err());
+        assert!(limits.check_total_uncompressed(total).is_err());
     }
 
     #[test]

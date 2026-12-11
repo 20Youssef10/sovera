@@ -112,6 +112,10 @@ pub struct Store {
 struct AuditQueue {
     tx: mpsc::Sender<AuditMsg>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// First writer/fallback failure since the last flush, shared with
+    /// the writer thread. `flush_audit_queue` consumes (takes) it, so
+    /// the first flush/verify after a failure reports it fail-closed.
+    error: Arc<Mutex<Option<String>>>,
 }
 
 enum AuditMsg {
@@ -314,18 +318,35 @@ impl Store {
     /// row durable before proceeding keep using
     /// [`Store::append_audit`]; grant/revoke writes never take this
     /// path. Falls back to a synchronous append when no writer thread
-    /// could be spawned.
+    /// could be spawned or the writer channel is disconnected; writer
+    /// failures are recorded and surfaced by
+    /// [`Store::flush_audit_queue`] / [`Store::verify_audit_chain`]
+    /// instead of being swallowed.
     pub fn append_audit_queued(&self, action: &str, detail: &str) {
-        let Ok(created_at) = unix_now() else {
-            return;
+        let created_at = match unix_now() {
+            Ok(created_at) => created_at,
+            Err(error) => {
+                if let Some(queue) = &self.audit_queue {
+                    record_audit_error(&queue.error, error.to_string());
+                }
+                return;
+            }
         };
         match &self.audit_queue {
             Some(queue) => {
-                let _ = queue.tx.send(AuditMsg::Row {
+                let row = AuditMsg::Row {
                     action: action.to_owned(),
                     detail: detail.to_owned(),
                     created_at,
-                });
+                };
+                if queue.tx.send(row).is_err() {
+                    // Writer thread gone: never drop the row silently —
+                    // append synchronously (same fallback as a missing
+                    // writer) and record the failure for flush/verify.
+                    if let Err(error) = self.append_audit_at(action, detail, created_at) {
+                        record_audit_error(&queue.error, error.to_string());
+                    }
+                }
             }
             None => {
                 let _ = self.append_audit_at(action, detail, created_at);
@@ -334,13 +355,33 @@ impl Store {
     }
 
     /// Blocks until every audit row queued so far has been appended
-    /// (FIFO barrier). No-op when no writer thread is running.
-    pub fn flush_audit_queue(&self) {
-        if let Some(queue) = &self.audit_queue {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            if queue.tx.send(AuditMsg::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv();
-            }
+    /// (FIFO barrier).
+    ///
+    /// Returns `Err` when the writer thread is gone, or when the
+    /// writer recorded a failure since the last flush (the recorded
+    /// error is consumed by the flush that reports it). With no
+    /// writer thread running there is nothing outstanding — queued
+    /// appends already fell back to the synchronous path — so this
+    /// is `Ok`.
+    pub fn flush_audit_queue(&self) -> Result<(), StoreError> {
+        let Some(queue) = &self.audit_queue else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        queue
+            .tx
+            .send(AuditMsg::Flush(ack_tx))
+            .map_err(unavailable_writer)?;
+        ack_rx
+            .recv()
+            .map_err(|_| unavailable_writer::<()>() )?;
+        let mut slot = queue
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.take() {
+            Some(message) => Err(StoreError::Io(message)),
+            None => Ok(()),
         }
     }
 
@@ -351,8 +392,12 @@ impl Store {
     /// never reported as trustworthy.
     pub fn verify_audit_chain(&self) -> bool {
         // Queued rows are part of the chain once flushed; verify only
-        // ever reports over committed rows, never a partial queue.
-        self.flush_audit_queue();
+        // ever reports over committed rows, never a partial queue. A
+        // flush failure (dead writer, recorded append error) fails
+        // verification closed rather than passing over a partial chain.
+        if self.flush_audit_queue().is_err() {
+            return false;
+        }
         self.verify_audit_chain_inner().unwrap_or(false)
     }
 
@@ -383,18 +428,17 @@ impl Store {
     }
 }
 
-/// Returns the current audit tail hash on an already-locked connection,
-/// or the genesis hash when the chain is empty. Split out as a free
-/// helper so [`Store::append_audit`] can read the tail and insert under
-/// a single lock acquisition (the store mutex is not re-entrant).
 /// Spawns the FIFO audit writer for `conn`. Returns `None` when the
 /// thread cannot be spawned; queued appends then fall back to the
 /// synchronous path in [`Store::append_audit_queued`].
 fn spawn_audit_writer(conn: Arc<Mutex<Connection>>) -> Option<AuditQueue> {
     let (tx, rx) = mpsc::channel::<AuditMsg>();
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handle = std::thread::Builder::new()
         .name("sovera-audit-writer".to_owned())
-        .spawn(move || {
+        .spawn({
+            let error = Arc::clone(&error);
+            move || {
             while let Ok(message) = rx.recv() {
                 match message {
                     AuditMsg::Row {
@@ -403,18 +447,24 @@ fn spawn_audit_writer(conn: Arc<Mutex<Connection>>) -> Option<AuditQueue> {
                         created_at,
                     } => {
                         let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let _ = append_audit_conn(&conn, &action, &detail, created_at);
+                        if let Err(write_error) =
+                            append_audit_conn(&conn, &action, &detail, created_at)
+                        {
+                            record_audit_error(&error, write_error.to_string());
+                        }
                     }
                     AuditMsg::Flush(ack) => {
                         let _ = ack.send(());
                     }
                 }
             }
+            }
         })
         .ok()?;
     Some(AuditQueue {
         tx,
         handle: Some(handle),
+        error,
     })
 }
 
@@ -443,7 +493,11 @@ impl Drop for Store {
     /// it, so a clean shutdown loses nothing that was queued.
     fn drop(&mut self) {
         if let Some(queue) = self.audit_queue.take() {
-            let AuditQueue { tx, handle } = queue;
+            let AuditQueue {
+                tx,
+                handle,
+                error: _,
+            } = queue;
             drop(tx);
             if let Some(handle) = handle {
                 let _ = handle.join();
@@ -452,6 +506,26 @@ impl Drop for Store {
     }
 }
 
+/// Records the first queued-audit failure in a writer error slot;
+/// later failures do not overwrite it (the first is the one a flush
+/// reports).
+fn record_audit_error(slot: &Mutex<Option<String>>, message: String) {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(message);
+    }
+}
+
+/// Builds the writer-unavailable error returned by
+/// [`Store::flush_audit_queue`] when the writer thread is gone.
+fn unavailable_writer<T>() -> Result<T, StoreError> {
+    Err(StoreError::Io("audit writer unavailable".to_owned()))
+}
+
+/// Returns the current audit tail hash on an already-locked connection,
+/// or the genesis hash when the chain is empty. Split out as a free
+/// helper so [`Store::append_audit`] can read the tail and insert under
+/// a single lock acquisition (the store mutex is not re-entrant).
 fn last_audit_hash(conn: &Connection) -> Result<String, StoreError> {
     let found: Option<String> = conn
         .query_row(
@@ -613,5 +687,55 @@ mod tests {
         }
 
         assert!(!store.verify_audit_chain());
+    }
+
+    #[test]
+    fn queued_writer_failure_surfaces_in_flush_and_verify() {
+        let store = Store::open_in_memory().expect("open store");
+        store.append_audit("genesis", "row").expect("append row");
+
+        // Break the writer's INSERTs: queued rows can no longer land.
+        {
+            let conn = store.lock();
+            conn.execute("DROP TABLE audit", [])
+                .expect("drop audit table");
+        }
+        store.append_audit_queued("queued", "row");
+
+        assert!(
+            store.flush_audit_queue().is_err(),
+            "writer failure must surface on flush"
+        );
+        assert!(
+            !store.verify_audit_chain(),
+            "a failed queued append must not pass verification"
+        );
+    }
+
+    #[test]
+    fn queued_append_falls_back_synchronously_without_writer() {
+        let store = Store::open_in_memory().expect("open store");
+
+        // Simulate a store whose writer thread never spawned (or died
+        // and was removed): queued appends take the synchronous path.
+        let queue = store.audit_queue.take().expect("writer queue");
+        let AuditQueue {
+            tx,
+            handle,
+            error: _,
+        } = queue;
+        drop(tx);
+        if let Some(handle) = handle {
+            handle.join().expect("writer exits");
+        }
+
+        store.append_audit_queued("fallback", "row");
+
+        let count: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))
+            .expect("count audit rows");
+        assert_eq!(count, 1, "fallback append must land synchronously");
+        assert!(store.verify_audit_chain());
     }
 }
