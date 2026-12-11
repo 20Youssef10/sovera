@@ -336,7 +336,10 @@ impl VfsPath {
     /// matching. It is deliberately *lexical only*: it does not resolve
     /// symbolic links (the VFS abstraction has no filesystem-level
     /// `realpath` operation a scope check could share), it treats `/` as
-    /// the only separator, and resolving `link/..` lexically can differ
+    /// the only separator inside pinned scheme prefixes, while plain and
+    /// drive-prefixed local paths also accept `\` as a separator on
+    /// Windows (never on Unix, where it is an ordinary filename byte) and
+    /// always output `/`-joined forms; resolving `link/..` lexically can differ
     /// from the kernel's result when `link` is a symbolic link. Callers
     /// that open the canonicalised path (as the extension gateway does)
     /// still check exactly the path they open; residual symlink risk is
@@ -362,12 +365,17 @@ impl VfsPath {
             }
             return output;
         }
+        #[cfg(windows)]
+        let input = strip_extended_length_prefix(input).unwrap_or(input);
         let bytes = input.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let drive = &input[..2];
             let rest = &input[2..];
+            #[cfg(windows)]
+            let absolute = rest.starts_with('/') || rest.starts_with('\\');
+            #[cfg(not(windows))]
             let absolute = rest.starts_with('/');
-            let segments = resolve_path_segments(rest.split('/'), absolute);
+            let segments = resolve_path_segments(path_segments(rest), absolute);
             if absolute {
                 if segments.is_empty() {
                     return format!("{drive}/");
@@ -379,8 +387,19 @@ impl VfsPath {
             }
             return format!("{drive}{}", segments.join("/"));
         }
+        #[cfg(windows)]
+        let absolute =
+            input.starts_with('/') || (input.starts_with('\\') && !input.starts_with("\\\\"));
+        #[cfg(not(windows))]
         let absolute = input.starts_with('/');
-        let segments = resolve_path_segments(input.split('/'), absolute);
+        // UNC spellings (leading `\\` that survived the extended-length
+        // fold above) keep their verbatim form: splitting them would
+        // demote the server name to a plain root-relative component.
+        let segments = if input.starts_with("\\\\") {
+            resolve_path_segments(input.split('/'), absolute)
+        } else {
+            resolve_path_segments(path_segments(input), absolute)
+        };
         if absolute {
             if segments.is_empty() {
                 "/".to_owned()
@@ -549,6 +568,30 @@ fn pinned_scheme_prefix(input: &str) -> Option<(&str, &str, &str)> {
     let authority_len = after.find('/').unwrap_or(after.len());
     let (authority, remainder) = after.split_at(authority_len);
     Some((prefix, authority, remainder))
+}
+
+/// Splits a plain/drive local path into components. On Windows both
+/// `/` and `\` are separators (OS-built paths use `\`); elsewhere only
+/// `/` separates (a `\` is an ordinary filename byte on Unix).
+#[cfg(windows)]
+fn path_segments(input: &str) -> impl Iterator<Item = &str> {
+    input.split(['/', '\\'])
+}
+
+#[cfg(not(windows))]
+fn path_segments(input: &str) -> impl Iterator<Item = &str> {
+    input.split('/')
+}
+
+/// Folds the Windows extended-length prefix on drive paths
+/// (`\\?\C:\...` → `C:\...`) so they canonicalise — and therefore
+/// compare — equal to the same path spelled without the prefix.
+/// UNC verbatim forms (`\\?\UNC\...`) are left as-is.
+#[cfg(windows)]
+fn strip_extended_length_prefix(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix("\\\\?\\")?;
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then_some(rest)
 }
 
 /// Resolves `.` and `..` in one pass over `/`-separated components.
@@ -978,6 +1021,26 @@ mod tests {
             ("C:/docs/../etc", "C:/etc"),
             ("C:/../etc", "C:/etc"),
             ("C:a/../b", "C:b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                VfsPath::canonicalise_path_lexically(input),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalise_treats_backslash_as_separator_on_windows() {
+        let cases = [
+            (r"C:\docs\..\etc", "C:/etc"),
+            (r"C:\Users\test\file.txt", "C:/Users/test/file.txt"),
+            (r"\\?\C:\Users\test\file.txt", "C:/Users/test/file.txt"),
+            (r"\\?\C:\docs\..\etc", "C:/etc"),
+            (r"a\b\c.txt", "a/b/c.txt"),
+            (r"\\server\share\file.txt", r"\\server\share\file.txt"),
         ];
         for (input, expected) in cases {
             assert_eq!(

@@ -651,6 +651,15 @@ mod tests {
         assert!(!scope_matches("sovera://localdocs/**", "/docs/a.txt"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn scope_matching_windows_backslash_and_extended_paths() {
+        assert!(scope_matches(r"C:\data\**", r"C:\data\a.txt"));
+        assert!(scope_matches(r"\\?\C:\data\**", r"C:\data\a.txt"));
+        assert!(scope_matches(r"\\?\C:\data\**", r"\\?\C:\data\a.txt"));
+        assert!(!scope_matches(r"C:\data\**", r"C:\data\..\etc\passwd"));
+    }
+
     #[test]
     fn canonicalise_path_lexically_resolves_dot_segments() {
         let cases = [
