@@ -334,7 +334,10 @@ component TitleBar inherits Rectangle {
             border-color: SoveraTheme.border-input;
             border-radius: SoveraTheme.radius;
             background: Palette.color-scheme == ColorScheme.dark ? #0b1326 : SoveraTheme.bg-pane;
-            accessible-role: search;
+            // Qualified: this component also declares `callback search`, and
+            // the bare identifier resolves to that callback ("Callback must
+            // be called") instead of the AccessibleRole enum value.
+            accessible-role: AccessibleRole.search;
             accessible-label: @tr("Search");
             LineEdit {
                 text <=> root.search-text;
@@ -783,8 +786,8 @@ component PaletteOverlay inherits Rectangle {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) { root.close(); accept }
-            else if (event.text == Key.Up) { root.highlight = max(root.highlight - 1, 0); accept }
-            else if (event.text == Key.Down) { root.highlight = min(root.highlight + 1, max(root.results.length - 1, 0)); accept }
+            else if (event.text == Key.UpArrow) { root.highlight = max(root.highlight - 1, 0); accept }
+            else if (event.text == Key.DownArrow) { root.highlight = min(root.highlight + 1, max(root.results.length - 1, 0)); accept }
             else if (event.text == Key.Return) { root.select-result(root.highlight); accept }
             else { reject }
         }
@@ -1278,10 +1281,12 @@ export component MobileWindow inherits Window {
     property <length> inset-top: root.safe-area-insets.top;
     property <length> inset-bottom: root.safe-area-insets.bottom;
     // When the IME occupies the bottom of the window, reserve exactly its
-    // height; otherwise keep the normal bottom inset.
-    property <length> keyboard-height:
-        root.virtual-keyboard-position.y < root.height - 8px
-        ? root.virtual-keyboard-size.height : 0px;
+    // height; otherwise keep the normal bottom inset. The size alone is
+    // the signal: the platform backend reports a zero rect (position and
+    // size) when no keyboard is present, so this must not also compare
+    // against `root.height` — that size is produced by this layout, and
+    // depending on it from the layout's own bottom padding loops.
+    property <length> keyboard-height: root.virtual-keyboard-size.height;
 
     background: SoveraTheme.bg-primary;
     default-font-family: "Inter";
