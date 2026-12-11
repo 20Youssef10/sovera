@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, JniFacade, SafRequestKind, SafRoot,
+    SAF_GRANT_READ, SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -940,6 +940,59 @@ pub fn default_root_path() -> Result<String, JniBridgeError> {
         // the pure selector here guarantees an empty string can never slip
         // through as a root if the Java side regresses.
         Ok(select_default_root(Some(&text), None))
+    })
+}
+
+/// Fetches the storage-volumes snapshot via `SoveraBridge.volumesJson()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call, following the
+/// [`default_root_path`] pattern: the class is loaded through the
+/// Activity class loader and pending Java exceptions are cleared
+/// into [`JniBridgeError`]s. The Java side never throws and returns
+/// `"[]"` for every failure (including no attached Activity), so a
+/// null or empty Java result is normalised to `"[]"` here as a
+/// safeguard. Returns `NotAttached` when no Activity is cached yet;
+/// callers log data-free and fall back to the empty snapshot, never
+/// panic. This is not a Java&nbsp;&rarr;&nbsp;Rust native entry point, so
+/// it adds nothing to `jni_entry_points`. The snapshot string is
+/// parsed by `sovera_core::roots`, keeping all `StorageVolume`
+/// knowledge on the Java side.
+pub fn volumes_json() -> Result<String, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
+        let value = match env.call_static_method(class, "volumesJson", "()Ljava/lang/String;", &[])
+        {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "SoveraBridge.volumesJson");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "SoveraBridge.volumesJson result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from("[]"));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from("[]"))
+        } else {
+            Ok(text)
+        }
     })
 }
 

@@ -19,11 +19,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use sovera_a11y::{A11yIntent, A11yTree, tree_for_snapshot};
+use sovera_core::{RootEntry, discover_roots, merge_android_volumes};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
     configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
-    set_facade,
+    set_facade, volumes_json,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -82,6 +83,12 @@ pub(crate) struct FacadeState {
     /// permissions command path mutates no JNI on the UI thread per tick.
     /// Only a non-`"/"` answer is cached; `"/"` retries next time.
     default_root: Mutex<Option<String>>,
+    /// Storage-roots catalogue built once at install: the static
+    /// `discover_roots()` entries merged with the Java volumes
+    /// snapshot. Cached here for the mobile Local-tab catalogue
+    /// slice, which reads it via `catalogue_roots()`; the mobile
+    /// face does not consume roots yet.
+    catalogue_roots: Mutex<Vec<RootEntry>>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -103,6 +110,7 @@ impl FacadeState {
             auto_pick: Mutex::new(AutoPickGuard::new()),
             saf_reconciled: Mutex::new(false),
             default_root: Mutex::new(None),
+            catalogue_roots: Mutex::new(Vec::new()),
             tx,
         }
     }
@@ -158,6 +166,17 @@ impl FacadeState {
                 .unwrap_or_else(|poison| poison.into_inner()) = Some(resolved.clone());
         }
         resolved
+    }
+
+    /// The install-time merged catalogue (see the
+    /// `catalogue_roots` field). Consumed by the mobile Local-tab
+    /// slice; unused until then.
+    #[allow(dead_code)]
+    pub(crate) fn catalogue_roots(&self) -> Vec<RootEntry> {
+        self.catalogue_roots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     fn roots(&self) -> BTreeSet<String> {
@@ -331,6 +350,39 @@ fn resolve_default_root() -> String {
     }
 }
 
+/// Fetches the Java volumes snapshot (`SoveraBridge.volumesJson()`).
+///
+/// Any failure — no Activity attached yet, or a JNI error — yields
+/// the empty snapshot `"[]"`, logged data-free (the snapshot content
+/// is never written to the log). The Java side already returns
+/// `"[]"` for its own failures and never throws across JNI, so this
+/// is belt-and-braces for the pre-attach window. Parsing and
+/// catalogue semantics live in `sovera_core::roots`.
+fn volumes_snapshot() -> String {
+    match volumes_json() {
+        Ok(snapshot) if !snapshot.is_empty() => snapshot,
+        Ok(_) => String::from("[]"),
+        Err(_) => {
+            eprintln!(
+                "sovera-gui-android: volumes snapshot unavailable; using empty snapshot"
+            );
+            String::from("[]")
+        }
+    }
+}
+
+/// Builds the Android catalogue: `discover_roots()` merged with the
+/// live volumes snapshot (see `sovera_core::merge_android_volumes`).
+///
+/// `mobile.rs` does not consume the catalogue yet (the Local-tab
+/// slice follows against this contract), so `install` caches the
+/// result in `FacadeState::catalogue_roots` at startup — after the
+/// Java bridge attach, so the snapshot fetch has an Activity —
+/// instead of re-enumerating volumes over JNI per tick.
+fn merged_android_roots() -> Vec<RootEntry> {
+    merge_android_volumes(discover_roots(), &volumes_snapshot())
+}
+
 /// Installed before `seams::set_java_activity` in `android_main`, so the
 /// unowned Activity pointer is promoted to an owned GlobalRef on first launch.
 pub(crate) fn install_activity_supplier() {
@@ -408,6 +460,15 @@ pub(crate) fn install(
             }
         }
     }
+    // Catalogue builder foundation for the mobile Local-tab slice:
+    // merge the Java volumes snapshot into the static roots once,
+    // after the bridge attach above, and cache the result. A failed
+    // snapshot fetch degrades to the static catalogue (empty
+    // snapshot), never to an error.
+    *state
+        .catalogue_roots
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = merged_android_roots();
     Ok((state, rx))
 }
 

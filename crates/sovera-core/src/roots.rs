@@ -30,6 +30,14 @@
 //! catalogue entries a bookmark points at; it never adds, removes or
 //! renames entries. Pinning a root is store state keyed by
 //! [`RootId::as_storage_key`].
+//!
+//! On Android, the Java bridge supplies a volumes snapshot (plain
+//! JSON data; Rust never sees a `StorageVolume` object).
+//! [`android_volume_entries`] parses it into mounted volume
+//! entries and [`merge_android_volumes`] merges it into a
+//! [`discover_roots`] catalogue. [`route_for_entry`] then decides,
+//! per entry, whether a face opens it directly, through a SAF tree
+//! grant, or not at all ([`RootRoute`]).
 
 use std::fmt;
 
@@ -191,9 +199,10 @@ impl RootEntry {
 /// (`AndroidPrimary` as `NeedsGrant`, `AndroidAppStorage` as
 /// `Ready` — SOVERA's own directories need no grant — and
 /// `AndroidData`/`AndroidObb` as `NeedsGrant`), all with `path:
-/// None` until the Java snapshot slice lands. Android entries never
-/// appear on desktop builds, and desktop XDG entries never appear
-/// on Android.
+/// None` until the Android face applies [`merge_android_volumes`]
+/// with the Java volumes snapshot (`SoveraBridge.volumesJson()`).
+/// Android entries never appear on desktop builds, and desktop XDG
+/// entries never appear on Android.
 pub fn discover_roots() -> Vec<RootEntry> {
     let mut roots = platform_roots();
     roots.push(RootEntry::new(
@@ -231,6 +240,573 @@ pub fn annotate_bookmarks(roots: &mut [RootEntry], bookmarks: &[Bookmark]) {
     }
 }
 
+/// The `fsUuid` value Android reports through
+/// `StorageVolume.getUuid()` for the primary physical (public)
+/// volume — the primary shared/external storage backed by
+/// `Environment.getExternalStorageDirectory()`.
+///
+/// There is no public SDK constant for this value (the official
+/// `StorageVolume` reference lists only `EXTRA_STORAGE_VOLUME`), so
+/// it is matched as a literal. The authoritative primary signal is
+/// `StorageVolume.isPrimary()`, which the fixed four-key snapshot
+/// shape (`uuid`, `label`, `path`, `state`) does not carry; if a
+/// device ever reports a different or null primary UUID, the
+/// primary path fill in [`merge_android_volumes`] simply does not
+/// happen — an honest no-fill, never a guessed volume. Device
+/// verification of this value belongs to the Android CI/device
+/// matrix.
+pub const ANDROID_PRIMARY_VOLUME_UUID: &str = "primary_physical";
+
+/// One raw volume row from the Java snapshot, before catalogue
+/// filtering. `label` and `state` default to the empty string when
+/// the snapshot omits them or carries JSON `null`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndroidVolumeSnapshotEntry {
+    uuid: Option<String>,
+    label: String,
+    path: Option<String>,
+    state: String,
+}
+
+/// Converts a Java volumes snapshot into mounted `Volume` catalogue
+/// entries.
+///
+/// `snapshot_json` is the string returned by
+/// `SoveraBridge.volumesJson()`: a JSON array of
+/// `{"uuid":String|null,"label":String,"path":String|null,"state":String}`
+/// objects. One entry is produced per mounted volume, in snapshot
+/// order, deduplicated by mount point (the path): `id` is
+/// `Volume { mount_point: path }`, `path` is the same string, and
+/// `label` is the snapshot label (falling back to the UUID, then to
+/// the last path component, when the label is empty).
+///
+/// Only mounted volumes are listed, per the Explorer requirements
+/// (unmounted/ejected volumes are not listed): an entry is skipped
+/// when its `path` is `null` or empty (the Java side emits `null`
+/// exactly when `StorageVolume.getDirectory()` is `null`, i.e. the
+/// volume is not mounted), or when its `state` is a non-empty value
+/// other than `"mounted"` / `"mounted_ro"` (the documented
+/// `Environment.MEDIA_*` string values). A `"mounted_ro"` entry is
+/// `ReadOnly`; other mounted entries are `Ready`.
+///
+/// The parser is a small strict hand parser for exactly this shape
+/// (`sovera-core` deliberately does not depend on `serde_json`):
+/// key order is irrelevant, unknown keys are skipped, and any
+/// structural malformation — not an array, an unterminated string
+/// or object, a bad escape, trailing garbage — rejects the whole
+/// snapshot as an empty list. It never panics. This is a pure
+/// function, compiled on every platform; [`discover_roots`] does
+/// not call it — the Android face merges the snapshot in via
+/// [`merge_android_volumes`].
+pub fn android_volume_entries(snapshot_json: &str) -> Vec<RootEntry> {
+    android_volume_entries_from_snapshot(&parse_android_volume_snapshot(snapshot_json))
+}
+
+/// Merges a Java volumes snapshot into an existing catalogue.
+///
+/// The snapshot is authoritative for `Volume` entries: any existing
+/// `Volume` entries in `roots` are dropped and replaced by the
+/// mounted snapshot volumes (see [`android_volume_entries`]),
+/// inserted before the first `Trash`/`Network` entry (mirroring
+/// [`discover_roots`]' trailing virtual roots), or appended when
+/// neither is present. A malformed snapshot therefore yields the
+/// non-volume catalogue unchanged, with no volumes.
+///
+/// The primary volume (UUID [`ANDROID_PRIMARY_VOLUME_UUID`],
+/// mounted, with a path) additionally fills the `AndroidPrimary`
+/// entry when one is present: its `path` is updated, while its
+/// label and `NeedsGrant` availability are left untouched — knowing
+/// the mount path grants no access under scoped storage, and
+/// browsing primary storage still needs a SAF grant (see
+/// [`route_for_entry`]). The primary volume is then represented by
+/// `AndroidPrimary` alone and is not duplicated as a `Volume`
+/// entry; when no `AndroidPrimary` entry exists it appears as an
+/// ordinary `Volume` entry instead. Snapshot volumes whose path
+/// already belongs to a retained non-volume entry are likewise not
+/// duplicated. `AndroidData`/`AndroidObb` paths are not filled
+/// here; per-volume grant handling is a later slice.
+pub fn merge_android_volumes(roots: Vec<RootEntry>, snapshot_json: &str) -> Vec<RootEntry> {
+    let snapshot = parse_android_volume_snapshot(snapshot_json);
+    let mut volumes = android_volume_entries_from_snapshot(&snapshot);
+    let mut merged: Vec<RootEntry> = roots
+        .into_iter()
+        .filter(|entry| !matches!(entry.id, RootId::Volume { .. }))
+        .collect();
+
+    let primary_path = snapshot
+        .iter()
+        .find(|volume| {
+            volume.uuid.as_deref() == Some(ANDROID_PRIMARY_VOLUME_UUID)
+                && volume
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| !path.is_empty())
+                && (volume.state.is_empty()
+                    || matches!(volume.state.as_str(), "mounted" | "mounted_ro"))
+        })
+        .and_then(|volume| volume.path.clone());
+    if let Some(primary_path) = &primary_path
+        && let Some(primary) = merged
+            .iter_mut()
+            .find(|entry| entry.id == RootId::AndroidPrimary)
+    {
+        primary.path = Some(primary_path.clone());
+        // AndroidPrimary now represents the primary volume; do not
+        // also list it as a separate Volume entry.
+        volumes.retain(|entry| entry.path.as_deref() != Some(primary_path.as_str()));
+    }
+
+    // Never duplicate a mount point a retained entry already owns.
+    volumes.retain(|entry| !merged.iter().any(|kept| kept.path == entry.path));
+
+    let insert_at = merged
+        .iter()
+        .position(|entry| matches!(entry.id, RootId::Trash | RootId::Network))
+        .unwrap_or(merged.len());
+    for (offset, volume) in volumes.into_iter().enumerate() {
+        merged.insert(insert_at + offset, volume);
+    }
+    merged
+}
+
+/// Builds mounted `Volume` entries from already-parsed snapshot rows.
+fn android_volume_entries_from_snapshot(snapshot: &[AndroidVolumeSnapshotEntry]) -> Vec<RootEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for volume in snapshot {
+        let Some(path) = volume.path.as_deref().filter(|path| !path.is_empty()) else {
+            continue;
+        };
+        if !volume.state.is_empty() && !matches!(volume.state.as_str(), "mounted" | "mounted_ro")
+        {
+            continue;
+        }
+        if !seen.insert(path.to_owned()) {
+            continue;
+        }
+        let label = if volume.label.is_empty() {
+            match volume.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
+                Some(uuid) => uuid.to_owned(),
+                None => volume_label(path),
+            }
+        } else {
+            volume.label.clone()
+        };
+        let availability = if volume.state == "mounted_ro" {
+            RootAvailability::ReadOnly
+        } else {
+            RootAvailability::Ready
+        };
+        entries.push(RootEntry::new(
+            RootId::Volume {
+                mount_point: path.to_owned(),
+            },
+            &label,
+            Some(path.to_owned()),
+            availability,
+        ));
+    }
+    entries
+}
+
+/// Parses the Java volumes snapshot, returning an empty list for
+/// any malformed input (the envelope is all-or-nothing: a partially
+/// parsed snapshot is never guessed at).
+fn parse_android_volume_snapshot(snapshot_json: &str) -> Vec<AndroidVolumeSnapshotEntry> {
+    let mut parser = SnapshotParser::new(snapshot_json);
+    parse_snapshot_entries(&mut parser).unwrap_or_default()
+}
+
+fn parse_snapshot_entries(
+    parser: &mut SnapshotParser<'_>,
+) -> Option<Vec<AndroidVolumeSnapshotEntry>> {
+    parser.skip_whitespace();
+    parser.expect(b'[')?;
+    parser.skip_whitespace();
+    let mut entries = Vec::new();
+    if parser.expect(b']').is_some() {
+        parser.skip_whitespace();
+        return parser.at_end().then_some(entries);
+    }
+    loop {
+        entries.push(parser.parse_entry()?);
+        parser.skip_whitespace();
+        if parser.expect(b',').is_some() {
+            continue;
+        }
+        parser.expect(b']')?;
+        break;
+    }
+    parser.skip_whitespace();
+    parser.at_end().then_some(entries)
+}
+
+/// Depth cap for skipping unknown snapshot keys, so adversarial or
+/// corrupt JSON cannot exhaust the stack (snapshots come from our
+/// own Java emitter, but the parser still never panics).
+const MAX_SNAPSHOT_SKIP_DEPTH: usize = 16;
+
+/// Minimal strict JSON cursor for the fixed snapshot shape. Every
+/// failure is `None` (malformed); strings decode the standard JSON
+/// escapes including `\uXXXX` surrogate pairs, and raw control
+/// characters inside strings are malformed, as in JSON itself.
+struct SnapshotParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> Option<()> {
+        let rest = self.bytes.get(self.pos..)?;
+        if rest.starts_with(literal) {
+            self.pos += literal.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_entry(&mut self) -> Option<AndroidVolumeSnapshotEntry> {
+        self.skip_whitespace();
+        self.expect(b'{')?;
+        let mut entry = AndroidVolumeSnapshotEntry {
+            uuid: None,
+            label: String::new(),
+            path: None,
+            state: String::new(),
+        };
+        self.skip_whitespace();
+        if self.expect(b'}').is_some() {
+            return Some(entry);
+        }
+        loop {
+            self.skip_whitespace();
+            let key = self.parse_string()?;
+            self.skip_whitespace();
+            self.expect(b':')?;
+            self.skip_whitespace();
+            match key.as_str() {
+                "uuid" => entry.uuid = self.parse_string_or_null()?,
+                "label" => entry.label = self.parse_string_or_null()?.unwrap_or_default(),
+                "path" => entry.path = self.parse_string_or_null()?,
+                "state" => entry.state = self.parse_string_or_null()?.unwrap_or_default(),
+                _ => self.skip_value(0)?,
+            }
+            self.skip_whitespace();
+            if self.expect(b',').is_some() {
+                continue;
+            }
+            self.expect(b'}')?;
+            return Some(entry);
+        }
+    }
+
+    /// Parses a JSON string or `null`. The outer `None` means
+    /// malformed; the inner `None` means an explicit JSON `null`.
+    fn parse_string_or_null(&mut self) -> Option<Option<String>> {
+        self.skip_whitespace();
+        if self.peek() == Some(b'"') {
+            self.parse_string().map(Some)
+        } else {
+            self.consume_literal(b"null")?;
+            Some(None)
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut decoded: Vec<u8> = Vec::new();
+        loop {
+            let byte = self.peek()?;
+            self.pos += 1;
+            match byte {
+                b'"' => return String::from_utf8(decoded).ok(),
+                b'\\' => {
+                    let escape = self.peek()?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => decoded.push(b'"'),
+                        b'\\' => decoded.push(b'\\'),
+                        b'/' => decoded.push(b'/'),
+                        b'b' => decoded.push(0x08),
+                        b'f' => decoded.push(0x0C),
+                        b'n' => decoded.push(b'\n'),
+                        b'r' => decoded.push(b'\r'),
+                        b't' => decoded.push(b'\t'),
+                        b'u' => {
+                            let character = self.parse_unicode_escape()?;
+                            let mut buffer = [0u8; 4];
+                            decoded
+                                .extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => decoded.push(byte),
+            }
+        }
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        let first = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&first) {
+            // A high surrogate must be followed by a low escape.
+            self.expect(b'\\')?;
+            self.expect(b'u')?;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&second) {
+                return None;
+            }
+            let code_point = 0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(code_point)
+        } else if (0xDC00..=0xDFFF).contains(&first) {
+            None
+        } else {
+            char::from_u32(first)
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let byte = self.peek()?;
+            self.pos += 1;
+            value = value * 16 + (byte as char).to_digit(16)?;
+        }
+        Some(value)
+    }
+
+    /// Skips any JSON value (for unknown snapshot keys).
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_SNAPSHOT_SKIP_DEPTH {
+            return None;
+        }
+        self.skip_whitespace();
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b'}').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_whitespace();
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b'}')?;
+                    return Some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b']')?;
+                    return Some(());
+                }
+            }
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            _ => self.skip_number(),
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let integer_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == integer_start {
+            return None;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let fraction_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == fraction_start {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'-' | b'+')) {
+                self.pos += 1;
+            }
+            let exponent_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exponent_start {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+/// How a face opens one catalogue entry (the RootRouter decision).
+///
+/// Routing is a pure function of the [`RootEntry`]: the same entry
+/// always routes the same way, on every platform. The variant
+/// payloads are plain data — a direct local path, or the catalogue
+/// storage key a SAF tree grant must be obtained for — never a
+/// fabricated path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootRoute {
+    /// SOVERA's own app storage: open directly through the local
+    /// backend with no grant (the face resolves the app-owned path).
+    OwnAppDirect,
+    /// A volume or known folder with a real local path: open the
+    /// path directly. Carries the path string.
+    VolumeDirect(String),
+    /// An Android location that needs a SAF tree grant before it
+    /// can be browsed. Carries the entry's
+    /// [`RootId::as_storage_key`], which the grant flow keys on.
+    SafTree(String),
+    /// A MediaStore library collection query (images/audio/video).
+    /// Reserved for the Library collections, which are not
+    /// [`RootEntry`] catalogue roots, so [`route_for_entry`] never
+    /// returns it; the library slice routes its collections here.
+    MediaStoreQuery,
+    /// The entry exists but the platform permission or grant it
+    /// needs has not been given yet, and it is not an Android SAF
+    /// candidate (see [`RootRoute::SafTree`]).
+    NeedsGrant,
+    /// The entry cannot be opened as a directory route. Carries a
+    /// short stable reason string for the face to show.
+    Denied(String),
+}
+
+/// Routes one catalogue entry to the mechanism that opens it.
+///
+/// The matrix (availability first, then path):
+///
+/// - `AndroidAppStorage` always routes [`RootRoute::OwnAppDirect`]:
+///   SOVERA's own directories need no grant on any volume.
+/// - `AndroidPrimary`/`AndroidData`/`AndroidObb` with
+///   [`RootAvailability::NeedsGrant`] route
+///   [`RootRoute::SafTree`] keyed by storage key — a known mount
+///   path (after [`merge_android_volumes`]) does not change this,
+///   because scoped storage still forbids direct browsing.
+///   `Ready`/`ReadOnly` with a path route
+///   [`RootRoute::VolumeDirect`]; `Ready`/`ReadOnly` without a path
+///   still route `SafTree`. `Missing`/`Revoked`/`Unmounted` route
+///   [`RootRoute::Denied`] with the availability as the reason.
+/// - Desktop entries (known folders and `Volume`) with
+///   `Ready`/`ReadOnly` and a path route `VolumeDirect`;
+///   `NeedsGrant` routes [`RootRoute::NeedsGrant`]; `Missing`,
+///   `Revoked` and `Unmounted` route `Denied`; a `Ready` entry
+///   with no path routes `Denied` (there is nothing to open).
+/// - `Trash` and `Network` always route
+///   `Denied("handled by catalogue, not a directory route")`:
+///   they are catalogue sections, not directories.
+///
+/// [`RootRoute::MediaStoreQuery`] is never returned here; it is
+/// reserved for Library collections, which are not roots.
+pub fn route_for_entry(entry: &RootEntry) -> RootRoute {
+    match entry.id {
+        RootId::Trash | RootId::Network => RootRoute::Denied(
+            "handled by catalogue, not a directory route".to_owned(),
+        ),
+        RootId::AndroidAppStorage => RootRoute::OwnAppDirect,
+        RootId::AndroidPrimary | RootId::AndroidData | RootId::AndroidObb => {
+            match entry.availability {
+                RootAvailability::NeedsGrant => {
+                    RootRoute::SafTree(entry.id.as_storage_key())
+                }
+                RootAvailability::Ready | RootAvailability::ReadOnly => match &entry.path {
+                    Some(path) => RootRoute::VolumeDirect(path.clone()),
+                    None => RootRoute::SafTree(entry.id.as_storage_key()),
+                },
+                RootAvailability::Missing
+                | RootAvailability::Revoked
+                | RootAvailability::Unmounted => {
+                    RootRoute::Denied(denied_reason(entry.availability))
+                }
+            }
+        }
+        _ => match entry.availability {
+            RootAvailability::NeedsGrant => RootRoute::NeedsGrant,
+            RootAvailability::Ready | RootAvailability::ReadOnly => match &entry.path {
+                Some(path) => RootRoute::VolumeDirect(path.clone()),
+                None => RootRoute::Denied("no path for this root".to_owned()),
+            },
+            RootAvailability::Missing
+            | RootAvailability::Revoked
+            | RootAvailability::Unmounted => RootRoute::Denied(denied_reason(entry.availability)),
+        },
+    }
+}
+
+/// Stable short reason for a [`RootRoute::Denied`] availability.
+fn denied_reason(availability: RootAvailability) -> String {
+    match availability {
+        RootAvailability::Missing => "location does not exist".to_owned(),
+        RootAvailability::Revoked => "grant revoked".to_owned(),
+        RootAvailability::Unmounted => "volume is not mounted".to_owned(),
+        // Ready/ReadOnly/NeedsGrant never reach here; keep the
+        // strings honest summaries rather than a fabricated cause.
+        RootAvailability::Ready => "not ready".to_owned(),
+        RootAvailability::ReadOnly => "read-only".to_owned(),
+        RootAvailability::NeedsGrant => "grant needed".to_owned(),
+    }
+}
+
 #[cfg(target_os = "android")]
 fn platform_roots() -> Vec<RootEntry> {
     android_roots()
@@ -247,8 +823,11 @@ fn platform_roots() -> Vec<RootEntry> {
 ///
 /// `AndroidAppStorage` is `Ready` with `path: None`: SOVERA's own
 /// app-specific directories are directly accessible with no grant,
-/// and the real path arrives with the Java snapshot in the next
-/// slice. The other three honestly report `NeedsGrant` until then.
+/// and the real path arrives via the app-owned default root, not
+/// via the volumes snapshot. The other three honestly report
+/// `NeedsGrant` until a grant exists; [`merge_android_volumes`] can
+/// fill in `AndroidPrimary`'s real path from the Java snapshot
+/// without changing its `NeedsGrant` availability.
 #[cfg(target_os = "android")]
 fn android_roots() -> Vec<RootEntry> {
     vec![
@@ -401,7 +980,13 @@ fn volume_entry(mount_point: String) -> RootEntry {
 /// also truncate a verbatim truncated escape such as
 /// `incomplete\04` to `04`. Windows keeps treating both `/` and `\`
 /// as separators, since drive mount points there may use either.
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    test
+))]
 fn volume_label(mount_point: &str) -> String {
     #[cfg(windows)]
     let trimmed = mount_point.trim_end_matches(['/', '\\']);
@@ -546,7 +1131,8 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootAvailability, RootEntry, RootId, annotate_bookmarks, discover_roots, parse_mounts,
+        RootAvailability, RootEntry, RootId, RootRoute, android_volume_entries,
+        annotate_bookmarks, discover_roots, merge_android_volumes, parse_mounts, route_for_entry,
     };
     use crate::store::Bookmark;
 
@@ -557,6 +1143,49 @@ mod tests {
             path.map(|path| path.to_owned()),
             RootAvailability::Ready,
         )
+    }
+
+    fn fixture_entry(
+        id: RootId,
+        label: &str,
+        path: Option<&str>,
+        availability: RootAvailability,
+    ) -> RootEntry {
+        RootEntry::new(id, label, path.map(|path| path.to_owned()), availability)
+    }
+
+    /// The static Android catalogue shape, as `discover_roots`
+    /// returns it on Android (built explicitly so host tests can
+    /// exercise the merge and router identically).
+    fn android_fixture_roots() -> Vec<RootEntry> {
+        vec![
+            fixture_entry(
+                RootId::AndroidPrimary,
+                "Main storage",
+                None,
+                RootAvailability::NeedsGrant,
+            ),
+            fixture_entry(
+                RootId::AndroidAppStorage,
+                "App storage",
+                None,
+                RootAvailability::Ready,
+            ),
+            fixture_entry(
+                RootId::AndroidData,
+                "Android/data",
+                None,
+                RootAvailability::NeedsGrant,
+            ),
+            fixture_entry(
+                RootId::AndroidObb,
+                "Android/obb",
+                None,
+                RootAvailability::NeedsGrant,
+            ),
+            fixture_entry(RootId::Trash, "Recycle Bin", None, RootAvailability::Ready),
+            fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready),
+        ]
     }
 
     fn bookmark(path: &str) -> Bookmark {
@@ -679,11 +1308,9 @@ garbage-line
 
         let labels: Vec<&str> = roots.iter().map(|entry| entry.label.as_str()).collect();
         assert_eq!(labels, vec!["/", "My USB", "back\\slash", "incomplete\\04"]);
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.availability == RootAvailability::Ready)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.availability == RootAvailability::Ready));
     }
 
     #[test]
@@ -809,11 +1436,9 @@ garbage-line
             assert_eq!(entry.availability, RootAvailability::NeedsGrant);
         }
 
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop));
     }
 
     #[cfg(target_os = "linux")]
@@ -861,5 +1486,373 @@ garbage-line
                 assert_eq!(entry.availability, RootAvailability::Ready);
             }
         }
+    }
+
+    #[test]
+    fn android_volume_entries_parse_mounted_volumes() {
+        let snapshot = r#"[
+            {"uuid":"primary_physical","label":"Internal storage","path":"/storage/emulated/0","state":"mounted"},
+            {"state":"mounted","path":"/storage/1234-ABCD","label":"SD card","uuid":"1234-ABCD","unknown":42},
+            {"uuid":null,"label":"USB drive","path":"/storage/ high-speed","state":"mounted_ro"}
+        ]"#;
+        let entries = android_volume_entries(snapshot);
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].id,
+            RootId::Volume {
+                mount_point: "/storage/emulated/0".to_owned(),
+            }
+        );
+        assert_eq!(entries[0].label, "Internal storage");
+        assert_eq!(entries[0].path.as_deref(), Some("/storage/emulated/0"));
+        assert_eq!(entries[0].availability, RootAvailability::Ready);
+        assert_eq!(entries[1].label, "SD card");
+        assert_eq!(entries[1].path.as_deref(), Some("/storage/1234-ABCD"));
+        // A read-only mounted volume is honestly ReadOnly, not Ready.
+        assert_eq!(entries[2].availability, RootAvailability::ReadOnly);
+        assert_eq!(entries[2].path.as_deref(), Some("/storage/ high-speed"));
+    }
+
+    #[test]
+    fn android_volume_entries_skip_unmounted_and_dedupe() {
+        let snapshot = r#"[
+            {"uuid":"AAAA-1111","label":"Gone","path":null,"state":"unmounted"},
+            {"uuid":"BBBB-2222","label":"Removed","path":"/storage/BBBB-2222","state":"removed"},
+            {"uuid":"CCCC-3333","label":"Card","path":"/storage/CCCC-3333","state":"mounted"},
+            {"uuid":"CCCC-3333","label":"Card again","path":"/storage/CCCC-3333","state":"mounted"},
+            {"uuid":"DDDD-4444","label":"No path","path":"","state":"mounted"}
+        ]"#;
+        let entries = android_volume_entries(snapshot);
+
+        assert_eq!(entries.len(), 1, "only the mounted volume survives");
+        assert_eq!(entries[0].label, "Card", "first occurrence wins");
+        assert_eq!(entries[0].path.as_deref(), Some("/storage/CCCC-3333"));
+    }
+
+    #[test]
+    fn android_volume_entries_label_fallbacks_and_escapes() {
+        let snapshot = r#"[
+            {"uuid":"EEEE-5555","label":"","path":"/storage/EEEE-5555","state":"mounted"},
+            {"uuid":null,"label":"","path":"/storage/FFFF-6666","state":"mounted"},
+            {"uuid":"GGGG-7777","label":"My \"SD\" \\ card\nline","path":"/storage/GGGG-7777","state":"mounted"},
+            {"uuid":"HHHH-8888","label":"caf\u00e9 \ud83d\ude00","path":"/storage/HHHH-8888","state":"mounted"}
+        ]"#;
+        let entries = android_volume_entries(snapshot);
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].label, "EEEE-5555", "empty label falls back to uuid");
+        assert_eq!(
+            entries[1].label, "FFFF-6666",
+            "empty label and uuid fall back to the path component"
+        );
+        assert_eq!(entries[2].label, "My \"SD\" \\ card\nline");
+        assert_eq!(entries[3].label, "café 😀");
+    }
+
+    #[test]
+    fn android_volume_entries_tolerate_empty_and_malformed_snapshots() {
+        assert!(android_volume_entries("").is_empty());
+        assert!(android_volume_entries("[]").is_empty());
+        assert!(android_volume_entries("  [  ]  ").is_empty());
+        assert!(android_volume_entries("not json").is_empty());
+        assert!(android_volume_entries("{}").is_empty());
+        // Truncated, trailing-garbage and bad-escape snapshots all
+        // reject the whole envelope rather than guessing.
+        assert!(
+            android_volume_entries(r#"[{"uuid":"X","label":"Y","path":"/x","state":"mounted"}"#)
+                .is_empty()
+        );
+        assert!(
+            android_volume_entries(r#"[{"uuid":"X","label":"Y","path":"/x","state":"mounted"}] junk"#)
+                .is_empty()
+        );
+        assert!(
+            android_volume_entries(r#"[{"uuid":"X","label":"bad \q escape","path":"/x","state":"mounted"}]"#)
+                .is_empty()
+        );
+        assert!(android_volume_entries("[1,2,3]").is_empty());
+        assert!(
+            android_volume_entries(r#"[{"uuid":7,"label":"Y","path":"/x","state":"mounted"}]"#)
+                .is_empty(),
+            "a wrongly-typed known key rejects the whole snapshot"
+        );
+    }
+
+    #[test]
+    fn merge_android_volumes_fills_primary_path_without_duplicating_it() {
+        let snapshot = r#"[
+            {"uuid":"primary_physical","label":"Internal storage","path":"/storage/emulated/0","state":"mounted"},
+            {"uuid":"1234-ABCD","label":"SD card","path":"/storage/1234-ABCD","state":"mounted"}
+        ]"#;
+        let merged = merge_android_volumes(android_fixture_roots(), snapshot);
+
+        // Six inputs, plus the SD volume; the primary volume is
+        // represented by AndroidPrimary alone.
+        assert_eq!(merged.len(), 7);
+        let primary = merged
+            .iter()
+            .find(|entry| entry.id == RootId::AndroidPrimary)
+            .expect("android primary entry");
+        assert_eq!(primary.path.as_deref(), Some("/storage/emulated/0"));
+        assert_eq!(primary.label, "Main storage", "label is untouched");
+        assert_eq!(
+            primary.availability,
+            RootAvailability::NeedsGrant,
+            "a known path grants no access under scoped storage"
+        );
+        assert!(
+            merged.iter().all(|entry| !(matches!(
+                &entry.id,
+                RootId::Volume { mount_point } if mount_point == "/storage/emulated/0"
+            ))),
+            "primary volume must not be duplicated as a Volume entry"
+        );
+        // Volumes sit before the trailing virtual roots.
+        let sd_index = merged
+            .iter()
+            .position(|entry| entry.path.as_deref() == Some("/storage/1234-ABCD"))
+            .expect("sd volume entry");
+        let trash_index = merged
+            .iter()
+            .position(|entry| entry.id == RootId::Trash)
+            .expect("trash entry");
+        assert!(sd_index < trash_index, "volumes precede trash/network");
+        assert_eq!(
+            merged[sd_index].id,
+            RootId::Volume {
+                mount_point: "/storage/1234-ABCD".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn merge_android_volumes_without_primary_leaves_android_primary_alone() {
+        let snapshot = r#"[
+            {"uuid":"1234-ABCD","label":"SD card","path":"/storage/1234-ABCD","state":"mounted"}
+        ]"#;
+        let merged = merge_android_volumes(android_fixture_roots(), snapshot);
+
+        let primary = merged
+            .iter()
+            .find(|entry| entry.id == RootId::AndroidPrimary)
+            .expect("android primary entry");
+        assert_eq!(primary.path, None);
+        assert_eq!(primary.availability, RootAvailability::NeedsGrant);
+        assert_eq!(merged.len(), 7, "the SD volume is still added");
+    }
+
+    #[test]
+    fn merge_android_volumes_replaces_existing_volumes_and_tolerates_malformed() {
+        let mut roots = android_fixture_roots();
+        roots.insert(
+            0,
+            fixture_entry(
+                RootId::Volume {
+                    mount_point: "/old/volume".to_owned(),
+                },
+                "Old",
+                Some("/old/volume"),
+                RootAvailability::Ready,
+            ),
+        );
+
+        // Malformed snapshot: existing Volume entries are dropped
+        // (the snapshot is authoritative) and nothing is added.
+        let merged = merge_android_volumes(roots.clone(), "not json");
+        assert!(merged
+            .iter()
+            .all(|entry| !matches!(entry.id, RootId::Volume { .. })));
+        assert_eq!(merged.len(), roots.len() - 1);
+
+        // A well-formed snapshot replaces the stale volume.
+        let snapshot = r#"[
+            {"uuid":"1234-ABCD","label":"SD card","path":"/storage/1234-ABCD","state":"mounted"},
+            {"uuid":"1234-ABCD","label":"SD card","path":"/storage/1234-ABCD","state":"mounted"}
+        ]"#;
+        let merged = merge_android_volumes(roots, snapshot);
+        let volumes: Vec<&RootEntry> = merged
+            .iter()
+            .filter(|entry| matches!(entry.id, RootId::Volume { .. }))
+            .collect();
+        assert_eq!(volumes.len(), 1, "duplicate snapshot paths dedupe");
+        assert_eq!(volumes[0].path.as_deref(), Some("/storage/1234-ABCD"));
+    }
+
+    #[test]
+    fn route_for_entry_android_matrix() {
+        let own = fixture_entry(
+            RootId::AndroidAppStorage,
+            "App storage",
+            None,
+            RootAvailability::Ready,
+        );
+        assert_eq!(route_for_entry(&own), RootRoute::OwnAppDirect);
+
+        // NeedsGrant wins over a known path: the grant is still due.
+        let primary = fixture_entry(
+            RootId::AndroidPrimary,
+            "Main storage",
+            Some("/storage/emulated/0"),
+            RootAvailability::NeedsGrant,
+        );
+        assert_eq!(
+            route_for_entry(&primary),
+            RootRoute::SafTree("android-primary".to_owned())
+        );
+
+        let primary_ready = fixture_entry(
+            RootId::AndroidPrimary,
+            "Main storage",
+            Some("/storage/emulated/0"),
+            RootAvailability::Ready,
+        );
+        assert_eq!(
+            route_for_entry(&primary_ready),
+            RootRoute::VolumeDirect("/storage/emulated/0".to_owned())
+        );
+
+        let primary_ready_no_path = fixture_entry(
+            RootId::AndroidPrimary,
+            "Main storage",
+            None,
+            RootAvailability::Ready,
+        );
+        assert_eq!(
+            route_for_entry(&primary_ready_no_path),
+            RootRoute::SafTree("android-primary".to_owned())
+        );
+
+        let data_grant = fixture_entry(
+            RootId::AndroidData,
+            "Android/data",
+            None,
+            RootAvailability::NeedsGrant,
+        );
+        assert_eq!(
+            route_for_entry(&data_grant),
+            RootRoute::SafTree("android-data".to_owned())
+        );
+
+        let obb_revoked = fixture_entry(
+            RootId::AndroidObb,
+            "Android/obb",
+            Some("/storage/emulated/0/Android/obb"),
+            RootAvailability::Revoked,
+        );
+        assert_eq!(
+            route_for_entry(&obb_revoked),
+            RootRoute::Denied("grant revoked".to_owned())
+        );
+
+        let data_missing = fixture_entry(
+            RootId::AndroidData,
+            "Android/data",
+            None,
+            RootAvailability::Missing,
+        );
+        assert_eq!(
+            route_for_entry(&data_missing),
+            RootRoute::Denied("location does not exist".to_owned())
+        );
+
+        let obb_unmounted = fixture_entry(
+            RootId::AndroidObb,
+            "Android/obb",
+            None,
+            RootAvailability::Unmounted,
+        );
+        assert_eq!(
+            route_for_entry(&obb_unmounted),
+            RootRoute::Denied("volume is not mounted".to_owned())
+        );
+    }
+
+    #[test]
+    fn route_for_entry_desktop_and_virtual_matrix() {
+        let home = fixture_entry(
+            RootId::Home,
+            "Home",
+            Some("/home/sam"),
+            RootAvailability::Ready,
+        );
+        assert_eq!(
+            route_for_entry(&home),
+            RootRoute::VolumeDirect("/home/sam".to_owned())
+        );
+
+        let volume_ro = fixture_entry(
+            RootId::Volume {
+                mount_point: "/mnt/ro".to_owned(),
+            },
+            "ro",
+            Some("/mnt/ro"),
+            RootAvailability::ReadOnly,
+        );
+        assert_eq!(
+            route_for_entry(&volume_ro),
+            RootRoute::VolumeDirect("/mnt/ro".to_owned())
+        );
+
+        let volume_unmounted = fixture_entry(
+            RootId::Volume {
+                mount_point: "/mnt/sd".to_owned(),
+            },
+            "sd",
+            Some("/mnt/sd"),
+            RootAvailability::Unmounted,
+        );
+        assert_eq!(
+            route_for_entry(&volume_unmounted),
+            RootRoute::Denied("volume is not mounted".to_owned())
+        );
+
+        let desktop_missing = fixture_entry(
+            RootId::Desktop,
+            "Desktop",
+            Some("/home/sam/Desktop"),
+            RootAvailability::Missing,
+        );
+        assert_eq!(
+            route_for_entry(&desktop_missing),
+            RootRoute::Denied("location does not exist".to_owned())
+        );
+
+        let needs_grant = fixture_entry(
+            RootId::Documents,
+            "Documents",
+            Some("/home/sam/Documents"),
+            RootAvailability::NeedsGrant,
+        );
+        assert_eq!(route_for_entry(&needs_grant), RootRoute::NeedsGrant);
+
+        let no_path = fixture_entry(RootId::Home, "Home", None, RootAvailability::Ready);
+        assert_eq!(
+            route_for_entry(&no_path),
+            RootRoute::Denied("no path for this root".to_owned())
+        );
+
+        for id in [RootId::Trash, RootId::Network] {
+            let virtual_root = fixture_entry(id.clone(), "Virtual", None, RootAvailability::Ready);
+            assert_eq!(
+                route_for_entry(&virtual_root),
+                RootRoute::Denied("handled by catalogue, not a directory route".to_owned()),
+                "{id:?} is a catalogue section, not a directory route"
+            );
+        }
+
+        // MediaStoreQuery is reserved for Library collections and
+        // is never produced for a catalogue root.
+        let matrix = [
+            home,
+            volume_ro,
+            volume_unmounted,
+            desktop_missing,
+            needs_grant,
+            no_path,
+        ];
+        assert!(matrix
+            .iter()
+            .all(|entry| route_for_entry(entry) != RootRoute::MediaStoreQuery));
     }
 }
