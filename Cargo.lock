@@ -7117,10 +7117,12 @@ name = "sovera-testkit"
 version = "0.1.0-alpha.5"
 dependencies = [
  "async-trait",
+ "sovera-archive",
  "sovera-vfs",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zip",
 ]
 
 [[package]]
