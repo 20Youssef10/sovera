@@ -657,9 +657,11 @@ garbage-line
 
         let labels: Vec<&str> = roots.iter().map(|entry| entry.label.as_str()).collect();
         assert_eq!(labels, vec!["/", "My USB", "back\\slash", "incomplete\\04"]);
-        assert!(roots
-            .iter()
-            .all(|entry| entry.availability == RootAvailability::Ready));
+        assert!(
+            roots
+                .iter()
+                .all(|entry| entry.availability == RootAvailability::Ready)
+        );
     }
 
     #[test]
@@ -785,9 +787,11 @@ garbage-line
             assert_eq!(entry.availability, RootAvailability::NeedsGrant);
         }
 
-        assert!(roots
-            .iter()
-            .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop));
+        assert!(
+            roots
+                .iter()
+                .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop)
+        );
     }
 
     #[cfg(target_os = "linux")]

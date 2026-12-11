@@ -262,7 +262,10 @@ mod tests {
             .expect("restore trashed file");
         let mut reader = backend.open_read(&path).await.expect("open restored file");
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await.expect("read restored file");
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read restored file");
         assert_eq!(bytes, b"delegate".to_vec());
 
         // Discard and empty delegate too (a default implementation would

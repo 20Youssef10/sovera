@@ -23,9 +23,7 @@
 
 use std::time::Duration;
 
-use sovera_vfs::{
-    ConflictPolicy, EntryKind, RemoveMode, TrashId, VfsBackend, VfsError, VfsPath,
-};
+use sovera_vfs::{ConflictPolicy, EntryKind, RemoveMode, TrashId, VfsBackend, VfsError, VfsPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Sub-directory the suite creates under the caller's root.
@@ -150,9 +148,9 @@ where
             Err(error) => failures.push(format!(
                 "restore_trash with caps.restore=false returned '{error}', expected Unsupported"
             )),
-            Ok(()) => failures.push(
-                "restore_trash succeeded while caps.restore is false".to_owned(),
-            ),
+            Ok(()) => {
+                failures.push("restore_trash succeeded while caps.restore is false".to_owned())
+            }
         }
     }
     if !caps.discard {
@@ -161,9 +159,9 @@ where
             Err(error) => failures.push(format!(
                 "discard_trash with caps.discard=false returned '{error}', expected Unsupported"
             )),
-            Ok(()) => failures.push(
-                "discard_trash succeeded while caps.discard is false".to_owned(),
-            ),
+            Ok(()) => {
+                failures.push("discard_trash succeeded while caps.discard is false".to_owned())
+            }
         }
     }
     if !caps.empty {
@@ -266,7 +264,11 @@ where
         ));
     }
     if let Some(original) = &entry.original_path {
-        let leaf = original.as_str().rsplit('/').next().unwrap_or(original.as_str());
+        let leaf = original
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(original.as_str());
         if leaf != entry.name {
             failures.push(format!(
                 "trash entry original_path '{original}' does not end with its name '{}'",
@@ -307,9 +309,7 @@ where
             Err(error) => failures.push(format!("discard_trash({}): {error}", entry.id)),
         }
     } else {
-        failures.push(
-            "backend lists trash but supports neither restore nor discard".to_owned(),
-        );
+        failures.push("backend lists trash but supports neither restore nor discard".to_owned());
     }
 
     failures

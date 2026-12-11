@@ -14,7 +14,7 @@
 //! the state machine never lists).
 
 use sovera_core::roots::{RootAvailability, RootEntry, RootId};
-use sovera_gui::{root_id_key, GuiAction, GuiApp};
+use sovera_gui::{GuiAction, GuiApp, root_id_key};
 
 fn entry(id: RootId, label: &str, path: Option<&str>, availability: RootAvailability) -> RootEntry {
     RootEntry {

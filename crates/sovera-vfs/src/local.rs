@@ -246,14 +246,24 @@ impl VfsBackend for LocalBackend {
         // no listable bin through the crate, so it reports unsupported.
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             TrashCaps::full()
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             TrashCaps::unsupported()
@@ -263,14 +273,24 @@ impl VfsBackend for LocalBackend {
     async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             local_trash::list().await
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             Err(VfsError::Unsupported(
@@ -282,14 +302,24 @@ impl VfsBackend for LocalBackend {
     async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             local_trash::restore(id).await
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             Err(VfsError::Unsupported(
@@ -301,14 +331,24 @@ impl VfsBackend for LocalBackend {
     async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             local_trash::discard(ids).await
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             Err(VfsError::Unsupported(
@@ -320,14 +360,24 @@ impl VfsBackend for LocalBackend {
     async fn empty_trash(&self) -> Result<(), VfsError> {
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             local_trash::empty().await
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             Err(VfsError::Unsupported(
@@ -357,7 +407,12 @@ impl VfsBackend for LocalBackend {
 /// other applications appear here too.
 #[cfg(any(
     windows,
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
 ))]
 mod local_trash {
     use crate::VfsPath;
@@ -367,8 +422,8 @@ mod local_trash {
     /// Lists the shared OS recycle bin as [`TrashEntry`] values.
     pub(super) async fn list() -> Result<Vec<TrashEntry>, VfsError> {
         let task = tokio::task::spawn_blocking(|| -> Result<Vec<TrashEntry>, VfsError> {
-            let items = trash::os_limited::list()
-                .map_err(|error| map_error("listing trash", error))?;
+            let items =
+                trash::os_limited::list().map_err(|error| map_error("listing trash", error))?;
             let mut entries = Vec::with_capacity(items.len());
             for item in &items {
                 // Size is best-effort: one unreadable item must not fail
@@ -389,8 +444,8 @@ mod local_trash {
     pub(super) async fn restore(id: &TrashId) -> Result<(), VfsError> {
         let wanted = TrashId::new(id.as_str());
         let task = tokio::task::spawn_blocking(move || -> Result<(), VfsError> {
-            let items = trash::os_limited::list()
-                .map_err(|error| map_error("listing trash", error))?;
+            let items =
+                trash::os_limited::list().map_err(|error| map_error("listing trash", error))?;
             let found = find_item(&items, &wanted)?;
             trash::os_limited::restore_all([found])
                 .map_err(|error| map_error("restoring trash item", error))
@@ -409,8 +464,8 @@ mod local_trash {
         wanted.sort();
         wanted.dedup();
         let task = tokio::task::spawn_blocking(move || -> Result<(), VfsError> {
-            let items = trash::os_limited::list()
-                .map_err(|error| map_error("listing trash", error))?;
+            let items =
+                trash::os_limited::list().map_err(|error| map_error("listing trash", error))?;
             let mut selected = Vec::with_capacity(wanted.len());
             for id in &wanted {
                 selected.push(find_item(&items, id)?);
@@ -424,10 +479,9 @@ mod local_trash {
     /// Purges the whole shared OS bin (list, then purge what was listed).
     pub(super) async fn empty() -> Result<(), VfsError> {
         let task = tokio::task::spawn_blocking(|| -> Result<(), VfsError> {
-            let items = trash::os_limited::list()
-                .map_err(|error| map_error("listing trash", error))?;
-            trash::os_limited::purge_all(items)
-                .map_err(|error| map_error("emptying trash", error))
+            let items =
+                trash::os_limited::list().map_err(|error| map_error("listing trash", error))?;
+            trash::os_limited::purge_all(items).map_err(|error| map_error("emptying trash", error))
         });
         await_task(task).await
     }
@@ -704,7 +758,12 @@ mod tests {
         let caps = LocalBackend::new().trash_caps();
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             assert!(caps.list, "os_limited platforms can list the bin");
@@ -715,7 +774,12 @@ mod tests {
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             use crate::trash::TrashCaps;
@@ -737,7 +801,12 @@ mod tests {
         let backend = LocalBackend::new();
         #[cfg(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         ))]
         {
             use crate::RemoveMode;
@@ -780,7 +849,12 @@ mod tests {
         }
         #[cfg(not(any(
             windows,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         {
             use crate::trash::TrashCaps;
@@ -795,7 +869,12 @@ mod tests {
 
     #[cfg(any(
         windows,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
     ))]
     #[tokio::test]
     async fn trash_discard_purges_only_the_selected_entry() {

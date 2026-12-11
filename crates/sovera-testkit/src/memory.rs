@@ -272,7 +272,10 @@ impl MemoryVfs {
     /// descendants) as `(path, entry, content)` triples for the recycle
     /// bin. Path order comes from the `BTreeMap`, so parents precede
     /// their children. Content is present exactly for regular files.
-    fn capture_subtree(&self, key: &str) -> Result<Vec<(String, Entry, Option<Vec<u8>>)>, VfsError> {
+    fn capture_subtree(
+        &self,
+        key: &str,
+    ) -> Result<Vec<(String, Entry, Option<Vec<u8>>)>, VfsError> {
         let prefix = format!("{key}/");
         let entries = self.entries.read().map_err(lock_error)?;
         let files = self.files.read().map_err(lock_error)?;
@@ -887,8 +890,7 @@ fn parent_of(path: &str) -> Option<&str> {
 mod tests {
     use super::{MemoryVfs, final_component, parent_of};
     use sovera_vfs::{
-        Entry, EntryKind, RemoveMode, TrashCaps, TrashId, VfsBackend, VfsError, VfsPath,
-        WatchLevel,
+        Entry, EntryKind, RemoveMode, TrashCaps, TrashId, VfsBackend, VfsError, VfsPath, WatchLevel,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1133,7 +1135,13 @@ mod tests {
             backend.metadata(&path).await,
             Err(VfsError::NotFound(_))
         ));
-        assert!(backend.read_dir(&root()).await.expect("read root").is_empty());
+        assert!(
+            backend
+                .read_dir(&root())
+                .await
+                .expect("read root")
+                .is_empty()
+        );
 
         let entries = backend.list_trash().await.expect("list trash");
         assert_eq!(entries.len(), 1);
@@ -1193,7 +1201,10 @@ mod tests {
         backend.insert_file("/second.txt", b"second");
         let first = VfsPath::parse("/first.txt").expect("first path");
         let second = VfsPath::parse("/second.txt").expect("second path");
-        backend.remove(&first, RemoveMode::Trash).await.expect("trash first");
+        backend
+            .remove(&first, RemoveMode::Trash)
+            .await
+            .expect("trash first");
         backend
             .remove(&second, RemoveMode::Trash)
             .await

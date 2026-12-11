@@ -251,7 +251,10 @@ mod tests {
     #[test]
     fn trash_id_round_trips_through_its_string_form() {
         let id = TrashId::new("local:/home/user/.local/share/Trash/info/x.trashinfo");
-        assert_eq!(id.as_str(), "local:/home/user/.local/share/Trash/info/x.trashinfo");
+        assert_eq!(
+            id.as_str(),
+            "local:/home/user/.local/share/Trash/info/x.trashinfo"
+        );
         assert_eq!(id.to_string(), id.as_str());
         assert_eq!(TrashId::from("abc"), TrashId::new("abc"));
         assert_eq!(TrashId::from("abc".to_owned()), TrashId::new("abc"));

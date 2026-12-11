@@ -21,8 +21,8 @@ use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel
 use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_ID_BASE};
 use sovera_core::roots::{RootEntry, RootId};
 
-use state::HomeSection;
 use sovera_theme::ThemeTokens;
+use state::HomeSection;
 use thiserror::Error;
 
 pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};

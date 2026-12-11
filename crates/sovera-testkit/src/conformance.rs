@@ -202,9 +202,7 @@ where
 
     check_unknown_path(backend, &root, &mut failures).await;
     check_probe(backend, &root, probe, probe_content, &mut failures).await;
-    failures.extend(
-        crate::write_conformance::assert_trash_degradation_contract(backend).await,
-    );
+    failures.extend(crate::write_conformance::assert_trash_degradation_contract(backend).await);
 
     failures
 }
