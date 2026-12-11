@@ -126,7 +126,9 @@ async fn scripted_errors_apply_per_operation() {
     let backend = ScriptedVfs::with_scripts(
         memory_fixture(),
         OperationScripts {
-            metadata: vec![Script::Error(VfsError::NotFound("/injected-meta".to_owned()))],
+            metadata: vec![Script::Error(VfsError::NotFound(
+                "/injected-meta".to_owned(),
+            ))],
             copy_file: vec![Script::Error(VfsError::Io("injected copy".to_owned()))],
             open_write: vec![Script::Error(VfsError::Io("injected write".to_owned()))],
             ..OperationScripts::default()

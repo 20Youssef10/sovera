@@ -43,14 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_core::{scope_matches, Capability as CoreCapability, GrantStore, Store};
+use sovera_core::{Capability as CoreCapability, GrantStore, Store, scope_matches};
 use sovera_ext::{
-    install_from_index, parse_manifest, verify_index, Capability as ExtCapability,
-    CapabilityGateway, ExtError, ExtStatus, ExtensionManager, ExtensionManifest, ExtensionTier,
-    RegistryClient, RegistryEntry, RegistryIndex, UreqTransport, PRODUCTION_REGISTRY_PUBKEY,
+    Capability as ExtCapability, CapabilityGateway, ExtError, ExtStatus, ExtensionManager,
+    ExtensionManifest, ExtensionTier, PRODUCTION_REGISTRY_PUBKEY, RegistryClient, RegistryEntry,
+    RegistryIndex, UreqTransport, install_from_index, parse_manifest, verify_index,
 };
 
-use crate::{render_command_json, CliError};
+use crate::{CliError, render_command_json};
 
 /// Directory holding user configuration and state.
 ///
@@ -685,11 +685,7 @@ async fn invoke_with(
     json: bool,
 ) -> Result<String, CliError> {
     let result = manager
-        .invoke(
-            id,
-            sovera_core::MountTable::with_local_backend(),
-            payload,
-        )
+        .invoke(id, sovera_core::MountTable::with_local_backend(), payload)
         .await
         .map_err(|error| ext_to_cli(&error))?;
     if json {
@@ -1169,9 +1165,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        doctor_report, info_with, install_registry_with_pubkey, install_with, is_executable_file,
-        list_with, needs_regrant_for, render_doctor, resolve_companion,
-        run_ext_registry_verify_with_pubkey, toggle_with, update_with, DoctorReport,
+        DoctorReport, doctor_report, info_with, install_registry_with_pubkey, install_with,
+        is_executable_file, list_with, needs_regrant_for, render_doctor, resolve_companion,
+        run_ext_registry_verify_with_pubkey, toggle_with, update_with,
     };
     use crate::CliError;
     use sovera_core::{Capability as CoreCapability, GrantStore, Store};
@@ -1250,20 +1246,24 @@ mod tests {
 
         let status = manager.info("dev.example.tagger").expect("status");
         assert!(status.enabled && !status.needs_regrant);
-        assert!(manager
-            .gateway()
-            .grants()
-            .check_subject(
-                "dev.example.tagger",
-                CoreCapability::FsRead,
-                &format!("{scope}/a.txt")
-            )
-            .expect("per-extension grant check"));
-        assert!(!manager
-            .gateway()
-            .grants()
-            .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
-            .expect("core grant check"));
+        assert!(
+            manager
+                .gateway()
+                .grants()
+                .check_subject(
+                    "dev.example.tagger",
+                    CoreCapability::FsRead,
+                    &format!("{scope}/a.txt")
+                )
+                .expect("per-extension grant check")
+        );
+        assert!(
+            !manager
+                .gateway()
+                .grants()
+                .check(CoreCapability::FsRead, &format!("{scope}/a.txt"))
+                .expect("core grant check")
+        );
 
         let listed = list_with(&manager, true).expect("list json");
         let document: serde_json::Value = serde_json::from_str(&listed).expect("valid JSON");
@@ -1860,25 +1860,42 @@ mod tests {
             )
             .expect("grant");
 
-        let denied = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), true)
-            .await;
+        let denied = super::invoke_with(
+            &manager,
+            "dev.example.invoker",
+            serde_json::json!(null),
+            true,
+        )
+        .await;
         assert!(
             matches!(denied, Err(CliError::PermissionDenied(_))),
             "disabled extension must be denied: {denied:?}"
         );
 
-        manager.set_enabled("dev.example.invoker", true).expect("enable");
-        let output = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), true)
-            .await
-            .expect("enabled invoke succeeds");
+        manager
+            .set_enabled("dev.example.invoker", true)
+            .expect("enable");
+        let output = super::invoke_with(
+            &manager,
+            "dev.example.invoker",
+            serde_json::json!(null),
+            true,
+        )
+        .await
+        .expect("enabled invoke succeeds");
         let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
         assert_eq!(document["command"], "ext.invoke");
         assert_eq!(document["result"]["id"], "dev.example.invoker");
         assert_eq!(document["result"]["result"], "hello invoke");
 
-        let human = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), false)
-            .await
-            .expect("human invoke succeeds");
+        let human = super::invoke_with(
+            &manager,
+            "dev.example.invoker",
+            serde_json::json!(null),
+            false,
+        )
+        .await
+        .expect("human invoke succeeds");
         assert_eq!(human, "hello invoke\n");
     }
 

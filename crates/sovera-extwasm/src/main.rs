@@ -23,12 +23,12 @@
 mod guest;
 
 use guest::{GuestRuntime, InvokeOutcome, InvokeParams};
-use serde_json::{json, Value};
-use sovera_ext::protocol::{
-    read_host_call_result_frame_std, read_request_std, write_frame_std, HostCallFrame, Request,
-    Response, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES,
-};
+use serde_json::{Value, json};
 use sovera_ext::ExtError;
+use sovera_ext::protocol::{
+    HostCallFrame, MAX_HOST_CALLS, MAX_RESUME_STATE_BYTES, Request, Response,
+    read_host_call_result_frame_std, read_request_std, write_frame_std,
+};
 use std::io::{self, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
@@ -281,7 +281,7 @@ fn handle<R: io::Read, W: io::Write>(
 mod tests {
     use super::read_next_request;
     use serde_json::json;
-    use sovera_ext::protocol::{read_response_std, write_frame_std, Request, Response};
+    use sovera_ext::protocol::{Request, Response, read_response_std, write_frame_std};
 
     #[test]
     fn shared_std_helpers_round_trip_frames() {

@@ -254,14 +254,16 @@ impl TransferManager {
             // Resolution was pre-validated for mount tables above and
             // is infallible for local/single resolvers; a failure here
             // is recorded per file rather than panicking the transfer.
-            let (src_backend, dst_backend) =
-                match (self.resolver.backend_for(&src), self.resolver.backend_for(&dst)) {
-                    (Ok(src_backend), Ok(dst_backend)) => (src_backend, dst_backend),
-                    (Err(error), _) | (_, Err(error)) => {
-                        failed.push(format!("{src} -> {dst}: {error}"));
-                        continue;
-                    }
-                };
+            let (src_backend, dst_backend) = match (
+                self.resolver.backend_for(&src),
+                self.resolver.backend_for(&dst),
+            ) {
+                (Ok(src_backend), Ok(dst_backend)) => (src_backend, dst_backend),
+                (Err(error), _) | (_, Err(error)) => {
+                    failed.push(format!("{src} -> {dst}: {error}"));
+                    continue;
+                }
+            };
             let semaphore = Arc::clone(&semaphore);
             let cancelled = Arc::clone(&self.cancelled);
             let task_sender = sender.clone();
@@ -602,7 +604,7 @@ mod tests {
         vfs.insert_file("/a.txt", b"hello");
         vfs.insert_file("/b.txt", b"world!");
         let mounts = crate::MountTable::with_default_backend(
-            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>,
+            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>
         );
         let manager = TransferManager::with_mounts(2, mounts);
         let pairs = vec![

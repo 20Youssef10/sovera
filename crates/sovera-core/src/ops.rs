@@ -1100,7 +1100,7 @@ mod tests {
 
         // Mount-table engine: operands resolve through the table.
         let mounts = crate::MountTable::with_default_backend(
-            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>,
+            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>
         );
         let mut engine = OpsEngine::with_mounts(mounts);
         let plan = OperationPlan {
@@ -1132,7 +1132,10 @@ mod tests {
                 recursive: false,
             }],
         };
-        let journal = single.execute(plan).await.expect("injected create executes");
+        let journal = single
+            .execute(plan)
+            .await
+            .expect("injected create executes");
         assert_eq!(journal.completed.len(), 1);
         assert!(journal.failed.is_empty(), "{:?}", journal.failed);
     }

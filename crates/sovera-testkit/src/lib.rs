@@ -203,10 +203,7 @@ pub mod saf_fixture {
             // Create-on-first-write: SAF cannot open an absent document.
             // A missing parent surfaces here as NotFound from create_file,
             // which is the same error the trait contract expects.
-            if matches!(
-                self.inner.metadata(path).await,
-                Err(VfsError::NotFound(_))
-            ) {
+            if matches!(self.inner.metadata(path).await, Err(VfsError::NotFound(_))) {
                 self.inner.create_file(path).await?;
             }
             self.inner.open_write(path).await
@@ -293,7 +290,14 @@ pub mod saf_fixture {
                 );
                 state.children.insert(SAF_FAKE_ROOT.to_owned(), Vec::new());
             }
-            jni.insert(SAF_FAKE_ROOT, "alpha.txt", SafKind::File, b"alpha", true, true);
+            jni.insert(
+                SAF_FAKE_ROOT,
+                "alpha.txt",
+                SafKind::File,
+                b"alpha",
+                true,
+                true,
+            );
             jni.insert(
                 SAF_FAKE_ROOT,
                 "beta.rs",
@@ -302,7 +306,14 @@ pub mod saf_fixture {
                 true,
                 true,
             );
-            jni.insert(SAF_FAKE_ROOT, ".hidden", SafKind::File, b"hidden", true, true);
+            jni.insert(
+                SAF_FAKE_ROOT,
+                ".hidden",
+                SafKind::File,
+                b"hidden",
+                true,
+                true,
+            );
             let nested = jni.insert(SAF_FAKE_ROOT, "nested", SafKind::Dir, b"", true, true);
             jni.insert(&nested, "gamma.md", SafKind::File, b"# gamma", true, true);
             jni.insert(SAF_FAKE_ROOT, "empty", SafKind::Dir, b"", true, true);
@@ -318,7 +329,9 @@ pub mod saf_fixture {
         }
 
         fn temp_path(&self, uri: &str) -> PathBuf {
-            self.temp.path().join(format!("{}.bin", safe_file_name(uri)))
+            self.temp
+                .path()
+                .join(format!("{}.bin", safe_file_name(uri)))
         }
 
         /// Publishes temp-file bytes written through an `open` descriptor

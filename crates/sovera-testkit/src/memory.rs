@@ -317,7 +317,9 @@ impl VfsBackend for MemoryVfs {
             .map(|(child, entry)| (sequences.get(&child).copied().unwrap_or(u64::MAX), entry))
             .collect();
         children.sort_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| left.1.name.cmp(&right.1.name))
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.name.cmp(&right.1.name))
         });
         Ok(children.into_iter().map(|(_, entry)| entry).collect())
     }
@@ -841,7 +843,10 @@ mod tests {
         let path = VfsPath::parse("/flushed.txt").expect("file path");
         {
             let mut writer = backend.open_write(&path).await.expect("open writer");
-            writer.write_all(b"committed on flush").await.expect("write");
+            writer
+                .write_all(b"committed on flush")
+                .await
+                .expect("write");
             writer.flush().await.expect("flush");
         }
 
@@ -920,7 +925,10 @@ mod tests {
         assert_eq!(copied, 10);
         let mut reader = backend.open_read(&dest).await.expect("open dest again");
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await.expect("read dest again");
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read dest again");
         assert_eq!(bytes, b"compare-me".to_vec());
     }
 }

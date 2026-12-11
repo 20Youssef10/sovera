@@ -620,7 +620,9 @@ impl ExtensionManager {
             }
             ExtensionTier::Wasm => {
                 let companion = crate::wasm_client::default_companion_path();
-                let is_file = fs::metadata(&companion).map(|m| m.is_file()).unwrap_or(false);
+                let is_file = fs::metadata(&companion)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
                 if !is_file {
                     return Err(ExtError::CompanionUnavailable(format!(
                         "{} (set $SOVERA_EXTWASM to the sovera-extwasm companion)",
@@ -848,18 +850,16 @@ impl ExtensionHooks {
 
 impl OpHook for ExtensionHooks {
     fn before_op(&self, ctx: &OpContext) -> HookDecision {
-        self.0.gateway().audit(
-            "ext.op.before",
-            &format!("{} {} allow", ctx.op, ctx.path),
-        );
+        self.0
+            .gateway()
+            .audit("ext.op.before", &format!("{} {} allow", ctx.op, ctx.path));
         HookDecision::Allow
     }
 
     fn after_op(&self, ctx: &OpContext) -> HookDecision {
-        self.0.gateway().audit(
-            "ext.op.after",
-            &format!("{} {} allow", ctx.op, ctx.path),
-        );
+        self.0
+            .gateway()
+            .audit("ext.op.after", &format!("{} {} allow", ctx.op, ctx.path));
         HookDecision::Allow
     }
 }
@@ -1340,14 +1340,20 @@ value = "/data/**"
         // Disabled extensions are denied at the invoke gate, before
         // any guest code runs.
         let denied = manager
-            .invoke("dev.example.reader", mounts.clone(), serde_json::json!(null))
+            .invoke(
+                "dev.example.reader",
+                mounts.clone(),
+                serde_json::json!(null),
+            )
             .await;
         assert!(
             matches!(denied, Err(ExtError::NotGranted(_))),
             "disabled invoke must be denied: {denied:?}"
         );
 
-        manager.set_enabled("dev.example.reader", true).expect("enable");
+        manager
+            .set_enabled("dev.example.reader", true)
+            .expect("enable");
         let result = manager
             .invoke("dev.example.reader", mounts, serde_json::json!(null))
             .await
@@ -1366,7 +1372,10 @@ value = "/data/**"
         let (manager, _gateway, store) = manager(&base.path().join("root"));
         let manager = Arc::new(manager);
         let hooks = ExtensionHooks::new(Arc::clone(&manager));
-        let ctx = OpContext::new("copy", sovera_vfs::VfsPath::parse("/data/a.txt").expect("path"));
+        let ctx = OpContext::new(
+            "copy",
+            sovera_vfs::VfsPath::parse("/data/a.txt").expect("path"),
+        );
 
         // Decisions stay Allow (no per-extension identity exists to
         // veto on yet), but every decision lands in the audit chain.

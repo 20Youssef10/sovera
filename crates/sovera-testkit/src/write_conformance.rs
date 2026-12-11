@@ -294,7 +294,11 @@ where
                 "metadata({source_dir}) after subtree rename returned '{error}', expected NotFound"
             ));
         }
-        Ok(_) => return Err(format!("metadata({source_dir}) succeeded after subtree rename")),
+        Ok(_) => {
+            return Err(format!(
+                "metadata({source_dir}) succeeded after subtree rename"
+            ));
+        }
     }
     expect_kind(backend, &target_dir, EntryKind::Dir).await?;
     let moved_leaf = child(work, "wc-rename-tree-moved/inner/leaf.txt")?;

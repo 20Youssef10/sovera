@@ -1797,8 +1797,7 @@ fn parent_path(current: &VfsPath) -> Option<VfsPath> {
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .map(|path| {
-                VfsPath::parse(&path.to_string_lossy())
-                    .unwrap_or_else(|_| VfsPath::local(path))
+                VfsPath::parse(&path.to_string_lossy()).unwrap_or_else(|_| VfsPath::local(path))
             });
     }
     let separator = if current.scheme() == "saf" { '!' } else { '/' };
@@ -1906,20 +1905,25 @@ pub fn run_picker_dirs_only_with_mounts(
 /// `Path::is_dir` check, which is exact for local paths.
 fn filter_directories(mounts: &MountTable, paths: Vec<VfsPath>) -> Vec<VfsPath> {
     let joined = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(async move {
-                let mut kept = Vec::new();
-                for path in paths {
-                    if is_directory_via_mounts(mounts, &path).await {
-                        kept.push(path);
+        let worker = scope.spawn(|| {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async move {
+                    let mut kept = Vec::new();
+                    for path in paths {
+                        if is_directory_via_mounts(mounts, &path).await {
+                            kept.push(path);
+                        }
                     }
-                }
-                kept
-            }),
-            Err(_) => paths
-                .into_iter()
-                .filter(|path| std::path::Path::new(path.as_str()).is_dir())
-                .collect(),
+                    kept
+                }),
+                Err(_) => paths
+                    .into_iter()
+                    .filter(|path| std::path::Path::new(path.as_str()).is_dir())
+                    .collect(),
+            }
         });
         worker.join()
     });

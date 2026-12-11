@@ -43,9 +43,9 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 use wasmtime::{Cache, CacheConfig, Config, Engine, Linker, Module, Store};
+use wasmtime_wasi::WasiCtxBuilder;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::WasiCtxBuilder;
 
 /// Epoch ticker cadence; 50 ticks therefore span ~5 seconds.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
@@ -174,9 +174,11 @@ impl GuestRuntime {
         let ticker_engine = engine.clone();
         let ticker = std::thread::Builder::new()
             .name("sovera-extwasm-epoch".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(EPOCH_TICK);
-                ticker_engine.increment_epoch();
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(EPOCH_TICK);
+                    ticker_engine.increment_epoch();
+                }
             });
         if let Err(error) = ticker {
             let _ = writeln!(
@@ -456,7 +458,7 @@ fn with_tail(message: String, tail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_error, i32_exit_status, is_epoch_interrupt, GuestError};
+    use super::{GuestError, classify_error, i32_exit_status, is_epoch_interrupt};
 
     /// Version-pinned regression tests for the typed classification
     /// (audit M-17): each real wasmtime error shape is constructed

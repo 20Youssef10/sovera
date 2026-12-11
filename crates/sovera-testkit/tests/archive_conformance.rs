@@ -32,7 +32,10 @@ const EXPECTED: &[&str] = &[
 /// Writes the standard fixture tree as a zip archive at `path`.
 fn seed_zip(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let mut writer = zip::ZipWriter::new(File::create(path)?);
-    let mut add_file = |writer: &mut zip::ZipWriter<File>, name: &str, content: &[u8]| -> Result<(), Box<dyn Error>> {
+    let mut add_file = |writer: &mut zip::ZipWriter<File>,
+                        name: &str,
+                        content: &[u8]|
+     -> Result<(), Box<dyn Error>> {
         writer.start_file(name, zip::write::SimpleFileOptions::default())?;
         writer.write_all(content)
     };
@@ -60,14 +63,8 @@ async fn archive_backend_passes_read_only_conformance() {
     let backend = mount.backend();
     let root = VfsPath::archive(mount.oid(), "");
 
-    let failures = assert_read_only_contract(
-        &*backend,
-        root,
-        EXPECTED,
-        "nested/gamma.md",
-        b"# gamma",
-    )
-    .await;
+    let failures =
+        assert_read_only_contract(&*backend, root, EXPECTED, "nested/gamma.md", b"# gamma").await;
     assert!(
         failures.is_empty(),
         "archive backend read-only conformance failures: {failures:#?}"

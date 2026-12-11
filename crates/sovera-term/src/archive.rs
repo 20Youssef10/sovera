@@ -94,7 +94,9 @@ fn archive_to_cli(error: ArchiveError) -> CliError {
 /// resolves through the `MountTable` seam like any other facade path.
 /// The registry may be dropped: the mounted backend keeps the mount
 /// alive inside the table.
-async fn mount_backend(file: &str) -> Result<(Arc<sovera_archive::ArchiveMount>, MountTable), CliError> {
+async fn mount_backend(
+    file: &str,
+) -> Result<(Arc<sovera_archive::ArchiveMount>, MountTable), CliError> {
     let registry = ArchiveRegistry::new();
     let mount = registry.mount(file).await.map_err(archive_to_cli)?;
     let mut mounts = MountTable::with_local_backend();

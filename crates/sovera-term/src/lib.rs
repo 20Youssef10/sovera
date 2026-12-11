@@ -479,7 +479,10 @@ fn render_tree_human(root: &str, nodes: &[TreeNode], errors: &[WalkDiagnostic]) 
         ancestors.push(node.last);
     }
     for diagnostic in errors {
-        output.push_str(&format!("error: {}: {}\n", diagnostic.path, diagnostic.error));
+        output.push_str(&format!(
+            "error: {}: {}\n",
+            diagnostic.path, diagnostic.error
+        ));
     }
     output
 }
@@ -729,7 +732,10 @@ pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<
             output.push_str(&format!("{:>12} {}\n", row.size, row.path));
         }
         for diagnostic in &diagnostics {
-            output.push_str(&format!("error: {}: {}\n", diagnostic.path, diagnostic.error));
+            output.push_str(&format!(
+                "error: {}: {}\n",
+                diagnostic.path, diagnostic.error
+            ));
         }
         output
     };
@@ -792,8 +798,7 @@ pub async fn run_find(
     for root in roots {
         let found = match VfsPath::parse(root).map_err(CliError::from) {
             Ok(path) => match resolve_backend(&path) {
-                Ok(backend) => match find_names(&*backend, &path, pattern, glob, max_depth).await
-                {
+                Ok(backend) => match find_names(&*backend, &path, pattern, glob, max_depth).await {
                     Ok(found) => found,
                     Err(error) => {
                         if first_error.is_none() {
@@ -878,8 +883,7 @@ pub async fn run_grep(
 ) -> Result<String, CliError> {
     let path = VfsPath::parse(root)?;
     let backend = resolve_backend(&path)?;
-    let matches =
-        grep_content(&*backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
+    let matches = grep_content(&*backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
 
     let mut output = String::new();
     for found in matches {
@@ -1950,7 +1954,13 @@ mod command_tests {
         assert_eq!(document["command"], "cp");
         assert_eq!(document["result"]["planned"], 1);
         assert_eq!(document["result"]["completed"], 0);
-        assert_eq!(document["result"]["failed"].as_array().expect("failed").len(), 1);
+        assert_eq!(
+            document["result"]["failed"]
+                .as_array()
+                .expect("failed")
+                .len(),
+            1
+        );
 
         let error = run_cp(
             std::slice::from_ref(&missing),
@@ -2098,9 +2108,16 @@ mod command_tests {
             panic!("expected partial tree output, got {tree_error:?}");
         };
         let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
-        let errors = document["result"]["errors"].as_array().expect("errors array");
+        let errors = document["result"]["errors"]
+            .as_array()
+            .expect("errors array");
         assert_eq!(errors.len(), 1);
-        assert!(errors[0]["path"].as_str().expect("path").ends_with("secret"));
+        assert!(
+            errors[0]["path"]
+                .as_str()
+                .expect("path")
+                .ends_with("secret")
+        );
         let nodes = document["result"]["nodes"].as_array().expect("nodes array");
         assert!(
             nodes.iter().any(|node| node["name"] == "visible.txt"),
@@ -2113,7 +2130,13 @@ mod command_tests {
             panic!("expected partial du output, got {du_error:?}");
         };
         let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
-        assert_eq!(document["result"]["errors"].as_array().expect("errors").len(), 1);
+        assert_eq!(
+            document["result"]["errors"]
+                .as_array()
+                .expect("errors")
+                .len(),
+            1
+        );
         // The unreadable subtree contributes nothing: total is the
         // visible file only.
         assert_eq!(document["result"]["total"], 3);

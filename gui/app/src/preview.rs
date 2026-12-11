@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use sovera_core::{Entry, EntryKind, MountTable, Session, VfsPath};
-use sovera_preview::{extension_of, preview_for_bytes, Preview, PreviewKind};
+use sovera_preview::{Preview, PreviewKind, extension_of, preview_for_bytes};
 use sovera_theme::ThemeTokens;
 use sovera_vfs::VfsBackend as _;
 use tokio::io::AsyncReadExt as _;
@@ -92,7 +92,10 @@ fn is_archive_name(name: &str) -> bool {
 /// The `(kind label, summary)` pair for an unpreviewable selection —
 /// exactly what the preview crate reports for `PreviewKind::Unknown`.
 fn unknown_preview() -> (String, String) {
-    (String::from("Unknown"), String::from("No preview available"))
+    (
+        String::from("Unknown"),
+        String::from("No preview available"),
+    )
 }
 
 /// Builds the inspector payload for the selected row via the preview engine.
