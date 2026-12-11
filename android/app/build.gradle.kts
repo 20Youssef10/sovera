@@ -1,3 +1,6 @@
+import org.gradle.BuildAdapter
+import org.gradle.BuildResult
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
@@ -108,9 +111,12 @@ val canSignRelease =
 // not the build directory), with owner-only permissions where the file
 // system supports them, and deleted when the build finishes — success or
 // failure (WS8 HIGH-1 compounding finding).
-var decodedKeystoreFile: java.io.File? = null
+// NB: `java.io.File` must be imported and used unqualified — in a Gradle
+// Kotlin DSL script `java` resolves to the Java plugin extension accessor,
+// so a fully qualified `java.io.File` fails with "Unresolved reference: io".
+var decodedKeystoreFile: File? = null
 
-fun decodedKeystore(): java.io.File {
+fun decodedKeystore(): File {
     decodedKeystoreFile?.let { return it }
     val directory = Files.createTempDirectory("sovera-signing-").toFile()
     try {
@@ -122,7 +128,7 @@ fun decodedKeystore(): java.io.File {
         // Non-POSIX temp filesystem: best effort only.
         logger.warn("could not restrict decoded-keystore directory permissions")
     }
-    val decoded = java.io.File(directory, "release-keystore.jks")
+    val decoded = File(directory, "release-keystore.jks")
     decoded.writeBytes(Base64.getDecoder().decode(keystoreBase64Env.orEmpty()))
     try {
         Files.setPosixFilePermissions(
@@ -137,11 +143,24 @@ fun decodedKeystore(): java.io.File {
 }
 
 if (!keystoreFileEnv.isNullOrBlank() || !keystoreBase64Env.isNullOrBlank()) {
-    gradle.buildFinished {
-        decodedKeystoreFile?.delete()
-        decodedKeystoreFile?.parentFile?.delete()
-        decodedKeystoreFile = null
-    }
+    // Gradle.buildFinished(Action) is deprecated in Gradle 8.13 (8.13
+    // Javadoc, org.gradle.api.invocation.Gradle); the supported
+    // registration is addBuildListener(BuildListener) on the same
+    // interface, with BuildAdapter as the documented empty-methods base
+    // (org.gradle.BuildAdapter, 8.13 Javadoc). Behaviour is identical:
+    // the decoded keystore file and its temp directory are removed when
+    // the build finishes, success or failure. (BuildListener's
+    // buildFinished callback itself is deprecated upstream for
+    // configuration-caching builds; this project does not enable the
+    // configuration cache, and the alternative FlowProviders API cannot
+    // run arbitrary cleanup actions.)
+    gradle.addBuildListener(object : BuildAdapter() {
+        override fun buildFinished(result: BuildResult) {
+            decodedKeystoreFile?.delete()
+            decodedKeystoreFile?.parentFile?.delete()
+            decodedKeystoreFile = null
+        }
+    })
 }
 
 // Fail release assembly fast, with an actionable message, when signing
@@ -195,7 +214,9 @@ android {
         }
     }
 
-    packagingOptions {
+    // AGP 8.13 renamed packagingOptions {} to packaging {} (contents
+    // unchanged); the old name is deprecated and warns at configuration.
+    packaging {
         // Required by the embedded-dex AccessKit bridge (ADR-0013/0016).
         dex {
             useLegacyPackaging = false
