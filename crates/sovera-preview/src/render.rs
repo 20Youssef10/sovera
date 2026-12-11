@@ -16,6 +16,16 @@ pub(crate) const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINES: usize = 1000;
 const HEX_BYTES: usize = 4 * 1024;
 
+/// Maximum ZIP member names collected for an archive preview (SG-L3).
+///
+/// Mirrors `sovera_archive::guard::Limits::default().max_entries`
+/// (200_000, `crates/sovera-archive/src/guard.rs`) — the mount-time
+/// entry-count cap — so millions of tiny names in a crafted ≤64 MiB head
+/// cannot amplify into unbounded allocation on mere preview selection.
+/// The value is duplicated rather than imported: this crate deliberately
+/// does not depend on sovera-archive internals.
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+
 /// Reads at most `limit` bytes from the head of `path`.
 pub(crate) fn read_head(path: &str, limit: usize) -> Result<Vec<u8>, PreviewError> {
     use std::io::Read;
@@ -228,10 +238,14 @@ pub(crate) fn archive_entries(bytes: &[u8]) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     // zip 9.x: file_names() yields ZipResult<Cow<str>>; undecodable names
-    // are skipped (the preview is best-effort by contract).
+    // are skipped (the preview is best-effort by contract). Collection
+    // stops at MAX_ARCHIVE_ENTRIES: `PreviewKind::Archive` has no
+    // truncation flag, so a capped listing simply returns the first N
+    // names and its summary reports that capped count.
     archive
         .file_names()
         .filter_map(|name| name.ok())
+        .take(MAX_ARCHIVE_ENTRIES)
         .map(|name| name.into_owned())
         .collect()
 }
@@ -288,4 +302,40 @@ pub(crate) fn hex_preview(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+#[cfg(all(test, feature = "archives"))]
+mod tests {
+    use std::io::{Cursor, Write as _};
+
+    use super::{MAX_ARCHIVE_ENTRIES, archive_entries};
+
+    #[test]
+    fn archive_entries_stop_at_the_cap() {
+        // Real ZIP fixture built in memory (the style used by the
+        // term/ext zip tests): cap + 5 tiny stored entries, so the
+        // uncapped collector would return every name.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            for index in 0..(MAX_ARCHIVE_ENTRIES + 5) {
+                writer
+                    .start_file(format!("f{index}"), options)
+                    .expect("start entry");
+                writer.write_all(b"").expect("write entry");
+            }
+            writer.finish().expect("finish zip fixture");
+        }
+
+        let entries = archive_entries(&cursor.into_inner());
+
+        assert_eq!(entries.len(), MAX_ARCHIVE_ENTRIES);
+        assert_eq!(entries.first().map(String::as_str), Some("f0"));
+        assert_eq!(
+            entries.last().map(String::as_str),
+            Some(format!("f{}", MAX_ARCHIVE_ENTRIES - 1).as_str())
+        );
+    }
 }
