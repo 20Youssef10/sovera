@@ -26,6 +26,7 @@ mod state;
 pub use error::TuiError;
 pub use keymap::{KEYMAP_PRESETS, KeyBinding, Keymap, Verb};
 pub use render::render_state;
+pub use sovera_core::MountTable;
 pub use sovera_ext::ExtStatus;
 pub use sovera_vfs::{Entry, EntryKind, VfsPath};
 pub use state::{
@@ -83,6 +84,11 @@ pub struct TuiApp {
     keymap: Keymap,
     engine: OpsEngine,
     transfer: TransferManager,
+    /// Backend resolution for listings and mutations: `Some` when the
+    /// embedding face injected a [`MountTable`] (archive/SAF roots then
+    /// list and operate through their mounted backends), `None` for the
+    /// historical local-only default (`Session::open` + local engines).
+    mounts: Option<MountTable>,
     /// Extension changes queued by the panel, drained by the embedding face.
     ext_actions: Vec<ExtAction>,
     /// Live progress/result channel of a background transfer, while one runs.
@@ -105,13 +111,48 @@ impl TuiApp {
         Self::with_keymap(root, keymap)
     }
 
+    /// Opens `root` (keymap from `keymap.toml`) resolving every listing
+    /// and mutation through `mounts`, so archive/SAF roots browse like
+    /// local ones. Construction still performs no other I/O than the
+    /// initial listing, exactly like [`TuiApp::new`].
+    ///
+    /// # Errors
+    ///
+    /// Infallible today; see [`TuiApp::new`].
+    pub fn with_mounts(root: VfsPath, mounts: MountTable) -> Result<Self, TuiError> {
+        let keymap = Keymap::load_or_default();
+        Self::with_keymap_and_mounts(root, keymap, mounts)
+    }
+
     /// Opens `root` with an explicit keymap, bypassing `keymap.toml`.
     ///
     /// # Errors
     ///
     /// Infallible today; see [`TuiApp::new`].
     pub fn with_keymap(root: VfsPath, keymap: Keymap) -> Result<Self, TuiError> {
-        let mut state = match engine::list_dir(&root) {
+        Self::build(root, keymap, None)
+    }
+
+    /// Opens `root` with an explicit keymap and an injected [`MountTable`]
+    /// (see [`TuiApp::with_mounts`]).
+    ///
+    /// # Errors
+    ///
+    /// Infallible today; see [`TuiApp::new`].
+    pub fn with_keymap_and_mounts(
+        root: VfsPath,
+        keymap: Keymap,
+        mounts: MountTable,
+    ) -> Result<Self, TuiError> {
+        Self::build(root, keymap, Some(mounts))
+    }
+
+    /// Shared constructor: `mounts` is `None` for the local-only default
+    /// (existing callers and tests keep `Session::open` semantics and
+    /// local engines) and `Some` to thread one table through listings,
+    /// the operations engine and the transfer manager alike.
+    fn build(root: VfsPath, keymap: Keymap, mounts: Option<MountTable>) -> Result<Self, TuiError> {
+        let mut state = match engine::list_dir_with_mounts(&root, mounts.as_ref()) {
             Ok(entries) => AppState::new(root, entries),
             Err(error) => {
                 let mut state = AppState::new(root, Vec::new());
@@ -133,15 +174,22 @@ impl TuiApp {
                 Vec::new()
             }
         };
-        let mut ops_engine = OpsEngine::new();
+        let mut ops_engine = match &mounts {
+            Some(mounts) => OpsEngine::with_mounts(mounts.clone()),
+            None => OpsEngine::new(),
+        };
         ops_engine.set_hooks(hooks.clone());
-        let mut transfer = TransferManager::new(2);
+        let mut transfer = match &mounts {
+            Some(mounts) => TransferManager::with_mounts(2, mounts.clone()),
+            None => TransferManager::new(2),
+        };
         transfer.set_hooks(hooks);
         Ok(Self {
             state,
             keymap,
             engine: ops_engine,
             transfer,
+            mounts,
             ext_actions: Vec::new(),
             transfer_rx: None,
         })
@@ -160,6 +208,24 @@ impl TuiApp {
         app.state.picker = true;
         app.state.status = "Enter: select · Esc: cancel".to_owned();
         Ok(app)
+    }
+
+    /// [`TuiApp::picker`] resolving through an injected [`MountTable`], so
+    /// the picker can select from mounted archive/SAF roots.
+    ///
+    /// # Errors
+    ///
+    /// Infallible today; see [`TuiApp::new`].
+    pub fn picker_with_mounts(root: VfsPath, mounts: MountTable) -> Result<Self, TuiError> {
+        let mut app = Self::with_mounts(root, mounts)?;
+        app.state.picker = true;
+        app.state.status = "Enter: select · Esc: cancel".to_owned();
+        Ok(app)
+    }
+
+    /// The injected mount table, or `None` for the local-only default.
+    pub fn mounts(&self) -> Option<&MountTable> {
+        self.mounts.as_ref()
     }
 
     /// Handles one key press and returns what the event loop should do next.
@@ -567,11 +633,7 @@ impl TuiApp {
     fn go_parent(&mut self) {
         let index = self.state.active_pane;
         let current = self.state.active_pane().root.clone();
-        let parent = std::path::Path::new(current.as_str())
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(VfsPath::local);
-        match parent {
+        match parent_path(&current) {
             Some(path) => self.load_dir(index, path, None),
             None => self.state.status = "Already at root".to_owned(),
         }
@@ -638,7 +700,7 @@ impl TuiApp {
         // entries, marks and history intact): replacing the content with an
         // empty view on a transient error would lose the user's place and
         // present an unreadable directory as an empty one.
-        let entries = match engine::list_dir(&path) {
+        let entries = match engine::list_dir_with_mounts(&path, self.mounts.as_ref()) {
             Ok(entries) => entries,
             Err(error) => {
                 self.state.status = format!("Cannot read {path}: {error}");
@@ -683,7 +745,7 @@ impl TuiApp {
             Some(pane) => pane.root.clone(),
             None => return,
         };
-        let entries = match engine::list_dir(&root) {
+        let entries = match engine::list_dir_with_mounts(&root, self.mounts.as_ref()) {
             Ok(entries) => entries,
             Err(error) => {
                 self.state.status = format!("Cannot read {root}: {error}");
@@ -1546,7 +1608,13 @@ impl TuiApp {
             return Ok(TuiOutcome::Continue);
         }
         if self.transfer.is_cancelled() {
-            self.transfer = TransferManager::new(2);
+            // Recreate through the same resolver (mounts included), or a
+            // cancelled-then-restarted transfer would silently drop back
+            // to the local-only manager.
+            self.transfer = match &self.mounts {
+                Some(mounts) => TransferManager::with_mounts(2, mounts.clone()),
+                None => TransferManager::new(2),
+            };
             self.state.transfer.error = None;
         }
         for row in self.state.transfer.rows.iter_mut() {
@@ -1718,6 +1786,29 @@ fn is_valid_new_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// The parent of `current`, scheme-aware: local paths go through
+/// `std::path` (OS separators preserved), while mounted roots are cut
+/// textually — `/` for archive paths, `!` for SAF children (see
+/// [`VfsPath::join`]) — and re-parsed so the scheme survives. `None` at a
+/// filesystem or mount root.
+fn parent_path(current: &VfsPath) -> Option<VfsPath> {
+    if current.scheme() == "local" {
+        return std::path::Path::new(current.as_str())
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| {
+                VfsPath::parse(&path.to_string_lossy())
+                    .unwrap_or_else(|_| VfsPath::local(path))
+            });
+    }
+    let separator = if current.scheme() == "saf" { '!' } else { '/' };
+    let (head, tail) = current.as_str().rsplit_once(separator)?;
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    VfsPath::parse(head).ok()
+}
+
 /// Returns the short label used for a tab title.
 fn title_for(path: &VfsPath) -> String {
     std::path::Path::new(path.as_str())
@@ -1740,6 +1831,16 @@ pub fn run(root: VfsPath) -> Result<TuiOutcome, TuiError> {
     run_app(TuiApp::new(root)?)
 }
 
+/// [`run`] resolving through an injected [`MountTable`] (archive/SAF
+/// roots), for faces that mount backends before launching the TUI.
+///
+/// # Errors
+///
+/// Returns [`TuiError`] like [`run`].
+pub fn run_with_mounts(root: VfsPath, mounts: MountTable) -> Result<TuiOutcome, TuiError> {
+    run_app(TuiApp::with_mounts(root, mounts)?)
+}
+
 /// Runs the minimal picker and returns the selected paths, or `None` on
 /// cancellation or quit.
 ///
@@ -1748,6 +1849,21 @@ pub fn run(root: VfsPath) -> Result<TuiOutcome, TuiError> {
 /// Returns [`TuiError`] when terminal setup or an operation fails.
 pub fn run_picker(root: VfsPath) -> Result<Option<Vec<VfsPath>>, TuiError> {
     match run_app(TuiApp::picker(root)?)? {
+        TuiOutcome::Selected(paths) => Ok(Some(paths)),
+        TuiOutcome::Continue | TuiOutcome::Quit | TuiOutcome::Cancelled => Ok(None),
+    }
+}
+
+/// [`run_picker`] resolving through an injected [`MountTable`].
+///
+/// # Errors
+///
+/// Returns [`TuiError`] like [`run_picker`].
+pub fn run_picker_with_mounts(
+    root: VfsPath,
+    mounts: MountTable,
+) -> Result<Option<Vec<VfsPath>>, TuiError> {
+    match run_app(TuiApp::picker_with_mounts(root, mounts)?)? {
         TuiOutcome::Selected(paths) => Ok(Some(paths)),
         TuiOutcome::Continue | TuiOutcome::Quit | TuiOutcome::Cancelled => Ok(None),
     }

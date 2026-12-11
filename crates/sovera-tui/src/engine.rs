@@ -33,8 +33,18 @@ use crate::state::sort_entries;
 ///
 /// Errors are surfaced to the caller so the status bar can explain why a pane
 /// is empty; the listing itself never panics on unusual metadata.
-pub(crate) fn list_dir(path: &VfsPath) -> Result<Vec<Entry>, TuiError> {
-    let session = Session::open(path.clone());
+/// Listing through an injected [`MountTable`] when one is present:
+/// archive (`sovera://archive/…`) and other scheme roots then resolve to
+/// their mounted backends instead of the local filesystem. `None` keeps
+/// the historical local default (`Session::open`) exactly.
+pub(crate) fn list_dir_with_mounts(
+    path: &VfsPath,
+    mounts: Option<&MountTable>,
+) -> Result<Vec<Entry>, TuiError> {
+    let session = match mounts {
+        Some(mounts) => Session::with_mounts(path.clone(), mounts.clone()),
+        None => Session::open(path.clone()),
+    };
     let joined = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -59,9 +69,14 @@ pub(crate) fn list_dir(path: &VfsPath) -> Result<Vec<Entry>, TuiError> {
     Ok(entries)
 }
 
-/// Joins a final component onto a VFS path without fallible parsing.
+/// Joins a final component onto a VFS path, scheme-aware via
+/// [`VfsPath::join`] so mounted (archive/SAF) roots keep their scheme
+/// instead of being flattened into local OS paths. Names the typed join
+/// rejects (empty segments, separators) fall back to the historical
+/// local path join, preserving previous behaviour for local roots.
 pub(crate) fn join_path(base: &VfsPath, name: &str) -> VfsPath {
-    VfsPath::local(std::path::Path::new(base.as_str()).join(name))
+    base.join(name)
+        .unwrap_or_else(|_| VfsPath::local(std::path::Path::new(base.as_str()).join(name)))
 }
 
 /// Builds the extension hooks registered on this face's engines at

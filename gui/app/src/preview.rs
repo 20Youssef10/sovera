@@ -11,12 +11,13 @@
 //! folder.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::OnceLock;
 
-use sovera_core::{Entry, EntryKind, Session, VfsPath};
-use sovera_preview::{PreviewKind, preview_for};
+use sovera_core::{Entry, EntryKind, MountTable, Session, VfsPath};
+use sovera_preview::{extension_of, preview_for_bytes, Preview, PreviewKind};
 use sovera_theme::ThemeTokens;
+use sovera_vfs::VfsBackend as _;
+use tokio::io::AsyncReadExt as _;
 
 use crate::FileRow;
 
@@ -70,17 +71,106 @@ pub fn theme_tokens(id: &str) -> Option<ThemeTokens> {
     Some(tokens)
 }
 
+/// Bounded head read for text-like previews (mirrors the preview crate's
+/// own 1 MiB text bound, so descriptors come out identical).
+const PREVIEW_TEXT_LIMIT: usize = 1024 * 1024;
+
+/// Bounded head read for archive previews (mirrors the preview crate's
+/// 64 MiB archive bound; larger archives degrade to an empty entry list
+/// inside the preview crate rather than loading whole files here).
+const PREVIEW_ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Archive extensions, mirroring `sovera-preview`'s detection set, used
+/// only to pick the head-read bound above.
+fn is_archive_name(name: &str) -> bool {
+    matches!(
+        extension_of(name),
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar"
+    )
+}
+
+/// The `(kind label, summary)` pair for an unpreviewable selection —
+/// exactly what the preview crate reports for `PreviewKind::Unknown`.
+fn unknown_preview() -> (String, String) {
+    (String::from("Unknown"), String::from("No preview available"))
+}
+
 /// Builds the inspector payload for the selected row via the preview engine.
 ///
-/// Reads a bounded head of the selected file, so this runs on the listing
-/// worker thread — never synchronously on the UI thread.
+/// The bytes come from a backend read (`open_read` on the backend the
+/// mount table resolves the path to), never from a direct OS read on this
+/// face: the only filesystem entry point the GUI uses is the VFS backend,
+/// so previews behave identically for local and (future) mounted roots.
+/// Runs on the listing worker thread — never synchronously on the UI
+/// thread — because it blocks on the shared runtime.
 pub fn preview_for_row(root: &str, name: &str) -> (String, String) {
-    let path = Path::new(root).join(name).to_string_lossy().into_owned();
-    let preview = preview_for(&path);
-    (
+    let Some(target) = VfsPath::parse(root)
+        .ok()
+        .and_then(|root| root.join(name).ok())
+    else {
+        return unknown_preview();
+    };
+    let Some(runtime) = listing_runtime() else {
+        return unknown_preview();
+    };
+    runtime
+        .block_on(preview_with_backend(&target, name))
+        .unwrap_or_else(unknown_preview)
+}
+
+/// Reads `target` through its resolved backend and builds the preview
+/// descriptor from the bounded head bytes. `None` on any backend failure,
+/// which the caller degrades to the `Unknown` descriptor.
+async fn preview_with_backend(target: &VfsPath, name: &str) -> Option<(String, String)> {
+    // The single resolution seam for face-side reads: today this is the
+    // local backend, and threading real mounts through later means
+    // handing this table to the session/worker instead of building it here.
+    let mounts = MountTable::with_local_backend();
+    let backend = mounts.backend_for(target).ok()?;
+    let entry = backend.metadata(target).await.ok()?;
+    if matches!(entry.kind, EntryKind::Dir) {
+        let children = backend.read_dir(target).await.ok()?;
+        let mut size = 0u64;
+        for child in &children {
+            size = size.saturating_add(child.size);
+        }
+        let preview = Preview {
+            kind: PreviewKind::Folder {
+                count: children.len(),
+                size,
+            },
+            label: name.to_owned(),
+            mime: String::from("inode/directory"),
+        };
+        return Some((
+            preview_kind_label(&preview.kind).to_string(),
+            preview.summary(),
+        ));
+    }
+    let limit = if is_archive_name(name) {
+        PREVIEW_ARCHIVE_LIMIT
+    } else {
+        PREVIEW_TEXT_LIMIT
+    };
+    let mut reader = backend.open_read(target).await.ok()?;
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0u8; 8192];
+        let read = reader.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() >= limit {
+            bytes.truncate(limit);
+            break;
+        }
+    }
+    let preview = preview_for_bytes(name, &bytes);
+    Some((
         preview_kind_label(&preview.kind).to_string(),
         preview.summary(),
-    )
+    ))
 }
 
 fn preview_kind_label(kind: &PreviewKind) -> &'static str {

@@ -12,14 +12,14 @@
 mod support;
 
 use crossterm::event::KeyCode;
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{backend::TestBackend, Terminal};
 use sovera_tui::{
-    AppState, DialogKind, ExtAction, ExtStatus, KEYMAP_PRESETS, Keymap, TuiApp, TuiOutcome,
-    render_state,
+    render_state, AppState, DialogKind, ExtAction, ExtStatus, Keymap, TuiApp, TuiOutcome,
+    KEYMAP_PRESETS,
 };
 use sovera_vfs::{Entry, EntryKind, VfsPath};
 
-use support::{FixtureDir, flatten, press};
+use support::{flatten, press, FixtureDir};
 
 fn seeded_entry(name: &str, kind: EntryKind) -> Entry {
     Entry {
@@ -440,6 +440,76 @@ fn non_utf8_entries_are_omitted_not_mangled() {
         names.iter().all(|name| !name.contains('\u{fffd}')),
         "lossy-mangled names must never become entry identities: {names:?}"
     );
+}
+
+#[test]
+fn mounted_app_lists_navigates_and_returns_through_the_table() {
+    let directory = FixtureDir::new();
+    directory.write("top.txt", "top");
+    std::fs::create_dir(directory.path().join("sub")).unwrap();
+    std::fs::write(directory.path().join("sub/inner.txt"), "inner").unwrap();
+    let root = directory.vfs_root();
+
+    // Mounts injected: listings (initial, enter, parent) resolve through
+    // the table instead of the local-only default session.
+    let mounts = sovera_tui::MountTable::with_local_backend();
+    let mut app = TuiApp::with_mounts(root.clone(), mounts).unwrap();
+    assert!(
+        app.mounts().is_some(),
+        "the injected table must be retained"
+    );
+    let names: Vec<String> = app
+        .state()
+        .active_pane()
+        .entries()
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "top.txt") && names.iter().any(|name| name == "sub"),
+        "initial mounted listing must show both entries, got {names:?}"
+    );
+
+    // Directories sort first: Enter descends into sub/ through the table.
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(
+        app.state().active_pane().root.as_str().ends_with("sub"),
+        "Enter must descend into sub/, root is {}",
+        app.state().active_pane().root
+    );
+    assert!(
+        app.state()
+            .active_pane()
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "inner.txt"),
+        "the mounted subdirectory listing must show inner.txt"
+    );
+
+    // Parent returns to the fixture root (scheme preserved by the join).
+    app.handle_key(press(KeyCode::Char('h'))).unwrap();
+    assert_eq!(
+        app.state().active_pane().root.as_str(),
+        root.as_str(),
+        "parent of a mounted subdirectory must be the mounted root"
+    );
+}
+
+#[test]
+fn picker_with_mounts_lists_through_the_table() {
+    let (directory, root) = fixture_root();
+    let mounts = sovera_tui::MountTable::with_local_backend();
+    let mut app = TuiApp::picker_with_mounts(root, mounts).unwrap();
+    assert!(app.state().is_picker());
+    assert!(
+        !app.state().active_pane().entries().is_empty(),
+        "the mounted picker must list the fixture entries"
+    );
+    assert!(matches!(
+        app.handle_key(press(KeyCode::Esc)).unwrap(),
+        TuiOutcome::Cancelled
+    ));
+    drop(directory);
 }
 
 fn fake_extensions() -> Vec<ExtStatus> {

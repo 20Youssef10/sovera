@@ -324,10 +324,12 @@ impl PaneState {
 }
 
 /// Joins a final component onto a pane root, mirroring
-/// `crate::engine::join_path` so mark identities and operation paths agree
-/// byte for byte.
+/// `crate::engine::join_path` (scheme-aware typed join with the local
+/// path join as fallback) so mark identities and operation paths agree
+/// byte for byte, including on mounted archive/SAF roots.
 fn entry_path(root: &VfsPath, name: &str) -> VfsPath {
-    VfsPath::local(std::path::Path::new(root.as_str()).join(name))
+    root.join(name)
+        .unwrap_or_else(|_| VfsPath::local(std::path::Path::new(root.as_str()).join(name)))
 }
 
 /// Sort directories first, then by case-insensitive name and raw name.
