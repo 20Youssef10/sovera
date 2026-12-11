@@ -554,4 +554,17 @@ implemented and green on CI")
   arity E0593 :374, Result-as-error E0277 :375) — static-only edits
   never compiled. Resolver dispatched (helper returns StoreError).
   Note: intermediate run 48757553046 was superseded/cancelled.
+- 2026-12-11: **ENGAGEMENT COMPLETE.** CI run 48771378832 on
+  `3e1d9ab`: **all 23 jobs SUCCESS** with every audit wave, gate
+  fix, and residual fix in tree. Totals since audit base `6cf8f14`:
+  67 commits, 123 files changed (+22,479/−2,452 incl. audit record).
+  Gates: QA PASS-WITH-ISSUES (10-qa-gate.md), Security
+  PASS-WITH-ISSUES (11-security-gate.md), 0 Critical/High residuals
+  in either. Accepted residuals (documented in-code/reports):
+  SG-M4 registry-key custody in CI (owner decision pending), SG-M1
+  symlink TOCTOU (needs fd-based checked opens), SG-M2 DNS-rebinding
+  window (needs dial pinning), streaming repack deferred (capped),
+  single-sample timing gates, TUI archive-at-launch unmounted,
+  palette-command execution dispatch unwired in panels (CLI
+  `ext invoke` shipped), TalkBack/device evidence OPEN (M6-A11Y-01).
 - (fix log entries appended below as waves land)
