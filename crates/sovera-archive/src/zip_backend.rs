@@ -89,7 +89,7 @@ fn civil_from_unix(unix_seconds: i64) -> Option<(i32, u8, u8, u8, u8, u8)> {
 /// Zip DOS timestamp for `unix_seconds`, when in range.
 fn zip_date_time(unix_seconds: i64) -> Option<zip::DateTime> {
     let (year, month, day, hour, minute, second) = civil_from_unix(unix_seconds)?;
-    zip::DateTime::from_date_and_time(year, month, day, hour, minute, second).ok()
+    zip::DateTime::from_date_and_time(year as u16, month, day, hour, minute, second).ok()
 }
 
 /// Full Unix mode (with file-type bits) for a regular-file entry whose

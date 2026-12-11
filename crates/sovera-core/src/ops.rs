@@ -1101,9 +1101,10 @@ mod tests {
         use sovera_testkit::MemoryVfs;
         use sovera_vfs::VfsBackend as _;
 
-        let vfs = Arc::new(MemoryVfs::new());
+        let mut vfs = MemoryVfs::new();
         vfs.insert_dir("/out");
         vfs.insert_file("/a.txt", b"hello");
+        let vfs = Arc::new(vfs);
 
         // Mount-table engine: operands resolve through the table.
         let mounts = crate::MountTable::with_default_backend(

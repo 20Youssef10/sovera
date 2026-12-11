@@ -2013,7 +2013,7 @@ mod command_tests {
             format!("{}\n", render_checksum_line(&wrong)),
         )
         .expect("write checksum file");
-        let error = run_hash(&[file.clone()], "sha256", Some(&checksum_file), true)
+        let error = run_hash(std::slice::from_ref(&file), "sha256", Some(&checksum_file), true)
             .await
             .expect_err("mismatched hash must fail");
         assert_eq!(error.exit_code(), 3);
@@ -2085,11 +2085,11 @@ mod command_tests {
             panic!("expected partial output, got {error:?}");
         };
         // JSONL stays valid line by line, with the good root's match.
-        let names: Vec<&str> = output
+        let names: Vec<String> = output
             .lines()
             .map(|line| {
                 let record: serde_json::Value = serde_json::from_str(line).expect("valid JSONL");
-                record["name"].as_str().expect("name")
+                record["name"].as_str().expect("name").to_owned()
             })
             .collect();
         assert_eq!(names, ["alpha.rs"]);

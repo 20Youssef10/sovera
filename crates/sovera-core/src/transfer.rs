@@ -600,10 +600,11 @@ mod tests {
     async fn mounted_manager_copies_within_memory_backend() {
         use sovera_testkit::MemoryVfs;
 
-        let vfs = Arc::new(MemoryVfs::new());
+        let mut vfs = MemoryVfs::new();
         vfs.insert_dir("/out");
         vfs.insert_file("/a.txt", b"hello");
         vfs.insert_file("/b.txt", b"world!");
+        let vfs = Arc::new(vfs);
         let mounts = crate::MountTable::with_default_backend(
             Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>
         );
