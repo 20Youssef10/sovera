@@ -178,7 +178,12 @@ fn backend_entry_converts_to_the_view_mirror() {
     assert_eq!(view.size, Some(42));
     assert_eq!(view.backend_scheme, "local");
 
-    let bare = TrashEntry { deleted_at: None, size: None, original_path: None, ..entry };
+    let bare = TrashEntry {
+        deleted_at: None,
+        size: None,
+        original_path: None,
+        ..entry
+    };
     let bare_view = TrashEntryView::from(&bare);
     assert_eq!(bare_view.deleted_at, None, "unknown stays unknown");
     assert_eq!(bare_view.size, None, "unknown is never zero");

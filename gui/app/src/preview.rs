@@ -344,7 +344,10 @@ pub fn trash_listing() -> Result<(Vec<TrashEntryView>, TrashCaps), String> {
 /// failed operation still refreshes the mirror from backend truth.
 pub fn trash_op_and_list(
     command: &TrashCommand,
-) -> (Result<(), String>, Result<(Vec<TrashEntryView>, TrashCaps), String>) {
+) -> (
+    Result<(), String>,
+    Result<(Vec<TrashEntryView>, TrashCaps), String>,
+) {
     let result = trash_op(command);
     (result, trash_listing())
 }

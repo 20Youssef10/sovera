@@ -416,9 +416,7 @@ fn trash_rows_model(app: &GuiApp) -> ModelRc<TrashRow> {
             .map(|(index, entry)| TrashRow {
                 id: SharedString::from(entry.id.as_str()),
                 name: SharedString::from(entry.name.as_str()),
-                original_path: SharedString::from(
-                    entry.original_path.as_deref().unwrap_or("—"),
-                ),
+                original_path: SharedString::from(entry.original_path.as_deref().unwrap_or("—")),
                 deleted: SharedString::from(preview::format_modified(entry.deleted_at).as_str()),
                 size: SharedString::from(
                     entry

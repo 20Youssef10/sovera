@@ -179,9 +179,9 @@ impl Op {
 /// Every operand path of `op`, for mount-table resolution checks.
 fn op_paths(op: &Op) -> Vec<&VfsPath> {
     match op {
-        Op::CreateDir { path, .. }
-        | Op::Remove { path, .. }
-        | Op::RestoreTrash { path } => vec![path],
+        Op::CreateDir { path, .. } | Op::Remove { path, .. } | Op::RestoreTrash { path } => {
+            vec![path]
+        }
         Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => vec![src, dst],
         Op::Rename { from, to } => vec![from, to],
     }
@@ -190,9 +190,9 @@ fn op_paths(op: &Op) -> Vec<&VfsPath> {
 /// Returns the first path in `op` that the local-only engine cannot address.
 fn non_local_path(op: &Op) -> Option<&VfsPath> {
     match op {
-        Op::CreateDir { path, .. }
-        | Op::Remove { path, .. }
-        | Op::RestoreTrash { path } => is_non_local_path(path).then_some(path),
+        Op::CreateDir { path, .. } | Op::Remove { path, .. } | Op::RestoreTrash { path } => {
+            is_non_local_path(path).then_some(path)
+        }
         Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => {
             if is_non_local_path(src) {
                 Some(src)
@@ -734,8 +734,7 @@ impl OpsEngine {
                     Ok(entries) => entries,
                     Err(error) => return ApplyOutcome::fail(op, error),
                 };
-                let Some(entry) = most_recent_trash_entry(&entries, path, &HashSet::new())
-                else {
+                let Some(entry) = most_recent_trash_entry(&entries, path, &HashSet::new()) else {
                     return ApplyOutcome::fail(
                         op,
                         VfsError::NotFound(format!(
@@ -908,9 +907,7 @@ fn most_recent_trash_entry<'a>(
 ) -> Option<&'a TrashEntry> {
     entries
         .iter()
-        .filter(|entry| {
-            entry.original_path.as_ref() == Some(path) && !exclude.contains(&entry.id)
-        })
+        .filter(|entry| entry.original_path.as_ref() == Some(path) && !exclude.contains(&entry.id))
         .max_by_key(|entry| entry.deleted_at.unwrap_or(i64::MIN))
 }
 
@@ -1116,10 +1113,7 @@ mod tests {
             // Pure inverse stays `None`: the conditional `RestoreTrash`
             // inverse is recorded by the engine at execute time, not
             // derivable here (see the module docs).
-            (
-                Op::RestoreTrash { path: path("a") },
-                None,
-            ),
+            (Op::RestoreTrash { path: path("a") }, None),
         ];
 
         for (op, expected) in cases {

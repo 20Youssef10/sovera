@@ -337,10 +337,7 @@ pub fn merge_android_volumes(roots: Vec<RootEntry>, snapshot_json: &str) -> Vec<
         .iter()
         .find(|volume| {
             volume.uuid.as_deref() == Some(ANDROID_PRIMARY_VOLUME_UUID)
-                && volume
-                    .path
-                    .as_deref()
-                    .is_some_and(|path| !path.is_empty())
+                && volume.path.as_deref().is_some_and(|path| !path.is_empty())
                 && (volume.state.is_empty()
                     || matches!(volume.state.as_str(), "mounted" | "mounted_ro"))
         })
@@ -377,8 +374,7 @@ fn android_volume_entries_from_snapshot(snapshot: &[AndroidVolumeSnapshotEntry])
         let Some(path) = volume.path.as_deref().filter(|path| !path.is_empty()) else {
             continue;
         };
-        if !volume.state.is_empty() && !matches!(volume.state.as_str(), "mounted" | "mounted_ro")
-        {
+        if !volume.state.is_empty() && !matches!(volume.state.as_str(), "mounted" | "mounted_ro") {
             continue;
         }
         if !seen.insert(path.to_owned()) {
@@ -760,15 +756,13 @@ pub enum RootRoute {
 /// reserved for Library collections, which are not roots.
 pub fn route_for_entry(entry: &RootEntry) -> RootRoute {
     match entry.id {
-        RootId::Trash | RootId::Network => RootRoute::Denied(
-            "handled by catalogue, not a directory route".to_owned(),
-        ),
+        RootId::Trash | RootId::Network => {
+            RootRoute::Denied("handled by catalogue, not a directory route".to_owned())
+        }
         RootId::AndroidAppStorage => RootRoute::OwnAppDirect,
         RootId::AndroidPrimary | RootId::AndroidData | RootId::AndroidObb => {
             match entry.availability {
-                RootAvailability::NeedsGrant => {
-                    RootRoute::SafTree(entry.id.as_storage_key())
-                }
+                RootAvailability::NeedsGrant => RootRoute::SafTree(entry.id.as_storage_key()),
                 RootAvailability::Ready | RootAvailability::ReadOnly => match &entry.path {
                     Some(path) => RootRoute::VolumeDirect(path.clone()),
                     None => RootRoute::SafTree(entry.id.as_storage_key()),
@@ -786,9 +780,9 @@ pub fn route_for_entry(entry: &RootEntry) -> RootRoute {
                 Some(path) => RootRoute::VolumeDirect(path.clone()),
                 None => RootRoute::Denied("no path for this root".to_owned()),
             },
-            RootAvailability::Missing
-            | RootAvailability::Revoked
-            | RootAvailability::Unmounted => RootRoute::Denied(denied_reason(entry.availability)),
+            RootAvailability::Missing | RootAvailability::Revoked | RootAvailability::Unmounted => {
+                RootRoute::Denied(denied_reason(entry.availability))
+            }
         },
     }
 }
@@ -1131,8 +1125,8 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootAvailability, RootEntry, RootId, RootRoute, android_volume_entries,
-        annotate_bookmarks, discover_roots, merge_android_volumes, parse_mounts, route_for_entry,
+        RootAvailability, RootEntry, RootId, RootRoute, android_volume_entries, annotate_bookmarks,
+        discover_roots, merge_android_volumes, parse_mounts, route_for_entry,
     };
     use crate::store::Bookmark;
 
@@ -1308,9 +1302,11 @@ garbage-line
 
         let labels: Vec<&str> = roots.iter().map(|entry| entry.label.as_str()).collect();
         assert_eq!(labels, vec!["/", "My USB", "back\\slash", "incomplete\\04"]);
-        assert!(roots
-            .iter()
-            .all(|entry| entry.availability == RootAvailability::Ready));
+        assert!(
+            roots
+                .iter()
+                .all(|entry| entry.availability == RootAvailability::Ready)
+        );
     }
 
     #[test]
@@ -1436,9 +1432,11 @@ garbage-line
             assert_eq!(entry.availability, RootAvailability::NeedsGrant);
         }
 
-        assert!(roots
-            .iter()
-            .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop));
+        assert!(
+            roots
+                .iter()
+                .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1541,7 +1539,10 @@ garbage-line
         let entries = android_volume_entries(snapshot);
 
         assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0].label, "EEEE-5555", "empty label falls back to uuid");
+        assert_eq!(
+            entries[0].label, "EEEE-5555",
+            "empty label falls back to uuid"
+        );
         assert_eq!(
             entries[1].label, "FFFF-6666",
             "empty label and uuid fall back to the path component"
@@ -1564,12 +1565,16 @@ garbage-line
                 .is_empty()
         );
         assert!(
-            android_volume_entries(r#"[{"uuid":"X","label":"Y","path":"/x","state":"mounted"}] junk"#)
-                .is_empty()
+            android_volume_entries(
+                r#"[{"uuid":"X","label":"Y","path":"/x","state":"mounted"}] junk"#
+            )
+            .is_empty()
         );
         assert!(
-            android_volume_entries(r#"[{"uuid":"X","label":"bad \q escape","path":"/x","state":"mounted"}]"#)
-                .is_empty()
+            android_volume_entries(
+                r#"[{"uuid":"X","label":"bad \q escape","path":"/x","state":"mounted"}]"#
+            )
+            .is_empty()
         );
         assert!(android_volume_entries("[1,2,3]").is_empty());
         assert!(
@@ -1660,9 +1665,11 @@ garbage-line
         // Malformed snapshot: existing Volume entries are dropped
         // (the snapshot is authoritative) and nothing is added.
         let merged = merge_android_volumes(roots.clone(), "not json");
-        assert!(merged
-            .iter()
-            .all(|entry| !matches!(entry.id, RootId::Volume { .. })));
+        assert!(
+            merged
+                .iter()
+                .all(|entry| !matches!(entry.id, RootId::Volume { .. }))
+        );
         assert_eq!(merged.len(), roots.len() - 1);
 
         // A well-formed snapshot replaces the stale volume.
@@ -1851,8 +1858,10 @@ garbage-line
             needs_grant,
             no_path,
         ];
-        assert!(matrix
-            .iter()
-            .all(|entry| route_for_entry(entry) != RootRoute::MediaStoreQuery));
+        assert!(
+            matrix
+                .iter()
+                .all(|entry| route_for_entry(entry) != RootRoute::MediaStoreQuery)
+        );
     }
 }

@@ -363,9 +363,7 @@ fn volumes_snapshot() -> String {
         Ok(snapshot) if !snapshot.is_empty() => snapshot,
         Ok(_) => String::from("[]"),
         Err(_) => {
-            eprintln!(
-                "sovera-gui-android: volumes snapshot unavailable; using empty snapshot"
-            );
+            eprintln!("sovera-gui-android: volumes snapshot unavailable; using empty snapshot");
             String::from("[]")
         }
     }

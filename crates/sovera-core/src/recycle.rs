@@ -118,7 +118,7 @@ pub fn resolve_remove_mode(
 mod tests {
     use sovera_vfs::{RemoveMode, VfsError};
 
-    use super::{resolve_remove_mode, TrashCaps};
+    use super::{TrashCaps, resolve_remove_mode};
 
     #[test]
     fn permanent_requests_are_always_honoured() {
