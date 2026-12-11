@@ -658,18 +658,44 @@ jobs:
             echo "WINGET_PAT absent: winget submission skipped (Release is published; submit manually when a token is configured)." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Download the pinned WingetCreate standalone executable and verify
+      # its SHA-256 before any execution (SG-L7). There is no PyPI
+      # distribution to pin: pypi.org/pypi/wingetcreate/json and the
+      # winget-create simple page both return 404 (re-verified
+      # 2026-12-11), so the former unpinned `pip install wingetcreate`
+      # was neither installable from PyPI nor pinnable. The real upstream
+      # distribution is the standalone exe from microsoft/winget-create
+      # releases: version 1.28.1.0 below, with the asset digest published
+      # by gh api repos/microsoft/winget-create/releases/tags/v1.28.1.0,
+      # re-verified against the downloaded bytes on 2026-12-11. This step
+      # carries no token in its environment. Per the upstream README the
+      # exe requires .NET Runtime 6.0; Microsoft's own Terminal workflow
+      # runs it on windows-latest without installing a runtime.
+      - name: Download and verify pinned WingetCreate exe (no token in env)
+        if: env.HAVE_WINGET_PAT == 'true'
+        shell: pwsh
+        run: |
+          $expected = "63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe" -OutFile "wingetcreate.exe"
+          $actual = (Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "wingetcreate.exe SHA256 mismatch: expected $expected, got $actual; refusing to execute." }
+
       - name: Submit to winget-pkgs (post-publish, gated on WINGET_PAT)
         if: env.HAVE_WINGET_PAT == 'true'
         shell: pwsh
         env:
-          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+          # Upstream's recommended CI token variable (winget-create
+          # doc/token.md); the secret itself is unchanged and its value
+          # is never printed.
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
         run: |
-          pip install wingetcreate
-          $hash = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
           $v = "${{ inputs.version }}"
           if ($v -match '^(\d+)\.(\d+)\.(\d+)') { $numeric = "$($Matches[1]).$($Matches[2]).$($Matches[3])" } else { $numeric = "0.1.0" }
           $url = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
-          wingetcreate update SOVERA.Sovera --version $numeric --url $url --sha256 $hash --submit
+          # The exe downloads the installer from --urls and derives its
+          # hash itself (upstream doc/update.md); no --sha256 argument
+          # exists or is needed.
+          & .\wingetcreate.exe update SOVERA.Sovera --submit --urls $url --version $numeric
 
   # Debian + RPM packages from the Linux desktop archive (ADR-0018 D1D).
   # amd64 only: desktop-archives currently builds x86_64 targets only.

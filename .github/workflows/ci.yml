@@ -281,7 +281,13 @@ jobs:
       - name: Renderer dry-runs + YAML lint
         shell: bash
         run: |
-          python3 -m pip install --quiet pyyaml
+          # Version-pinned (SG-L7): PyYAML 6.0.4, the current release on PyPI
+          # when pinned on 2026-12-11 (pypi.org/pypi/pyyaml/json). Hash
+          # pinning is omitted here: 75 files are published for 6.0.4
+          # (per-platform/Python wheels plus the sdist) and pip selects
+          # among them per runner, so --require-hashes would need every
+          # file hash inlined in this step.
+          python3 -m pip install --quiet "pyyaml==6.0.4"
           python3 -c "import yaml; [yaml.safe_load(open(p)) for p in ['packaging/flatpak/sovera.yml','packaging/android/izzyonandroid.yml','.github/workflows/release.yml']]"
           Z=$(printf '0%.0s' {1..64})
           python3 packaging/homebrew/render.py --version 0.1.0 --formula-url https://example.invalid/s.tar.gz --formula-sha256 "$Z" --out /tmp/hb
@@ -682,6 +688,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/javy-bin"
           curl -fsSL -o "$RUNNER_TEMP/javy.gz" "https://github.com/bytecodealliance/javy/releases/download/v9.1.0/javy-x86_64-linux-v9.1.0.gz"
+          # Checksum-pinned (SG-L7): SHA-256 from the GitHub API asset
+          # digest for v9.1.0 (gh api
+          # repos/bytecodealliance/javy/releases/tags/v9.1.0), re-verified
+          # against the downloaded asset bytes and its published .sha256
+          # sidecar on 2026-12-11. Fail closed on mismatch, before the
+          # downloaded binary is unpacked or executed.
+          expected_sha256="a68b122d48eb3dfc1b801d4e14c39271fde3638243d3272d206e376ac9189e39"
+          printf '%s  %s\n' "$expected_sha256" "$RUNNER_TEMP/javy.gz" | sha256sum --check --status
           gunzip -c "$RUNNER_TEMP/javy.gz" > "$RUNNER_TEMP/javy-bin/javy"
           chmod +x "$RUNNER_TEMP/javy-bin/javy"
           echo "$RUNNER_TEMP/javy-bin" >> "$GITHUB_PATH"
