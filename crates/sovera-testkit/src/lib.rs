@@ -169,7 +169,7 @@ pub mod saf_fixture {
         }
 
         async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
-            self.inner.create_dir(path, recursive).await
+            VfsBackend::create_dir(&self.inner, path, recursive).await
         }
 
         async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
@@ -371,6 +371,7 @@ pub mod saf_fixture {
             let mut state = self.state.lock().expect("state lock");
             state.next_id += 1;
             state.next_modified += 1;
+            let modified = FAKE_EPOCH + state.next_modified;
             // Child URIs stay under their parent so the fake models real SAF
             // subtree scoping (authority + document-id prefix).
             let uri = format!("{parent}/doc/{}", state.next_id);
@@ -380,7 +381,7 @@ pub mod saf_fixture {
                     name: name.to_owned(),
                     kind,
                     size: content.len() as u64,
-                    modified: Some(FAKE_EPOCH + state.next_modified),
+                    modified: Some(modified),
                     writable,
                     deletable,
                     content: content.to_vec(),

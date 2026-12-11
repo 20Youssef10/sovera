@@ -487,13 +487,10 @@ impl SafBackend {
         // WS2 M-12: providers may auto-rename on collision (`name (1)`), so
         // refuse an occupied name up front and verify afterwards that what
         // landed is really at the requested name.
-        match self.find_child(&parent, &name).await? {
-            Some(_) => {
-                return Err(VfsError::Io(format!(
-                    "{path}: a document named '{name}' already exists"
-                )));
-            }
-            None => {}
+        if self.find_child(&parent, &name).await?.is_some() {
+            return Err(VfsError::Io(format!(
+                "{path}: a document named '{name}' already exists"
+            )));
         }
         let created = self
             .call("create", {
