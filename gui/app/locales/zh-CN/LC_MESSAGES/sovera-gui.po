@@ -266,3 +266,60 @@ msgstr "回收站"
 
 msgid "Open {}"
 msgstr "打开{}"
+
+msgid "Recycle Bin view"
+msgstr "回收站视图"
+
+msgid "Loading Recycle Bin…"
+msgstr "正在加载回收站…"
+
+msgid "Recycle Bin is empty"
+msgstr "回收站为空"
+
+msgid "The recycle bin is not available on this platform"
+msgstr "回收站在此平台上不可用"
+
+msgid "Cannot list the Recycle Bin"
+msgstr "无法列出回收站"
+
+msgid "Original path"
+msgstr "原始路径"
+
+msgid "Deleted"
+msgstr "删除时间"
+
+msgid "Restore"
+msgstr "还原"
+
+msgid "Restore {}"
+msgstr "还原 {}"
+
+msgid "Discard"
+msgstr "丢弃"
+
+msgid "Discard {}"
+msgstr "永久删除 {}"
+
+msgid "Empty trash"
+msgstr "清空回收站"
+
+msgid "Permanently delete {}?"
+msgstr "永久删除 {}？"
+
+msgid "Empty the Recycle Bin?"
+msgstr "清空回收站？"
+
+msgid "This cannot be undone."
+msgstr "此操作无法撤销。"
+
+msgid "Every item in the Recycle Bin will be permanently deleted."
+msgstr "回收站中的所有项目都将被永久删除。"
+
+msgid "Delete permanently"
+msgstr "永久删除"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Deleted item {}"
+msgstr "已删除项目 {}"

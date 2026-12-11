@@ -34,6 +34,18 @@ export struct RootRow {
     selected: bool,
 }
 
+// One recycle-bin entry projected for the trash view: the opaque backend
+// id rides along for the host, the rest are display strings (already
+// humanised host-side; unknown values arrive as "—", never a zero).
+export struct TrashRow {
+    id: string,
+    name: string,
+    original-path: string,
+    deleted: string,
+    size: string,
+    selected: bool,
+}
+
 // Value-free mirror of one extension (ADR-0017 D5): ids and display strings
 // only — capability scopes never reach the UI, just their count.
 export struct ExtensionRow {
@@ -863,6 +875,361 @@ component HomeView inherits Rectangle {
     }
 }
 
+// One deleted item in the Recycle Bin view. The row itself selects;
+// Restore and Discard are explicit buttons (discard only arms the
+// confirmation dialog host-side). Button rectangles render only when
+// the backend caps allow them, so an unsupported operation is absent
+// from the tree rather than present-but-dead.
+component TrashRowView inherits Rectangle {
+    in property <TrashRow> item;
+    in property <bool> can-restore;
+    in property <bool> can-discard;
+    callback clicked();
+    callback restore();
+    callback discard();
+
+    height: max(SoveraTheme.row-height, 40px);
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: @tr("Deleted item {}", root.item.name);
+
+    // Declared first so the layout (and its buttons) sit above it: a
+    // click on a button never also selects through the row.
+    row-area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        Text {
+            text: root.item.name;
+            width: 30%;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.original-path;
+            width: 28%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.deleted;
+            width: 18%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.size;
+            width: 10%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.can-restore : Rectangle {
+            width: 92px;
+            height: 30px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-input;
+            background: area-restore.has-hover ? SoveraTheme.bg-selected : transparent;
+            accessible-role: AccessibleRole.button;
+            accessible-label: @tr("Restore {}", root.item.name);
+            Text {
+                text: @tr("Restore");
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: parent.width - 12px;
+                overflow: elide;
+            }
+            area-restore := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.restore(); }
+            }
+        }
+        if root.can-discard : Rectangle {
+            width: 92px;
+            height: 30px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-input;
+            background: area-discard.has-hover ? SoveraTheme.bg-selected : transparent;
+            accessible-role: AccessibleRole.button;
+            accessible-label: @tr("Discard {}", root.item.name);
+            Text {
+                text: @tr("Discard");
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: parent.width - 12px;
+                overflow: elide;
+            }
+            area-discard := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.discard(); }
+            }
+        }
+    }
+}
+
+// The Recycle Bin view (Explorer slice 2): a backend listing, not a
+// directory. Its four states stay distinct — loading, listing error
+// (the status line carries the detail sentence too), unsupported
+// platform, and genuinely empty — so none masquerades as another.
+component TrashView inherits Rectangle {
+    in property <[TrashRow]> rows;
+    in property <bool> loading;
+    in property <bool> supported;
+    in property <bool> can-restore;
+    in property <bool> can-discard;
+    in property <bool> can-empty;
+    in property <string> list-error;
+    in property <bool> mirrored: false;
+    callback row-clicked(int);
+    callback restore-clicked(int);
+    callback discard-clicked(int);
+    callback empty-clicked();
+    callback back-clicked();
+
+    background: SoveraTheme.bg-pane;
+    accessible-role: AccessibleRole.list;
+    accessible-label: @tr("Recycle Bin view");
+
+    VerticalLayout {
+        spacing: 6px;
+        padding: 12px;
+
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Text {
+                text: @tr("Recycle Bin");
+                color: SoveraTheme.fg-primary;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-alignment: root.mirrored ? right : left;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.can-empty && root.rows.length > 0 : Rectangle {
+                width: 132px;
+                height: 32px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: area-empty.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Empty trash");
+                Text {
+                    text: @tr("Empty trash");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-empty := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.empty-clicked(); }
+                }
+            }
+            Rectangle {
+                width: 88px;
+                height: 32px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: area-back.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Back");
+                Text {
+                    text: @tr("Back");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-back := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.back-clicked(); }
+                }
+            }
+        }
+
+        if root.loading : Text {
+            text: @tr("Loading Recycle Bin…");
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error != "" : Text {
+            text: @tr("Cannot list the Recycle Bin");
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error != "" : Text {
+            text: root.list-error;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error == "" && !root.supported : Text {
+            text: @tr("The recycle bin is not available on this platform");
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error == "" && root.supported && root.rows.length == 0 : Text {
+            text: @tr("Recycle Bin is empty");
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+
+        if root.rows.length > 0 : HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            padding-left: 8px;
+            padding-right: 8px;
+            Text { text: @tr("Name"); width: 30%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: @tr("Original path"); width: 28%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: @tr("Deleted"); width: 18%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: @tr("Size"); width: 10%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+        }
+
+        ListView {
+            for entry[i] in root.rows : TrashRowView {
+                item: entry;
+                can-restore: root.can-restore;
+                can-discard: root.can-discard;
+                clicked => { root.row-clicked(i); }
+                restore => { root.restore-clicked(i); }
+                discard => { root.discard-clicked(i); }
+            }
+        }
+    }
+}
+
+// Confirmation for the two destructive bin actions, following the
+// help/palette overlay pattern: instantiated only while armed, with
+// Cancel as the safe default and an explicit permanent-action button.
+component TrashConfirmDialog inherits Rectangle {
+    // 1 = discard the named entry, 2 = empty the whole bin.
+    in property <int> kind;
+    in property <string> item-name;
+    callback confirm();
+    callback cancel();
+
+    background: #0b1326;
+    opacity: 0.96;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.kind == 1 ? @tr("Permanently delete {}?", root.item-name) : @tr("Empty the Recycle Bin?");
+
+    VerticalLayout {
+        spacing: 12px;
+        padding: 24px;
+        Text {
+            text: root.kind == 1 ? @tr("Permanently delete {}?", root.item-name) : @tr("Empty the Recycle Bin?");
+            color: #dae2fd;
+            font-size: 20px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: root.kind == 1 ? @tr("This cannot be undone.") : @tr("Every item in the Recycle Bin will be permanently deleted.");
+            color: #dae2fd;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 96px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-cancel.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Cancel");
+                Text {
+                    text: @tr("Cancel");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-cancel := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.cancel(); }
+                }
+            }
+            Rectangle {
+                width: 176px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-confirm.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: root.kind == 1 ? @tr("Delete permanently") : @tr("Empty trash");
+                Text {
+                    text: root.kind == 1 ? @tr("Delete permanently") : @tr("Empty trash");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-confirm := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
+
 component WorkArea inherits Rectangle {
     in property <[FileRow]> rows;
     in property <[string]> tabs;
@@ -876,11 +1243,44 @@ component WorkArea inherits Rectangle {
     in property <[RootRow]> home-primary-folders: [];
     in property <[RootRow]> home-network: [];
     in property <[RootRow]> home-trash: [];
+    in property <bool> trash-open: false;
+    in property <[TrashRow]> trash-rows: [];
+    in property <bool> trash-loading: false;
+    in property <bool> trash-supported: false;
+    in property <bool> trash-can-restore: false;
+    in property <bool> trash-can-discard: false;
+    in property <bool> trash-can-empty: false;
+    in property <string> trash-list-error: "";
     callback row-clicked(int);
     callback tab-clicked(int);
     callback open-root(string);
+    callback trash-row-clicked(int);
+    callback trash-restore-clicked(int);
+    callback trash-discard-clicked(int);
+    callback trash-empty-clicked();
+    callback trash-back-clicked();
 
-    if root.pro && !root.rtl : HorizontalLayout {
+    // The Recycle Bin replaces the whole work area (both Pro panes
+    // included) while it shows; Back returns through the sentinel stack.
+    if root.trash-open : TrashView {
+        width: 100%;
+        height: 100%;
+        mirrored: root.rtl;
+        rows: root.trash-rows;
+        loading: root.trash-loading;
+        supported: root.trash-supported;
+        can-restore: root.trash-can-restore;
+        can-discard: root.trash-can-discard;
+        can-empty: root.trash-can-empty;
+        list-error: root.trash-list-error;
+        row-clicked(index) => { root.trash-row-clicked(index); }
+        restore-clicked(index) => { root.trash-restore-clicked(index); }
+        discard-clicked(index) => { root.trash-discard-clicked(index); }
+        empty-clicked => { root.trash-empty-clicked(); }
+        back-clicked => { root.trash-back-clicked(); }
+    }
+
+    if root.pro && !root.rtl && !root.trash-open : HorizontalLayout {
         width: 100%;
         height: 100%;
         spacing: 1px;
@@ -906,7 +1306,7 @@ component WorkArea inherits Rectangle {
         }
     }
 
-    if root.pro && root.rtl : HorizontalLayout {
+    if root.pro && root.rtl && !root.trash-open : HorizontalLayout {
         width: 100%;
         height: 100%;
         spacing: 1px;
@@ -936,7 +1336,7 @@ component WorkArea inherits Rectangle {
 
     // Home replaces the single pane only; the Pro dual-pane branches
     // above keep their file panes (Home in Pro is a later slice).
-    if !root.pro && root.home-open : HomeView {
+    if !root.pro && root.home-open && !root.trash-open : HomeView {
         width: 100%;
         height: 100%;
         quick-access: root.home-quick-access;
@@ -947,7 +1347,7 @@ component WorkArea inherits Rectangle {
         open-root(key) => { root.open-root(key); }
     }
 
-    if !root.pro && !root.home-open : FilePane {
+    if !root.pro && !root.home-open && !root.trash-open : FilePane {
         width: 100%;
         height: 100%;
         mirrored: root.rtl;
@@ -1263,6 +1663,18 @@ export component AppWindow inherits Window {
     in property <[RootRow]> home-trash: [];
     in property <[RootRow]> sidebar-bookmarked: [];
     in property <[RootRow]> sidebar-partitions: [];
+    // Recycle Bin view state (Explorer slice 2), projected by the host
+    // from the trash mirror on every refresh.
+    in property <bool> trash-open: false;
+    in property <[TrashRow]> trash-rows: [];
+    in property <bool> trash-loading: false;
+    in property <bool> trash-supported: false;
+    in property <bool> trash-can-restore: false;
+    in property <bool> trash-can-discard: false;
+    in property <bool> trash-can-empty: false;
+    in property <string> trash-list-error: "";
+    in property <int> trash-confirm-kind: 0;
+    in property <string> trash-confirm-name: "";
 
     callback request-action(string);
     callback request-open(string);
@@ -1287,6 +1699,11 @@ export component AppWindow inherits Window {
             else if (event.text == "k") { root.request-action("up-row"); accept }
             else if (event.text == "l") { root.request-action("open"); accept }
             else if (event.text == Key.Return) { root.request-action("open"); accept }
+            // Recycle Bin keys (guarded to the bin view): Space restores
+            // the highlighted entry like Enter, Delete arms the discard
+            // confirmation for it.
+            else if (root.trash-open && event.text == " ") { root.request-action("trash-restore-selected"); accept }
+            else if (root.trash-open && event.text == Key.Delete) { root.request-action("trash-discard-selected"); accept }
             else { reject }
         }
     }
@@ -1333,9 +1750,22 @@ export component AppWindow inherits Window {
                 home-primary-folders: root.home-primary-folders;
                 home-network: root.home-network;
                 home-trash: root.home-trash;
+                trash-open: root.trash-open;
+                trash-rows: root.trash-rows;
+                trash-loading: root.trash-loading;
+                trash-supported: root.trash-supported;
+                trash-can-restore: root.trash-can-restore;
+                trash-can-discard: root.trash-can-discard;
+                trash-can-empty: root.trash-can-empty;
+                trash-list-error: root.trash-list-error;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
                 open-root(key) => { root.request-open-root(key); }
+                trash-row-clicked(index) => { root.request-select(index); }
+                trash-restore-clicked(index) => { root.request-action("trash-restore:" + index); }
+                trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }
+                trash-empty-clicked => { root.request-action("trash-empty"); }
+                trash-back-clicked => { root.request-action("back"); }
             }
             if root.width >= 1024px : PreviewPane {
                 preview-name: root.preview-name;
@@ -1365,9 +1795,22 @@ export component AppWindow inherits Window {
                 home-primary-folders: root.home-primary-folders;
                 home-network: root.home-network;
                 home-trash: root.home-trash;
+                trash-open: root.trash-open;
+                trash-rows: root.trash-rows;
+                trash-loading: root.trash-loading;
+                trash-supported: root.trash-supported;
+                trash-can-restore: root.trash-can-restore;
+                trash-can-discard: root.trash-can-discard;
+                trash-can-empty: root.trash-can-empty;
+                trash-list-error: root.trash-list-error;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
                 open-root(key) => { root.request-open-root(key); }
+                trash-row-clicked(index) => { root.request-select(index); }
+                trash-restore-clicked(index) => { root.request-action("trash-restore:" + index); }
+                trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }
+                trash-empty-clicked => { root.request-action("trash-empty"); }
+                trash-back-clicked => { root.request-action("back"); }
             }
             if root.width >= 600px : Sidebar {
                 mirrored: true;
@@ -1414,6 +1857,13 @@ export component AppWindow inherits Window {
             height: 100%;
             clicked => { root.request-action("help"); }
         }
+    }
+
+    if root.trash-confirm-kind != 0 : TrashConfirmDialog {
+        kind: root.trash-confirm-kind;
+        item-name: root.trash-confirm-name;
+        confirm => { root.request-action("trash-confirm"); }
+        cancel => { root.request-action("trash-cancel"); }
     }
 
     if root.extensions-open : ExtensionsPanel {

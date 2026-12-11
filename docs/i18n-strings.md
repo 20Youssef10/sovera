@@ -133,6 +133,45 @@ label values are unchanged.
   - Follow-up: host status sentences stay English-only until the M7
     Rust-face externalisation (ADR-0018 D1C); the Trash/Network
     placeholder sentences are replaced by real surfaces in their slices.
+- **2026-12-12 — break-glass: Explorer slice 2 (GUI Recycle Bin view) —
+  19 new msgids (catalogues 86 → 105), `gui/app/src` 444 → 508, and
+  `crates/sovera-term/src` 1211 → 1212 (parallel core slice).**
+  - File(s): `gui/app/ui/app.slint` (TrashView/TrashRowView/
+    TrashConfirmDialog, WorkArea/AppWindow trash state, bin keys),
+    `gui/app/src/state.rs`, `gui/app/src/lib.rs`, `gui/app/src/preview.rs`
+    (trash mirror, queued commands, confirmation flow, worker listing
+    and operations, status sentences, in-file tests),
+    `gui/app/tests/trash.rs` (not counted: outside `src/`),
+    `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Recycle Bin view`, `Loading Recycle Bin…`,
+    `Recycle Bin is empty`, `The recycle bin is not available on this
+    platform`, `Cannot list the Recycle Bin`, `Original path`,
+    `Deleted`, `Restore`, `Restore {}`, `Discard`, `Discard {}`,
+    `Empty trash`, `Permanently delete {}?`, `Empty the Recycle Bin?`,
+    `This cannot be undone.`, `Every item in the Recycle Bin will be
+    permanently deleted.`, `Delete permanently`, `Cancel`,
+    `Deleted item {}` — en msgid == msgstr; de/fr/es/zh-CN authored for
+    all nineteen. The Slint tree now carries 94 distinct `@tr` msgids
+    against 105 catalogue entries. Rust-face literals added: trash
+    status sentences ("Recycle Bin is not available on this platform",
+    "Cannot restore …", … — the existing host-literal status pattern),
+    dispatch protocol strings, date/size fallbacks and state-machine
+    test fixtures, all counted alike (see counting note above). The
+    `crates/sovera-term/src` +1 is the parallel core recycle slice's
+    `Op::RestoreTrash` describe arm (commit `cd3a518`), recorded here
+    so the freeze gate passes on the combined tree.
+  - Justification: Explorer slice 2 (02 §S2 frontend half + 03 §4.4
+    trash states) replaces the "Recycle Bin is not available yet"
+    placeholder with a real bin view — loading, error, unsupported and
+    empty states, per-entry restore/discard and empty-all behind a
+    confirmation dialog. Its headings, state sentences, button labels
+    and qualified accessible names are new user-visible strings that
+    must be `@tr` msgids in all catalogues. Counted with
+    `check_string_freeze.py --print-counts`; appendix updated to match.
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); remove flows switch to
+    the core remove-mode policy in the parallel core slice.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -233,6 +272,25 @@ label values are unchanged.
 | 84 | `TRASH` | sidebar + Home section heading | 323, 853 |
 | 85 | `Recycle Bin` | sidebar trash NavButton caption | 328 |
 | 86 | `Open {}` | accessible-label concatenation, Home entry rows | 722 |
+| 87 | `Recycle Bin view` | accessible-label, TrashView container (added 2026-12-12 break-glass, Explorer slice 2) | 1020 |
+| 88 | `Loading Recycle Bin…` | trash loading state text | 1090 |
+| 89 | `Recycle Bin is empty` | trash empty state text (03 §4.4 copy) | 1115 |
+| 90 | `The recycle bin is not available on this platform` | trash unsupported state text (caps.list == false) | 1109 |
+| 91 | `Cannot list the Recycle Bin` | trash listing-error heading (status line carries the detail) | 1096 |
+| 92 | `Original path` | trash column header | 1127 |
+| 93 | `Deleted` | trash column header (deletion date) | 1128 |
+| 94 | `Restore` | trash row restore button text | 958 |
+| 95 | `Restore {}` | accessible-label, trash row restore button | 956 |
+| 96 | `Discard` | trash row discard button text | 982 |
+| 97 | `Discard {}` | accessible-label, trash row discard button | 980 |
+| 98 | `Empty trash` | trash header button + empty confirmation button text/label | 1047, 1049, 1212, 1214 |
+| 99 | `Permanently delete {}?` | discard confirmation title + accessible-label | 1158, 1164 |
+| 100 | `Empty the Recycle Bin?` | empty confirmation title + accessible-label | 1158, 1164 |
+| 101 | `This cannot be undone.` | discard confirmation body text | 1171 |
+| 102 | `Every item in the Recycle Bin will be permanently deleted.` | empty confirmation body text | 1171 |
+| 103 | `Delete permanently` | discard confirmation button text/label | 1212, 1214 |
+| 104 | `Cancel` | confirmation dialog cancel button text/label | 1188, 1190 |
+| 105 | `Deleted item {}` | accessible-label, trash row container | 896 |
 
 ## Excluded (not msgids, with reasons)
 
@@ -253,6 +311,6 @@ fails if a count *increases* without a break-glass entry above.
 
 | directory | frozen literal count |
 |---|---|
-| crates/sovera-term/src | 1211 |
+| crates/sovera-term/src | 1212 |
 | crates/sovera-tui/src | 283 |
-| gui/app/src | 444 |
+| gui/app/src | 508 |

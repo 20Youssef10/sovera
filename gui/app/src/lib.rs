@@ -27,7 +27,7 @@ use thiserror::Error;
 
 pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};
 pub use preview::theme_tokens;
-pub use state::{ExtCommand, ExtView, GuiApp};
+pub use state::{ExtCommand, ExtView, GuiApp, TrashCommand, TrashConfirm, TrashEntryView};
 
 slint::include_modules!();
 
@@ -137,6 +137,11 @@ impl GuiApp {
         } else if self.extensions_open {
             snapshot.dialog_open = true;
             snapshot.dialog_label = String::from("Extensions");
+        } else if self.trash_confirm.is_some() {
+            // The destructive-action confirmation is a modal surface over
+            // the bin, so it takes the canonical dialog node as well.
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Recycle Bin");
         }
         snapshot
     }
@@ -153,6 +158,21 @@ pub enum GuiAction {
     OpenRoot(RootId),
     /// Shows the Home landing view (sidebar Home entry / wordmark).
     OpenHome,
+    /// Shows the Recycle Bin view (sidebar Trash / Home Trash section).
+    /// The listing itself runs on a worker thread; the state machine
+    /// only marks the mirror stale.
+    OpenTrash,
+    /// Restores the deleted entry at the row index (no confirmation:
+    /// restore is reversible).
+    RestoreTrash(usize),
+    /// Arms the permanent-discard confirmation for the row index.
+    DiscardTrash(usize),
+    /// Arms the empty-all confirmation (only when caps allow emptying).
+    EmptyTrash,
+    /// Confirms the armed discard/empty action.
+    ConfirmTrash,
+    /// Cancels the armed discard/empty action.
+    CancelTrash,
     Up,
     Back,
     Forward,
@@ -384,6 +404,35 @@ fn roots_model(rows: Vec<RootRow>) -> ModelRc<RootRow> {
     ModelRc::new(VecModel::from(rows))
 }
 
+/// Projects the mirrored trash entries onto their Slint rows. Unknown
+/// dates and sizes render as an em dash (never a fabricated zero), and
+/// the original path falls back to the same marker when the platform
+/// could not report one.
+fn trash_rows_model(app: &GuiApp) -> ModelRc<TrashRow> {
+    ModelRc::new(VecModel::from(
+        app.trash_entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| TrashRow {
+                id: SharedString::from(entry.id.as_str()),
+                name: SharedString::from(entry.name.as_str()),
+                original_path: SharedString::from(
+                    entry.original_path.as_deref().unwrap_or("—"),
+                ),
+                deleted: SharedString::from(preview::format_modified(entry.deleted_at).as_str()),
+                size: SharedString::from(
+                    entry
+                        .size
+                        .map(format_bytes)
+                        .unwrap_or_else(|| String::from("—"))
+                        .as_str(),
+                ),
+                selected: index == app.selected,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// Original `PALETTE_COMMANDS` indices matching `query`, in display order.
 fn palette_result_ids(query: &str) -> Vec<usize> {
     PALETTE_COMMANDS
@@ -467,6 +516,9 @@ pub fn run_gui() -> Result<(), GuiError> {
     // on worker threads into this cache, never synchronously on the UI
     // thread (see `refresh_ui`).
     let directory_cache: SharedDirectoryCache = Arc::new(Mutex::new(DirectoryCache::new()));
+    // Single-flight bookkeeping for recycle-bin listings/operations:
+    // same worker discipline as the directory cache above.
+    let trash_state: SharedTrashState = Arc::new(Mutex::new(TrashWorkerState::new()));
     // Desktop-only (ADR-0017 D5): seed the extensions mirror from the
     // manager before the first frame. `None` (store unavailable) simply
     // leaves the mirror empty; the shell still starts.
@@ -478,19 +530,21 @@ pub fn run_gui() -> Result<(), GuiError> {
         if let Some(manager) = &manager {
             refresh_extensions(&mut guard, manager);
         }
-        refresh_ui(&ui, &mut guard, &controller, &directory_cache);
+        refresh_ui(&ui, &mut guard, &controller, &directory_cache, &trash_state);
     }
     wire_callbacks(
         &ui,
         Arc::clone(&controller),
         manager.clone(),
         Arc::clone(&directory_cache),
+        Arc::clone(&trash_state),
     );
     register_hotkeys(
         ui.as_weak(),
         Arc::clone(&controller),
         manager,
         directory_cache,
+        trash_state,
     );
     ui.run()?;
     Ok(())
@@ -649,6 +703,7 @@ fn wire_callbacks(
     controller: Arc<Mutex<GuiApp>>,
     manager: Option<ExtensionManagerHandle>,
     directory_cache: SharedDirectoryCache,
+    trash_state: SharedTrashState,
 ) {
     let weak = ui.as_weak();
 
@@ -656,6 +711,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
         move |command| {
             let Some(ui) = weak.upgrade() else {
@@ -668,7 +724,7 @@ fn wire_callbacks(
             dispatch(&ui, &mut app, &command);
             drain_ext_commands(&mut app, &manager);
             let quitting = app.quitting;
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
             if quitting {
                 let _ = slint::quit_event_loop();
             }
@@ -679,6 +735,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         move |path| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -690,7 +747,7 @@ fn wire_callbacks(
             // Bare names join the current root; absolute paths pass through.
             let target = resolve_open_target(&app.root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
     });
 
@@ -701,6 +758,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         move |key| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -710,7 +768,7 @@ fn wire_callbacks(
                 return;
             };
             app.open_root_by_key(key.as_ref());
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
     });
 
@@ -718,6 +776,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -727,7 +786,7 @@ fn wire_callbacks(
                 return;
             };
             app.handle_action(GuiAction::OpenHome);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
     });
 
@@ -735,6 +794,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -745,13 +805,18 @@ fn wire_callbacks(
             };
             // The face knows the row count; the state machine does not.
             // Clamp here so the snapshot can never report a phantom row.
-            let count = ui.get_rows().row_count();
+            // On the Recycle Bin view the rows are trash entries.
+            let count = if app.trash_open() {
+                app.trash_entries().len()
+            } else {
+                ui.get_rows().row_count()
+            };
             let mut selected = index.max(0) as usize;
             if count > 0 && selected >= count {
                 selected = count - 1;
             }
             app.handle_action(GuiAction::Select(selected));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
     });
 
@@ -759,6 +824,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -773,8 +839,11 @@ fn wire_callbacks(
                 .get(app.active_tab)
                 .cloned()
                 .unwrap_or_else(|| app.root.clone());
+            // A tab switch is a directory view: leave the bin behind.
+            app.trash_open = false;
+            app.trash_confirm = None;
             app.status = format!("Tab {}", app.active_tab + 1);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
     });
 }
@@ -787,6 +856,7 @@ fn register_hotkeys(
     controller: Arc<Mutex<GuiApp>>,
     manager: Option<ExtensionManagerHandle>,
     directory_cache: SharedDirectoryCache,
+    trash_state: SharedTrashState,
 ) {
     use sovera_gui_native::HotkeyAction;
 
@@ -801,6 +871,7 @@ fn register_hotkeys(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
         if let Err(error) = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
@@ -812,7 +883,7 @@ fn register_hotkeys(
             };
             dispatch(&ui, &mut app, command);
             drain_ext_commands(&mut app, &manager);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
         }
@@ -870,6 +941,24 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         return;
     }
 
+    // Recycle Bin row actions ride the same channel, indexed by row
+    // position in the mirrored listing (the state machine resolves the
+    // entry behind the index; the worker then owns the backend call).
+    if let Some(index) = command.strip_prefix("trash-restore:") {
+        match index.parse::<usize>() {
+            Ok(index) => app.handle_action(GuiAction::RestoreTrash(index)),
+            Err(_) => eprintln!("sovera-gui: malformed trash restore command '{command}'"),
+        }
+        return;
+    }
+    if let Some(index) = command.strip_prefix("trash-discard:") {
+        match index.parse::<usize>() {
+            Ok(index) => app.handle_action(GuiAction::DiscardTrash(index)),
+            Err(_) => eprintln!("sovera-gui: malformed trash discard command '{command}'"),
+        }
+        return;
+    }
+
     match command {
         "palette" => {
             app.palette_open = !app.palette_open;
@@ -883,6 +972,8 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             app.palette_open = false;
             app.help_open = false;
             app.extensions_open = false;
+            // Esc also disarms a pending trash confirmation.
+            app.trash_confirm = None;
             app.status = String::from("Ready");
         }
         "next-pane" => {
@@ -894,12 +985,17 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             if let Some(tab) = app.tabs.get(app.active_tab).cloned() {
                 app.root = tab;
             }
+            app.trash_open = false;
+            app.trash_confirm = None;
             app.status = format!("Pane {}", app.active_tab + 1);
         }
         "down" => {
             // On Home the selection walks the flattened landing entries,
-            // not file rows (which the Home view does not show).
-            let count = if app.home_open {
+            // not file rows (which the Home view does not show); on the
+            // Recycle Bin it walks the mirrored trash entries.
+            let count = if app.trash_open() {
+                app.trash_entries().len()
+            } else if app.home_open {
                 app.home_root_ids().len()
             } else {
                 ui.get_rows().row_count()
@@ -916,7 +1012,12 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "back" | "Back" => app.handle_action(GuiAction::Back),
         "forward" | "Forward" => app.handle_action(GuiAction::Forward),
         "open" | "Open" => {
-            if app.home_open {
+            if app.trash_open() {
+                // `l`/Enter (and Space, via its own command below) on a
+                // trash row restores the highlighted entry, mirroring
+                // Enter opening the highlighted file row.
+                app.handle_action(GuiAction::RestoreTrash(app.selected));
+            } else if app.home_open {
                 // `l`/Enter on Home activates the highlighted landing
                 // entry through the same catalogue resolution as a click.
                 let ids = app.home_root_ids();
@@ -940,6 +1041,12 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "extensions" | "Extensions" | "open-extensions" => {
             app.handle_action(GuiAction::OpenExtensions)
         }
+        "trash-open" => app.handle_action(GuiAction::OpenTrash),
+        "trash-empty" => app.handle_action(GuiAction::EmptyTrash),
+        "trash-confirm" => app.handle_action(GuiAction::ConfirmTrash),
+        "trash-cancel" => app.handle_action(GuiAction::CancelTrash),
+        "trash-restore-selected" => app.handle_action(GuiAction::RestoreTrash(app.selected)),
+        "trash-discard-selected" => app.handle_action(GuiAction::DiscardTrash(app.selected)),
         "Open file…" => match sovera_gui_native::NativeBridge::open_file() {
             // Actually open the picked file's parent listing selection:
             // merely writing the path into the status line opened nothing
@@ -1042,6 +1149,200 @@ fn lock_cache(cache: &Mutex<DirectoryCache>) -> MutexGuard<'_, DirectoryCache> {
     cache.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Single-flight bookkeeping for recycle-bin work.
+///
+/// Mirrors the directory cache discipline: at most one trash worker (a
+/// listing or one queued operation, each of which ends in a fresh
+/// listing) runs at a time; further commands queue here and stale
+/// refresh requests coalesce into one follow-up listing. Written only
+/// by the UI thread (drive) and worker threads (clearing `in_flight`).
+struct TrashWorkerState {
+    in_flight: bool,
+    queued: Vec<TrashCommand>,
+}
+
+impl TrashWorkerState {
+    fn new() -> Self {
+        Self {
+            in_flight: false,
+            queued: Vec::new(),
+        }
+    }
+}
+
+type SharedTrashState = Arc<Mutex<TrashWorkerState>>;
+
+fn lock_trash_state(state: &Mutex<TrashWorkerState>) -> MutexGuard<'_, TrashWorkerState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Drains queued commands from the state machine and spawns the next
+/// trash worker when the bin is showing and none is in flight: queued
+/// operations first (each ending in a fresh listing), then a stale
+/// listing. Called from `refresh_ui` on the UI thread; performs no I/O.
+fn drive_trash_work(
+    app: &mut GuiApp,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    trash_state: &SharedTrashState,
+    cache: &SharedDirectoryCache,
+) {
+    let commands = app.take_trash_commands();
+    if !commands.is_empty() {
+        lock_trash_state(trash_state).queued.extend(commands);
+    }
+    if !app.trash_open() {
+        return;
+    }
+    let command = {
+        let mut guard = lock_trash_state(trash_state);
+        if guard.in_flight {
+            return;
+        }
+        if guard.queued.is_empty() {
+            if !app.trash_stale() {
+                return;
+            }
+            guard.in_flight = true;
+            None
+        } else {
+            guard.in_flight = true;
+            Some(guard.queued.remove(0))
+        }
+    };
+    match command {
+        Some(command) => spawn_trash_op(trash_state, controller, weak, cache, command),
+        None => spawn_trash_listing(trash_state, controller, weak, cache),
+    }
+}
+
+/// Spawns the trash listing worker. The result is applied on the UI
+/// thread through `invoke_from_event_loop`, exactly like directory
+/// listings; even if that wake-up is dropped the next refresh drives a
+/// follow-up because the applied listing clears the stale flag.
+fn spawn_trash_listing(
+    trash_state: &SharedTrashState,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    cache: &SharedDirectoryCache,
+) {
+    let worker_state = Arc::clone(trash_state);
+    let handler_state = Arc::clone(trash_state);
+    let handler_controller = Arc::clone(controller);
+    let handler_cache = Arc::clone(cache);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = preview::trash_listing();
+        lock_trash_state(&worker_state).in_flight = false;
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_trash_listing_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_state,
+                &handler_cache,
+                result,
+            );
+        }) {
+            eprintln!("sovera-gui: trash listing wake-up failed: {error}");
+        }
+    });
+}
+
+/// Spawns one operation worker: the command runs against the backend,
+/// then the bin is re-listed, and both results are applied together so
+/// the mirror always reflects backend truth after the operation.
+fn spawn_trash_op(
+    trash_state: &SharedTrashState,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    cache: &SharedDirectoryCache,
+    command: TrashCommand,
+) {
+    let worker_state = Arc::clone(trash_state);
+    let handler_state = Arc::clone(trash_state);
+    let handler_controller = Arc::clone(controller);
+    let handler_cache = Arc::clone(cache);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = preview::trash_op_and_list(&command);
+        lock_trash_state(&worker_state).in_flight = false;
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_trash_op_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_state,
+                &handler_cache,
+                command,
+                result,
+            );
+        }) {
+            eprintln!("sovera-gui: trash operation wake-up failed: {error}");
+        }
+    });
+}
+
+type TrashListingResult = Result<(Vec<TrashEntryView>, sovera_vfs::TrashCaps), String>;
+
+/// UI-thread completion for one trash listing: applies the mirror (or
+/// the error status), repaints, and drives any queued follow-up work.
+fn apply_trash_listing_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    trash_state: &SharedTrashState,
+    cache: &SharedDirectoryCache,
+    result: TrashListingResult,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; trash listing dropped");
+        return;
+    };
+    match result {
+        Ok((entries, caps)) => app.set_trash_listing(entries, caps),
+        Err(error) => {
+            eprintln!("sovera-gui: Cannot list Recycle Bin: {error}");
+            app.set_trash_listing_error(error);
+        }
+    }
+    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+}
+
+/// UI-thread completion for one trash operation: applies the refreshed
+/// mirror with the operation outcome in the status line.
+fn apply_trash_op_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    trash_state: &SharedTrashState,
+    cache: &SharedDirectoryCache,
+    command: TrashCommand,
+    result: (Result<(), String>, TrashListingResult),
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; trash result dropped");
+        return;
+    };
+    let (op_result, listing) = result;
+    match listing {
+        Ok((entries, caps)) => app.apply_trash_result(&command, op_result, entries, caps),
+        Err(error) => {
+            // The refresh failed: surface both failures in the status
+            // line and keep the previous mirror untouched.
+            let detail = match op_result {
+                Ok(()) => error,
+                Err(op_error) => format!("{op_error}; listing failed: {error}"),
+            };
+            eprintln!("sovera-gui: Cannot list Recycle Bin: {detail}");
+            app.set_trash_listing_error(detail);
+        }
+    }
+    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+}
+
 /// Refreshes the window from the cache (purely in-memory) and, when the
 /// cache does not cover the current root/selection, queues a background
 /// listing. No filesystem work — listing or preview — ever runs here, on
@@ -1051,8 +1352,10 @@ fn refresh_ui(
     app: &mut GuiApp,
     controller: &Arc<Mutex<GuiApp>>,
     cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
 ) {
     apply_cached_ui(ui, app, cache);
+    drive_trash_work(app, controller, &ui.as_weak(), trash_state, cache);
     let request = ListingRequest {
         root: app.root.clone(),
         selected: app.selected,
@@ -1063,8 +1366,9 @@ fn refresh_ui(
         directory_needs_listing(&guard, &request)
     };
     // The Home landing is catalogue data, not a directory listing: while
-    // it shows, no listing work is queued for the startup root.
-    if needs && !app.home_open {
+    // it shows, no listing work is queued for the startup root. The same
+    // holds for the Recycle Bin view, whose listing is driven above.
+    if needs && !app.home_open && !app.trash_open {
         maybe_spawn_listing(cache, controller, &ui.as_weak(), request);
     }
 }
@@ -1106,14 +1410,15 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     };
     // The face knows the row count; clamp the selection to it so the
     // snapshot never reports a phantom row-head. On Home the selection
-    // indexes landing entries instead, so the file-row clamp must not
-    // reset it after every Home keypress.
-    if !app.home_open && app.selected >= rows.len() {
+    // indexes landing entries instead, and on the Recycle Bin it indexes
+    // trash entries, so the file-row clamp must not reset it there.
+    if !app.home_open && !app.trash_open && app.selected >= rows.len() {
         app.selected = rows.len().saturating_sub(1);
     }
     // A listing that just recovered clears its stale error status (errors
-    // themselves are set once, by `apply_listing_result`).
-    if hit && !has_error && app.status.starts_with("Cannot list ") {
+    // themselves are set once, by `apply_listing_result`). The bin view
+    // owns its status sentences while it shows.
+    if !app.trash_open && hit && !has_error && app.status.starts_with("Cannot list ") {
         app.set_status("Ready");
     }
     let _ = apply_snapshot(ui, &app.snapshot_state());
@@ -1153,7 +1458,36 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
         // still opens it through the ordinary request-open channel.
         ui.set_breadcrumb_text(SharedString::from("Home"));
     }
-    let item_total = if app.home_open {
+    if app.trash_open {
+        ui.set_breadcrumb_text(SharedString::from("Recycle Bin"));
+    }
+    // Recycle Bin view models and confirmation state, projected from the
+    // mirror on every refresh like the Home models above.
+    ui.set_trash_open(app.trash_open);
+    ui.set_trash_rows(trash_rows_model(app));
+    ui.set_trash_loading(app.trash_loading());
+    ui.set_trash_supported(app.trash_supported());
+    ui.set_trash_can_restore(app.trash_caps().restore);
+    ui.set_trash_can_discard(app.trash_caps().discard);
+    ui.set_trash_can_empty(app.trash_caps().empty);
+    ui.set_trash_list_error(SharedString::from(app.trash_error().unwrap_or("")));
+    match app.trash_confirm() {
+        Some(TrashConfirm::Discard { name, .. }) => {
+            ui.set_trash_confirm_kind(1);
+            ui.set_trash_confirm_name(SharedString::from(name.as_str()));
+        }
+        Some(TrashConfirm::Empty) => {
+            ui.set_trash_confirm_kind(2);
+            ui.set_trash_confirm_name(SharedString::from(""));
+        }
+        None => {
+            ui.set_trash_confirm_kind(0);
+            ui.set_trash_confirm_name(SharedString::from(""));
+        }
+    }
+    let item_total = if app.trash_open {
+        app.trash_entries().len()
+    } else if app.home_open {
         home_total
     } else {
         rows.len()
@@ -1162,9 +1496,9 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     ui.set_view_name(SharedString::from(app.view.label()));
     ui.set_active_pane(SharedString::from(format!("Pane {}", app.active_tab + 1)));
 
-    // On Home there is no file selection to preview, whatever a stale
-    // directory cache still holds for the startup root.
-    let selection = if app.home_open {
+    // On Home and on the Recycle Bin there is no file selection to
+    // preview, whatever a stale directory cache still holds.
+    let selection = if app.home_open || app.trash_open {
         None
     } else {
         rows.get(app.selected)

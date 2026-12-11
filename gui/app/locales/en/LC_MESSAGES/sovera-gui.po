@@ -266,3 +266,60 @@ msgstr "Recycle Bin"
 
 msgid "Open {}"
 msgstr "Open {}"
+
+msgid "Recycle Bin view"
+msgstr "Recycle Bin view"
+
+msgid "Loading Recycle Bin…"
+msgstr "Loading Recycle Bin…"
+
+msgid "Recycle Bin is empty"
+msgstr "Recycle Bin is empty"
+
+msgid "The recycle bin is not available on this platform"
+msgstr "The recycle bin is not available on this platform"
+
+msgid "Cannot list the Recycle Bin"
+msgstr "Cannot list the Recycle Bin"
+
+msgid "Original path"
+msgstr "Original path"
+
+msgid "Deleted"
+msgstr "Deleted"
+
+msgid "Restore"
+msgstr "Restore"
+
+msgid "Restore {}"
+msgstr "Restore {}"
+
+msgid "Discard"
+msgstr "Discard"
+
+msgid "Discard {}"
+msgstr "Discard {}"
+
+msgid "Empty trash"
+msgstr "Empty trash"
+
+msgid "Permanently delete {}?"
+msgstr "Permanently delete {}?"
+
+msgid "Empty the Recycle Bin?"
+msgstr "Empty the Recycle Bin?"
+
+msgid "This cannot be undone."
+msgstr "This cannot be undone."
+
+msgid "Every item in the Recycle Bin will be permanently deleted."
+msgstr "Every item in the Recycle Bin will be permanently deleted."
+
+msgid "Delete permanently"
+msgstr "Delete permanently"
+
+msgid "Cancel"
+msgstr "Cancel"
+
+msgid "Deleted item {}"
+msgstr "Deleted item {}"

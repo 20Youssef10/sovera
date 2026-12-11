@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use sovera_core::roots::{RootAvailability, RootEntry, RootId};
+use sovera_vfs::{TrashCaps, TrashEntry};
 
 use crate::{GuiAction, GuiError, GuiSnapshot};
 
@@ -22,6 +23,14 @@ use crate::{GuiAction, GuiError, GuiSnapshot};
 /// Home; popping it restores the Home view and never becomes `root` or a
 /// tab entry.
 const HOME_STACK_ENTRY: &str = "sovera://home";
+
+/// Back/forward stack sentinel for the Recycle Bin view.
+///
+/// The bin is a view over backend-held entries, not a directory, so it
+/// gets the same sentinel treatment as Home: pushing the current location
+/// before opening it and popping this sentinel restores the bin view
+/// without it ever becoming `root` or a tab entry.
+const TRASH_STACK_ENTRY: &str = "sovera://trash";
 
 /// The Home landing sections, in visual order (Explorer desktop slice 1).
 ///
@@ -134,6 +143,54 @@ pub enum ExtCommand {
     Remove(String),
 }
 
+/// Value-free mirror of one backend recycle-bin entry.
+///
+/// The view carries the opaque backend id as its string form plus the
+/// display fields only; restore/discard round the id back to the backend
+/// that issued it and never reconstruct a path from the display fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntryView {
+    pub id: String,
+    pub name: String,
+    pub original_path: Option<String>,
+    pub deleted_at: Option<i64>,
+    pub size: Option<u64>,
+    pub backend_scheme: String,
+}
+
+impl From<&TrashEntry> for TrashEntryView {
+    fn from(entry: &TrashEntry) -> Self {
+        Self {
+            id: entry.id.as_str().to_owned(),
+            name: entry.name.clone(),
+            original_path: entry
+                .original_path
+                .as_ref()
+                .map(|path| path.as_str().to_owned()),
+            deleted_at: entry.deleted_at,
+            size: entry.size,
+            backend_scheme: entry.backend_scheme.to_owned(),
+        }
+    }
+}
+
+/// A recycle-bin mutation queued by [`GuiApp::handle_action`] for the face
+/// wiring to run on a worker thread against the backend, then re-list into
+/// the mirror. Discard and empty are queued only after confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashCommand {
+    Restore(String),
+    Discard(String),
+    Empty,
+}
+
+/// A destructive recycle-bin action awaiting confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashConfirm {
+    Discard { id: String, name: String },
+    Empty,
+}
+
 /// All mutable state behind the native shell.
 #[derive(Debug)]
 pub struct GuiApp {
@@ -174,6 +231,26 @@ pub struct GuiApp {
     /// Home view in this slice), and its seeded default root clears it
     /// through the ordinary `Open` path.
     pub(crate) home_open: bool,
+    /// Whether the centre pane shows the Recycle Bin view. Like Home it
+    /// is a view, not a directory: `root` keeps its last directory value
+    /// while it shows, and the back stack carries the trash sentinel.
+    pub(crate) trash_open: bool,
+    /// Mirror of the local backend recycle-bin listing, seeded by the
+    /// face wiring from a worker-thread listing (never on the UI thread).
+    pub(crate) trash_entries: Vec<TrashEntryView>,
+    /// Capabilities reported with that listing; they gate the row and
+    /// empty actions and decide the unsupported state (`list == false`).
+    pub(crate) trash_caps: TrashCaps,
+    /// A trash listing or operation is in flight (or queued by the face).
+    pub(crate) trash_loading: bool,
+    /// The face wiring owes the mirror a fresh listing on a worker.
+    pub(crate) trash_stale: bool,
+    /// The last listing failure, kept distinct from the empty state.
+    pub(crate) trash_error: Option<String>,
+    /// A destructive action awaiting confirmation, if any.
+    pub(crate) trash_confirm: Option<TrashConfirm>,
+    /// Recycle-bin mutations queued for the face wiring to run off-thread.
+    pub(crate) trash_commands: Vec<TrashCommand>,
 }
 
 impl GuiApp {
@@ -208,6 +285,14 @@ impl GuiApp {
             // their existing shape; the listing for it is simply not
             // requested while the Home view is showing.
             home_open: true,
+            trash_open: false,
+            trash_entries: Vec::new(),
+            trash_caps: TrashCaps::unsupported(),
+            trash_loading: false,
+            trash_stale: false,
+            trash_error: None,
+            trash_confirm: None,
+            trash_commands: Vec::new(),
         })
     }
 
@@ -220,8 +305,11 @@ impl GuiApp {
         let target = parsed.as_str().to_owned();
         self.back.clear();
         self.forward.clear();
-        // An explicit root is a directory view, never the Home landing.
+        // An explicit root is a directory view, never the Home landing
+        // or the Recycle Bin view.
         self.home_open = false;
+        self.trash_open = false;
+        self.trash_confirm = None;
         self.set_current_root(target, "Root");
         Ok(())
     }
@@ -295,6 +383,48 @@ impl GuiApp {
     /// current centre-pane view.
     pub fn home_open(&self) -> bool {
         self.home_open
+    }
+
+    /// Whether the Recycle Bin view is the current centre-pane view.
+    pub fn trash_open(&self) -> bool {
+        self.trash_open
+    }
+
+    /// The mirrored recycle-bin entries, in listing order.
+    pub fn trash_entries(&self) -> &[TrashEntryView] {
+        &self.trash_entries
+    }
+
+    /// Capabilities reported with the mirrored listing.
+    pub fn trash_caps(&self) -> TrashCaps {
+        self.trash_caps
+    }
+
+    /// Whether the backend reported a listable recycle bin. Before the
+    /// first listing completes this is `false` alongside `trash_loading`.
+    pub fn trash_supported(&self) -> bool {
+        self.trash_caps.list
+    }
+
+    /// Whether a trash listing is in flight (the loading state).
+    pub fn trash_loading(&self) -> bool {
+        self.trash_loading
+    }
+
+    /// Whether the face wiring owes the mirror a fresh listing. The
+    /// desktop face reads this on refresh and lists on a worker thread.
+    pub fn trash_stale(&self) -> bool {
+        self.trash_stale
+    }
+
+    /// The last listing failure, distinct from the empty state.
+    pub fn trash_error(&self) -> Option<&str> {
+        self.trash_error.as_deref()
+    }
+
+    /// The destructive action awaiting confirmation, if any.
+    pub fn trash_confirm(&self) -> Option<&TrashConfirm> {
+        self.trash_confirm.as_ref()
     }
 
     /// Catalogue entries flagged as bookmarks that are neither primary
@@ -417,6 +547,94 @@ impl GuiApp {
         std::mem::take(&mut self.ext_commands)
     }
 
+    /// Drains the pending recycle-bin commands queued by
+    /// [`GuiApp::handle_action`], oldest first.
+    ///
+    /// The face wiring runs each command on a worker thread against the
+    /// backend that owns the entry, then applies the outcome plus a fresh
+    /// listing through [`GuiApp::apply_trash_result`].
+    pub fn take_trash_commands(&mut self) -> Vec<TrashCommand> {
+        std::mem::take(&mut self.trash_commands)
+    }
+
+    /// Replaces the recycle-bin mirror with a fresh worker-thread listing
+    /// and reports the resulting state in the status line: unsupported
+    /// (`caps.list == false`) and empty are distinct sentences, neither
+    /// masquerading as the other.
+    pub fn set_trash_listing(&mut self, entries: Vec<TrashEntryView>, caps: TrashCaps) {
+        let count = entries.len();
+        self.apply_trash_listing(entries, caps);
+        self.status = if !self.trash_caps.list {
+            String::from("Recycle Bin is not available on this platform")
+        } else if count == 0 {
+            String::from("Recycle Bin is empty")
+        } else {
+            format!("Recycle Bin: {count} items")
+        };
+    }
+
+    /// Records a listing failure in the status line and keeps the current
+    /// mirror: a failed refresh must never render as an empty bin.
+    pub fn set_trash_listing_error(&mut self, error: impl Into<String>) {
+        let error = error.into();
+        self.trash_loading = false;
+        self.trash_stale = false;
+        self.status = format!("Cannot list Recycle Bin: {error}");
+        self.trash_error = Some(error);
+    }
+
+    /// Applies one worker-executed recycle-bin command plus the fresh
+    /// listing taken after it. Success names the affected entry; failure
+    /// surfaces the entry name and the backend error while the refreshed
+    /// mirror keeps the view consistent with the backend.
+    pub fn apply_trash_result(
+        &mut self,
+        command: &TrashCommand,
+        result: Result<(), String>,
+        entries: Vec<TrashEntryView>,
+        caps: TrashCaps,
+    ) {
+        let name = match command {
+            TrashCommand::Restore(id) | TrashCommand::Discard(id) => self
+                .trash_entries
+                .iter()
+                .find(|entry| &entry.id == id)
+                .map(|entry| entry.name.clone()),
+            TrashCommand::Empty => None,
+        };
+        self.apply_trash_listing(entries, caps);
+        self.status = match (command, result) {
+            (TrashCommand::Restore(_), Ok(())) => match &name {
+                Some(name) => format!("Restored {name}"),
+                None => String::from("Restored item from Recycle Bin"),
+            },
+            (TrashCommand::Restore(_), Err(error)) => match &name {
+                Some(name) => format!("Cannot restore {name}: {error}"),
+                None => format!("Cannot restore item from Recycle Bin: {error}"),
+            },
+            (TrashCommand::Discard(_), Ok(())) => match &name {
+                Some(name) => format!("Permanently deleted {name}"),
+                None => String::from("Permanently deleted item from Recycle Bin"),
+            },
+            (TrashCommand::Discard(_), Err(error)) => match &name {
+                Some(name) => format!("Cannot permanently delete {name}: {error}"),
+                None => format!("Cannot permanently delete item from Recycle Bin: {error}"),
+            },
+            (TrashCommand::Empty, Ok(())) => String::from("Recycle Bin emptied"),
+            (TrashCommand::Empty, Err(error)) => format!("Cannot empty Recycle Bin: {error}"),
+        };
+    }
+
+    /// Shared mirror replacement for listings and post-operation refreshes.
+    fn apply_trash_listing(&mut self, entries: Vec<TrashEntryView>, caps: TrashCaps) {
+        self.trash_entries = entries;
+        self.trash_caps = caps;
+        self.trash_loading = false;
+        self.trash_stale = false;
+        self.trash_error = None;
+        self.clamp_selected(self.trash_entries.len());
+    }
+
     /// Applies one UI intent. Failures are reported in the status line rather
     /// than returned, because callbacks cannot propagate errors.
     pub fn handle_action(&mut self, action: GuiAction) {
@@ -438,13 +656,24 @@ impl GuiApp {
                     self.back.push(self.location_entry());
                     self.forward.clear();
                     self.home_open = true;
+                    self.trash_open = false;
+                    self.trash_confirm = None;
                     self.selected = 0;
                     self.marks.clear();
                     self.status = String::from("Home");
                 }
             }
+            GuiAction::OpenTrash => self.open_trash_view("Open"),
+            GuiAction::RestoreTrash(index) => self.restore_trash_at(index),
+            GuiAction::DiscardTrash(index) => self.request_discard_at(index),
+            GuiAction::EmptyTrash => self.request_empty_trash(),
+            GuiAction::ConfirmTrash => self.confirm_trash(),
+            GuiAction::CancelTrash => {
+                self.trash_confirm = None;
+                self.status = String::from("Trash action cancelled");
+            }
             GuiAction::Up => {
-                if self.home_open {
+                if self.home_open || self.trash_open {
                     // Home has no parent directory; say so instead of
                     // silently listing the startup root.
                     self.status = String::from("Already at the top level");
@@ -467,8 +696,12 @@ impl GuiApp {
                     self.forward.push(self.location_entry());
                     if previous == HOME_STACK_ENTRY {
                         self.show_home("Back");
+                    } else if previous == TRASH_STACK_ENTRY {
+                        self.show_trash("Back");
                     } else {
                         self.home_open = false;
+                        self.trash_open = false;
+                        self.trash_confirm = None;
                         self.set_current_root(previous, "Back");
                     }
                 } else {
@@ -480,8 +713,12 @@ impl GuiApp {
                     self.back.push(self.location_entry());
                     if next == HOME_STACK_ENTRY {
                         self.show_home("Forward");
+                    } else if next == TRASH_STACK_ENTRY {
+                        self.show_trash("Forward");
                     } else {
                         self.home_open = false;
+                        self.trash_open = false;
+                        self.trash_confirm = None;
                         self.set_current_root(next, "Forward");
                     }
                 } else {
@@ -598,10 +835,13 @@ impl GuiApp {
         }
     }
 
-    /// The stack entry naming the current location: the Home sentinel
-    /// while the Home view shows, otherwise the current root.
+    /// The stack entry naming the current location: the trash sentinel
+    /// while the Recycle Bin view shows, the Home sentinel while the
+    /// Home view shows, otherwise the current root.
     fn location_entry(&self) -> String {
-        if self.home_open {
+        if self.trash_open {
+            String::from(TRASH_STACK_ENTRY)
+        } else if self.home_open {
             String::from(HOME_STACK_ENTRY)
         } else {
             self.root.clone()
@@ -614,22 +854,138 @@ impl GuiApp {
     /// `home_open`, and the breadcrumb follows it.
     fn show_home(&mut self, verb: &str) {
         self.home_open = true;
+        self.trash_open = false;
+        self.trash_confirm = None;
         self.selected = 0;
         self.marks.clear();
         self.status = format!("{verb}: Home");
     }
 
+    /// Opens the Recycle Bin view, pushing the current location (Home
+    /// sentinel, trash sentinel or directory root) so Back returns to
+    /// exactly where the user came from. Re-opening while the bin shows
+    /// simply marks the mirror stale for a worker refresh.
+    fn open_trash_view(&mut self, verb: &str) {
+        if self.trash_open {
+            self.trash_loading = true;
+            self.trash_stale = true;
+            self.status = format!("{verb}: Recycle Bin");
+            return;
+        }
+        self.back.push(self.location_entry());
+        self.forward.clear();
+        self.show_trash(verb);
+    }
+
+    /// Shows the Recycle Bin view after an open or a Back/Forward pop
+    /// landed on the trash sentinel. The mirror is marked stale so the
+    /// face lists on a worker thread; `root` keeps its last directory
+    /// value, exactly as Home does.
+    fn show_trash(&mut self, verb: &str) {
+        self.trash_open = true;
+        self.home_open = false;
+        self.trash_confirm = None;
+        self.trash_loading = true;
+        self.trash_stale = true;
+        self.selected = 0;
+        self.marks.clear();
+        self.status = format!("{verb}: Recycle Bin");
+    }
+
+    /// Queues a restore for the entry at `index`. Restore is reversible,
+    /// so it needs no confirmation; the mirror is left untouched until
+    /// the worker result and its fresh listing are applied.
+    fn restore_trash_at(&mut self, index: usize) {
+        if !self.trash_open {
+            self.status = String::from("Recycle Bin is not open");
+            return;
+        }
+        if !self.trash_caps.restore {
+            self.status = String::from("Restore is not available in this Recycle Bin");
+            return;
+        }
+        let Some(entry) = self.trash_entries.get(index) else {
+            self.status = String::from("No deleted item selected");
+            return;
+        };
+        let (id, name) = (entry.id.clone(), entry.name.clone());
+        self.selected = index;
+        self.trash_commands.push(TrashCommand::Restore(id));
+        self.status = format!("Restoring {name}…");
+    }
+
+    /// Arms the discard confirmation for the entry at `index`. Nothing
+    /// is queued until [`GuiApp::confirm_trash`].
+    fn request_discard_at(&mut self, index: usize) {
+        if !self.trash_open {
+            self.status = String::from("Recycle Bin is not open");
+            return;
+        }
+        if !self.trash_caps.discard {
+            self.status = String::from("Permanent deletion is not available in this Recycle Bin");
+            return;
+        }
+        let Some(entry) = self.trash_entries.get(index) else {
+            self.status = String::from("No deleted item selected");
+            return;
+        };
+        let (id, name) = (entry.id.clone(), entry.name.clone());
+        self.selected = index;
+        self.status = format!("Permanently delete {name}?");
+        self.trash_confirm = Some(TrashConfirm::Discard { id, name });
+    }
+
+    /// Arms the empty confirmation, only when the backend can empty and
+    /// the bin holds something to purge.
+    fn request_empty_trash(&mut self) {
+        if !self.trash_open {
+            self.status = String::from("Recycle Bin is not open");
+            return;
+        }
+        if !self.trash_caps.empty {
+            self.status = String::from("Empty trash is not available in this Recycle Bin");
+            return;
+        }
+        if self.trash_entries.is_empty() {
+            self.status = String::from("Recycle Bin is empty");
+            return;
+        }
+        self.status = String::from("Empty the Recycle Bin?");
+        self.trash_confirm = Some(TrashConfirm::Empty);
+    }
+
+    /// Confirms the armed destructive action: queues exactly one command
+    /// for the face wiring to run on a worker thread.
+    fn confirm_trash(&mut self) {
+        match self.trash_confirm.take() {
+            Some(TrashConfirm::Discard { id, name }) => {
+                self.trash_commands.push(TrashCommand::Discard(id));
+                self.status = format!("Permanently deleting {name}…");
+            }
+            Some(TrashConfirm::Empty) => {
+                self.trash_commands.push(TrashCommand::Empty);
+                self.status = String::from("Emptying Recycle Bin…");
+            }
+            None => {
+                self.status = String::from("Nothing to confirm");
+            }
+        }
+    }
+
     fn navigate_to(&mut self, target: String, verb: &str) {
-        // From Home, opening the startup root itself is still a real
-        // navigation (a volume may root at "/"), so the already-there
-        // short-circuit only applies inside the directory view.
-        if target == self.root && !self.home_open {
+        // From Home or the Recycle Bin, opening the startup root itself
+        // is still a real navigation (a volume may root at "/"), so the
+        // already-there short-circuit only applies inside the directory
+        // view.
+        if target == self.root && !self.home_open && !self.trash_open {
             self.status = format!("{verb}: already at {target}");
             return;
         }
         self.back.push(self.location_entry());
         self.forward.clear();
         self.home_open = false;
+        self.trash_open = false;
+        self.trash_confirm = None;
         self.set_current_root(target, verb);
     }
 
@@ -640,10 +996,9 @@ impl GuiApp {
     /// root. Every other state explains itself in the status line and
     /// leaves the current location (Home or directory) unchanged:
     /// grant-needed and revoked name the missing access, missing and
-    /// unmounted say so plainly, and the virtual Trash/Network roots
-    /// report their slice-1 placeholder destinations. The desktop has
-    /// no recycle-bin listing in this slice (the VFS trait has no bin
-    /// operation yet), so Trash must not pretend to open one.
+    /// unmounted say so plainly, the virtual Trash root opens the
+    /// Recycle Bin view (a backend listing, not a directory), and the
+    /// virtual Network root reports its placeholder destination.
     fn open_root(&mut self, id: &RootId) {
         let Some(entry) = self.roots.iter().find(|entry| &entry.id == id) else {
             self.status = format!("{}: not found", root_label(id));
@@ -679,11 +1034,15 @@ impl GuiApp {
             self.status = format!("{label}: not available");
             return;
         }
+        // The trash catalogue entry is virtual (no path): it opens the
+        // Recycle Bin view wherever the user currently stands, so Back
+        // returns through the sentinel stack to Home or the folder.
+        if is_trash {
+            self.open_trash_view("Open");
+            return;
+        }
         match path {
             Some(path) => self.navigate_to(path, "Open"),
-            None if is_trash => {
-                self.status = String::from("Recycle Bin is not available yet");
-            }
             None if is_network => {
                 self.status = String::from("Network is not available yet");
             }
@@ -712,6 +1071,9 @@ impl GuiApp {
     }
 
     fn set_current_root(&mut self, target: String, verb: &str) {
+        // A directory root is neither the Home landing nor the bin.
+        self.trash_open = false;
+        self.trash_confirm = None;
         self.root = target.clone();
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             *tab = target.clone();
@@ -870,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn open_root_trash_without_a_path_reports_its_placeholder() {
+    fn open_root_trash_opens_the_recycle_bin_view() {
         let mut app = app_with_roots(vec![root_entry(
             RootId::Trash,
             "Recycle Bin",
@@ -880,9 +1242,14 @@ mod tests {
 
         app.handle_action(GuiAction::OpenRoot(RootId::Trash));
 
-        let snapshot = app.snapshot_state();
-        assert_eq!(snapshot.root, "/", "the placeholder must not navigate");
-        assert_eq!(snapshot.status, "Recycle Bin is not available yet");
+        assert!(app.trash_open(), "the trash root opens the bin view");
+        assert!(!app.home_open(), "the bin replaces the Home landing");
+        assert!(app.trash_loading(), "opening marks the mirror stale");
+
+        // Back returns to the Home landing through the sentinel stack.
+        app.handle_action(GuiAction::Back);
+        assert!(app.home_open(), "Back from the bin returns to Home");
+        assert!(!app.trash_open());
     }
 
     #[test]

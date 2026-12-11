@@ -266,3 +266,60 @@ msgstr "Papierkorb"
 
 msgid "Open {}"
 msgstr "Öffnen {}"
+
+msgid "Recycle Bin view"
+msgstr "Papierkorbansicht"
+
+msgid "Loading Recycle Bin…"
+msgstr "Papierkorb wird geladen…"
+
+msgid "Recycle Bin is empty"
+msgstr "Papierkorb ist leer"
+
+msgid "The recycle bin is not available on this platform"
+msgstr "Der Papierkorb ist auf dieser Plattform nicht verfügbar"
+
+msgid "Cannot list the Recycle Bin"
+msgstr "Der Papierkorb kann nicht aufgelistet werden"
+
+msgid "Original path"
+msgstr "Ursprünglicher Pfad"
+
+msgid "Deleted"
+msgstr "Gelöscht"
+
+msgid "Restore"
+msgstr "Wiederherstellen"
+
+msgid "Restore {}"
+msgstr "Wiederherstellen: {}"
+
+msgid "Discard"
+msgstr "Verwerfen"
+
+msgid "Discard {}"
+msgstr "Endgültig löschen: {}"
+
+msgid "Empty trash"
+msgstr "Papierkorb leeren"
+
+msgid "Permanently delete {}?"
+msgstr "{} endgültig löschen?"
+
+msgid "Empty the Recycle Bin?"
+msgstr "Papierkorb leeren?"
+
+msgid "This cannot be undone."
+msgstr "Dies kann nicht rückgängig gemacht werden."
+
+msgid "Every item in the Recycle Bin will be permanently deleted."
+msgstr "Jeder Eintrag im Papierkorb wird endgültig gelöscht."
+
+msgid "Delete permanently"
+msgstr "Endgültig löschen"
+
+msgid "Cancel"
+msgstr "Abbrechen"
+
+msgid "Deleted item {}"
+msgstr "Gelöschter Eintrag: {}"

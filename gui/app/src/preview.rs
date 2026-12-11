@@ -16,9 +16,11 @@ use std::sync::OnceLock;
 use sovera_core::{Entry, EntryKind, MountTable, Session, VfsPath};
 use sovera_preview::{Preview, PreviewKind, extension_of, preview_for_bytes};
 use sovera_theme::ThemeTokens;
+use sovera_vfs::{TrashCaps, TrashId};
 use tokio::io::AsyncReadExt as _;
 
 use crate::FileRow;
+use crate::state::{TrashCommand, TrashEntryView};
 
 /// Upper bound on rows materialised from one listing. The desktop `ListView`
 /// virtualises delegates, but an unbounded five-figure listing still costs
@@ -266,7 +268,7 @@ fn format_size(size: u64) -> String {
 }
 
 /// Formats Unix seconds as UTC `YYYY-MM-DD HH:MM` without a date crate.
-fn format_modified(modified: Option<i64>) -> String {
+pub(crate) fn format_modified(modified: Option<i64>) -> String {
     let Some(seconds) = modified else {
         return String::from("—");
     };
@@ -296,4 +298,75 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
         year += 1;
     }
     (year, month, day)
+}
+
+/// Resolves the local backend through the mount-table seam.
+///
+/// The bin has no path of its own, so a root probe path resolves the
+/// backend the entries will be listed from; per-entry routing by
+/// `backend_scheme` is a merged-listing follow-up, not this slice.
+fn trash_backend() -> Result<std::sync::Arc<dyn sovera_vfs::VfsBackend>, String> {
+    let mounts = MountTable::with_local_backend();
+    mounts
+        .backend_for(&VfsPath::local("/"))
+        .map_err(|error| error.to_string())
+}
+
+/// Lists the local backend recycle bin for the trash mirror.
+///
+/// Must be called from a worker thread: it blocks on the shared runtime.
+/// A backend without list support returns its caps with no entries, so
+/// the caller can render the honest unsupported state instead of an
+/// empty bin. Entries sort newest deletion first, then by name.
+pub fn trash_listing() -> Result<(Vec<TrashEntryView>, TrashCaps), String> {
+    let backend = trash_backend()?;
+    let caps = backend.trash_caps();
+    if !caps.list {
+        return Ok((Vec::new(), caps));
+    }
+    let runtime = listing_runtime().ok_or_else(|| String::from("listing runtime unavailable"))?;
+    let mut entries = runtime
+        .block_on(backend.list_trash())
+        .map_err(|error| error.to_string())?;
+    entries.sort_by(|left, right| {
+        right
+            .deleted_at
+            .cmp(&left.deleted_at)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok((entries.iter().map(TrashEntryView::from).collect(), caps))
+}
+
+/// Runs one queued trash command against the backend, then re-lists.
+///
+/// Must be called from a worker thread: it blocks on the shared runtime.
+/// The operation result and the listing result travel together so a
+/// failed operation still refreshes the mirror from backend truth.
+pub fn trash_op_and_list(
+    command: &TrashCommand,
+) -> (Result<(), String>, Result<(Vec<TrashEntryView>, TrashCaps), String>) {
+    let result = trash_op(command);
+    (result, trash_listing())
+}
+
+/// Executes one queued trash command. Worker threads only.
+fn trash_op(command: &TrashCommand) -> Result<(), String> {
+    let backend = trash_backend()?;
+    let runtime = listing_runtime().ok_or_else(|| String::from("listing runtime unavailable"))?;
+    let owned = command.clone();
+    runtime
+        .block_on(async move {
+            match &owned {
+                TrashCommand::Restore(id) => {
+                    let trash_id = TrashId::new(id.clone());
+                    backend.restore_trash(&trash_id).await
+                }
+                TrashCommand::Discard(id) => {
+                    let ids = [TrashId::new(id.clone())];
+                    backend.discard_trash(&ids).await
+                }
+                TrashCommand::Empty => backend.empty_trash().await,
+            }
+        })
+        .map_err(|error| error.to_string())
 }

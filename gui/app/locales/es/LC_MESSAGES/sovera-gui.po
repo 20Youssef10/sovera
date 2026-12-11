@@ -266,3 +266,60 @@ msgstr "Papelera de reciclaje"
 
 msgid "Open {}"
 msgstr "Abrir {}"
+
+msgid "Recycle Bin view"
+msgstr "Vista de la Papelera de reciclaje"
+
+msgid "Loading Recycle Bin…"
+msgstr "Cargando la Papelera de reciclaje…"
+
+msgid "Recycle Bin is empty"
+msgstr "La Papelera de reciclaje está vacía"
+
+msgid "The recycle bin is not available on this platform"
+msgstr "La papelera de reciclaje no está disponible en esta plataforma"
+
+msgid "Cannot list the Recycle Bin"
+msgstr "No se puede listar la Papelera de reciclaje"
+
+msgid "Original path"
+msgstr "Ruta original"
+
+msgid "Deleted"
+msgstr "Eliminado"
+
+msgid "Restore"
+msgstr "Restaurar"
+
+msgid "Restore {}"
+msgstr "Restaurar {}"
+
+msgid "Discard"
+msgstr "Descartar"
+
+msgid "Discard {}"
+msgstr "Eliminar permanentemente {}"
+
+msgid "Empty trash"
+msgstr "Vaciar la papelera"
+
+msgid "Permanently delete {}?"
+msgstr "¿Eliminar permanentemente {}?"
+
+msgid "Empty the Recycle Bin?"
+msgstr "¿Vaciar la Papelera de reciclaje?"
+
+msgid "This cannot be undone."
+msgstr "Esto no se puede deshacer."
+
+msgid "Every item in the Recycle Bin will be permanently deleted."
+msgstr "Cada elemento de la Papelera de reciclaje se eliminará permanentemente."
+
+msgid "Delete permanently"
+msgstr "Eliminar permanentemente"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Deleted item {}"
+msgstr "Elemento eliminado {}"

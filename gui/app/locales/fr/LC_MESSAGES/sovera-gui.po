@@ -266,3 +266,60 @@ msgstr "Corbeille"
 
 msgid "Open {}"
 msgstr "Ouvrir {}"
+
+msgid "Recycle Bin view"
+msgstr "Vue de la corbeille"
+
+msgid "Loading Recycle Bin…"
+msgstr "Chargement de la corbeille…"
+
+msgid "Recycle Bin is empty"
+msgstr "La corbeille est vide"
+
+msgid "The recycle bin is not available on this platform"
+msgstr "La corbeille n'est pas disponible sur cette plateforme"
+
+msgid "Cannot list the Recycle Bin"
+msgstr "Impossible de lister la corbeille"
+
+msgid "Original path"
+msgstr "Chemin d'origine"
+
+msgid "Deleted"
+msgstr "Supprimé"
+
+msgid "Restore"
+msgstr "Restaurer"
+
+msgid "Restore {}"
+msgstr "Restaurer {}"
+
+msgid "Discard"
+msgstr "Supprimer"
+
+msgid "Discard {}"
+msgstr "Supprimer définitivement {}"
+
+msgid "Empty trash"
+msgstr "Vider la corbeille"
+
+msgid "Permanently delete {}?"
+msgstr "Supprimer définitivement {}?"
+
+msgid "Empty the Recycle Bin?"
+msgstr "Vider la corbeille?"
+
+msgid "This cannot be undone."
+msgstr "Cette action est irréversible."
+
+msgid "Every item in the Recycle Bin will be permanently deleted."
+msgstr "Chaque élément de la corbeille sera supprimé définitivement."
+
+msgid "Delete permanently"
+msgstr "Supprimer définitivement"
+
+msgid "Cancel"
+msgstr "Annuler"
+
+msgid "Deleted item {}"
+msgstr "Élément supprimé {}"
