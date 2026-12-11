@@ -1210,6 +1210,14 @@ mod tests {
         value.replace('\\', "\\\\").replace('"', "\\\"")
     }
 
+    /// Escapes a filesystem path for interpolation into a Lua
+    /// single-quoted string: Windows temp paths contain backslashes
+    /// (`C:\Users\...`), which Lua would otherwise read as escape
+    /// sequences (invalid ones such as `\U` included).
+    fn lua_escape(value: &str) -> String {
+        value.chars().flat_map(|ch| ch.escape_debug()).collect()
+    }
+
     fn read_capability_block(scope: &str) -> String {
         format!(
             "[[capabilities]]\nkind = \"fs-read\"\nvalue = \"{}\"\n",
@@ -1846,7 +1854,10 @@ mod tests {
         );
         std::fs::write(
             src.join("main.lua"),
-            format!("return sovera.fs.read('{}')", data_file.display()),
+            format!(
+                "return sovera.fs.read('{}')",
+                lua_escape(&data_file.display().to_string())
+            ),
         )
         .expect("write entry script");
 
