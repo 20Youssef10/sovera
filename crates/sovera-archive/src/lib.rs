@@ -323,6 +323,13 @@ pub(crate) fn read_capped_limited(
     Ok(bytes)
 }
 
+/// Bounded producer channel pair for [`ChannelReader`]: the producer
+/// thread sends chunks (or a terminal error), the reader receives them.
+pub(crate) type ChunkChannel = (
+    std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>,
+    Receiver<io::Result<Vec<u8>>>,
+);
+
 /// A blocking [`Read`] fed by a producer thread over a bounded channel.
 ///
 /// Drivers whose entry streams borrow their archive (zip `ZipFile`, tar
@@ -349,10 +356,7 @@ impl ChannelReader {
 
     /// The bounded channel pair for a producer thread (capacity 4
     /// chunks, so the producer is at most ~128 KiB ahead of the reader).
-    pub(crate) fn channel() -> (
-        std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>,
-        Receiver<io::Result<Vec<u8>>>,
-    ) {
+    pub(crate) fn channel() -> ChunkChannel {
         std::sync::mpsc::sync_channel(4)
     }
 }

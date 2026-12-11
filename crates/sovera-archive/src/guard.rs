@@ -113,7 +113,7 @@ impl Limits {
     /// [`Limits::bomb_min_bytes`] it must also stay within
     /// [`Limits::max_ratio`] times the compressed size. Either breach
     /// alone refuses the archive (the former rule required both a
-    /// >1 GiB total *and* a >100x ratio, so realistic bombs at e.g.
+    /// \>1 GiB total *and* a >100x ratio, so realistic bombs at e.g.
     /// 900 MiB from a 1 KiB file, or ~2 GiB at just under 100x, mounted
     /// freely and were only refused once buffered).
     pub fn check_bomb(&self, compressed: u64, uncompressed: u64) -> Result<(), ArchiveError> {
