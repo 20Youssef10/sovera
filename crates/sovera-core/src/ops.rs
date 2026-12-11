@@ -1423,7 +1423,10 @@ mod tests {
         );
 
         // No bin, and the user opted out of trash-by-default.
-        let opted_out = BehaviourConfig { trash_by_default: false, ..Default::default() };
+        let opted_out = BehaviourConfig {
+            trash_by_default: false,
+            ..Default::default()
+        };
         let opted_out_plan = OpsEngine::plan_remove_with_policy(
             &entries,
             RemoveMode::Trash,
