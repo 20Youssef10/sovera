@@ -4,6 +4,7 @@
 package com.exapps.sovera;
 
 import android.app.Activity;
+import android.os.Build;
 import android.util.Log;
 import android.view.View;
 
@@ -40,6 +41,13 @@ public final class A11yBridge {
      * maintainer can find in logcat rather than an empty surface with no
      * trace anywhere. Injection also re-runs when the Activity instance
      * changed since the last successful injection.
+     *
+     * <p>API-level note: {@code View.getAccessibilityDelegate()} requires
+     * API 29 (Q), above {@code minSdk} 26, so the delegate check is guarded
+     * by {@code SDK_INT >= Q}. On API 26–28 the check cannot be performed
+     * and the code follows the no-delegate path below (proceeding to
+     * injection, exactly as a {@code null} delegate does on API 29+);
+     * API 29+ behaviour is unchanged.
      */
     public static void attach(Activity activity) {
         if (activity == null) {
@@ -53,7 +61,12 @@ public final class A11yBridge {
             if (injected && injectedActivity == activity) {
                 return;
             }
-            if (root.getAccessibilityDelegate() != null) {
+            // getAccessibilityDelegate() is API 29+ (see method docs): on
+            // API 26-28 the short-circuit skips the call entirely and
+            // execution falls through to the no-delegate path, identical
+            // to a null delegate on API 29+.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    && root.getAccessibilityDelegate() != null) {
                 Log.w("SoveraA11y",
                         "root view already has an accessibility delegate; "
                                 + "skipping AccessKit injection");
