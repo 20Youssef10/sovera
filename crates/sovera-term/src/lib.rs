@@ -17,7 +17,7 @@ use sovera_core::{CoreError, MountTable, Op, OpJournal, OperationPlan, OpsEngine
 use sovera_hash::{
     Algorithm, Hash, HashError, hash_reader, parse_checksum_file, render_checksum_line, verify_all,
 };
-use sovera_search::{find_names, grep_content};
+use sovera_search::{find_names_report, grep_content_report};
 use sovera_vfs::{ConflictPolicy, Entry, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath};
 
 mod archive;
@@ -760,21 +760,22 @@ struct FindLine<'a> {
     score: u32,
 }
 
-/// Searches entry names under each root with `sovera_search::find_names`.
+/// Searches entry names under each root with
+/// `sovera_search::find_names_report`.
 ///
 /// When `glob` is true the pattern is a shell-style name glob; otherwise it is
 /// scored as a fuzzy subsequence. `max_depth` counts generations of children.
 /// With `jsonl`, each match is one JSON object carrying `path`, `name` and
 /// `score`; otherwise one `path<TAB>name<TAB>score` line is printed per match.
 ///
-/// Roots are searched independently: a root that fails (missing,
-/// unreadable, invalid) no longer discards the matches already found
-/// under earlier roots — they are still emitted (valid JSON Lines in
-/// `jsonl` mode) and the command returns [`CliError::Partial`] with
-/// the first root's error, so the exit code is non-zero (audit M-14).
-/// Failures *inside* a root are still all-or-nothing: `find_names`
-/// walks in `sovera-search`, which aborts on its first unreadable
-/// subtree and returns no partial matches for that root.
+/// Roots are searched independently, and failures *inside* a root
+/// are diagnostics, not aborts (audit M-14/M-19): a root that cannot
+/// be read at all, or a subtree the walk could not read, no longer
+/// discards matches already found — they are still emitted (valid
+/// JSON Lines in `jsonl` mode; diagnostics surface via the error
+/// message on stderr, keeping the stream pure) and the command
+/// returns [`CliError::Partial`] with the first failure's error, so
+/// the exit code is non-zero.
 ///
 /// # Errors
 ///
@@ -798,8 +799,17 @@ pub async fn run_find(
     for root in roots {
         let found = match VfsPath::parse(root).map_err(CliError::from) {
             Ok(path) => match resolve_backend(&path) {
-                Ok(backend) => match find_names(&*backend, &path, pattern, glob, max_depth).await {
-                    Ok(found) => found,
+                Ok(backend) => match find_names_report(&*backend, &path, pattern, glob, max_depth)
+                    .await
+                {
+                    Ok(report) => {
+                        if first_error.is_none()
+                            && let Some(diagnostic) = report.diagnostics.first()
+                        {
+                            first_error = Some(CliError::from(diagnostic.error.clone()));
+                        }
+                        report.matches
+                    }
                     Err(error) => {
                         if first_error.is_none() {
                             first_error = Some(CliError::from(error));
@@ -858,17 +868,19 @@ struct GrepLine<'a> {
     text: &'a str,
 }
 
-/// Searches file contents under `root` with `sovera_search::grep_content`.
+/// Searches file contents under `root` with
+/// `sovera_search::grep_content_report`.
 ///
 /// `pattern` is a regular expression. Files larger than 1 MiB, binary files
 /// and directories deeper than `max_depth` are skipped. With `jsonl`, each
 /// match is one JSON object carrying `path`, `line`, `column` and `text`;
 /// otherwise one `path:line:column:text` line is printed per match.
 ///
-/// Unlike `tree`/`du`, an unreadable subtree inside the root still
-/// aborts the search with no partial matches: the walk lives in
-/// `sovera-search`, which returns no partial results on error (audit
-/// M-14 residual, owned by that crate).
+/// Unreadable files/subtrees inside the root are diagnostics, not
+/// aborts (audit M-14/M-19): every other match is still emitted
+/// (valid JSON Lines in `jsonl` mode) and the command returns
+/// [`CliError::Partial`] with the first diagnostic's error, so the
+/// exit code is non-zero while the output stream stays pure.
 ///
 /// # Errors
 ///
@@ -883,10 +895,11 @@ pub async fn run_grep(
 ) -> Result<String, CliError> {
     let path = VfsPath::parse(root)?;
     let backend = resolve_backend(&path)?;
-    let matches = grep_content(&*backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
+    let report =
+        grep_content_report(&*backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
 
     let mut output = String::new();
-    for found in matches {
+    for found in report.matches {
         if jsonl {
             output.push_str(&json_line(&GrepLine {
                 schema_version: SCHEMA_VERSION,
@@ -906,7 +919,13 @@ pub async fn run_grep(
             ));
         }
     }
-    Ok(output)
+    match report.diagnostics.first() {
+        Some(diagnostic) => Err(CliError::with_output(
+            output,
+            CliError::from(diagnostic.error.clone()),
+        )),
+        None => Ok(output),
+    }
 }
 
 // ---------------------------------------------------------------------------

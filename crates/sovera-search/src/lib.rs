@@ -12,10 +12,20 @@
 //! [`fuzzy_filter`] ranks in-memory candidates, [`find_names`] walks a
 //! [`sovera_vfs::VfsBackend`] tree by name (glob or fuzzy), and
 //! [`grep_content`] searches file contents with a bounded, binary-aware read.
+//!
+//! Walks are skip-and-report (audit M-19): an unreadable subtree or
+//! file becomes a [`SearchDiagnostic`] and the search continues with
+//! its siblings instead of aborting with zero results. The
+//! diagnostics-carrying entry points are [`find_names_report`] and
+//! [`grep_content_report`]; only a failure to read the root itself (or
+//! an invalid pattern) is a hard [`VfsError`]. Internally the walk
+//! streams entry-by-entry (one directory listing at a time) rather
+//! than materialising the whole tree before matching; the public
+//! report still collects matches into a `Vec`, bounded by the number
+//! of matches plus diagnostics, which a streaming public API would
+//! only move to the caller.
 
 #![forbid(unsafe_code)]
-
-use std::path::Path;
 
 use regex::Regex;
 use sovera_vfs::{Entry, EntryKind, VfsBackend, VfsError, VfsPath};
@@ -110,6 +120,54 @@ pub struct NameMatch {
     pub score: u32,
 }
 
+/// One skipped entry or subtree from a [`find_names_report`] /
+/// [`grep_content_report`] walk: the path that could not be read (or
+/// joined) and the backend error it produced. Diagnostics are how a
+/// caller distinguishes a complete result from a partial one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchDiagnostic {
+    /// Directory or file that failed.
+    pub path: VfsPath,
+    /// The backend error, typed so callers can map it (for example to
+    /// a CLI exit code) without string matching.
+    pub error: VfsError,
+}
+
+/// Result of [`find_names_report`]: every match found, plus one
+/// diagnostic per skipped subtree/entry. `diagnostics` empty means
+/// the walk was complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindReport {
+    /// Matching entries, in deterministic walk order.
+    pub matches: Vec<NameMatch>,
+    /// Subtrees/entries skipped because they could not be read.
+    pub diagnostics: Vec<SearchDiagnostic>,
+}
+
+impl FindReport {
+    /// Whether the walk read everything it was asked to read.
+    pub fn is_complete(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+}
+
+/// Result of [`grep_content_report`]: every match found, plus one
+/// diagnostic per unreadable subtree or file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepReport {
+    /// Matching lines, in walk order.
+    pub matches: Vec<ContentMatch>,
+    /// Subtrees/files skipped because they could not be read.
+    pub diagnostics: Vec<SearchDiagnostic>,
+}
+
+impl GrepReport {
+    /// Whether the walk read everything it was asked to read.
+    pub fn is_complete(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+}
+
 /// One matching line returned by [`grep_content`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentMatch {
@@ -166,22 +224,28 @@ pub fn fuzzy_filter(names: &[String], pattern: &str) -> Vec<(usize, u32)> {
 /// hidden-file policy using the `hidden` flag on `Entry`. The sole exception is
 /// a `.git` directory, which is never reported or descended into. Symlinks are
 /// not followed, so walks cannot loop.
-pub async fn find_names(
+///
+/// Unreadable subtrees no longer abort the search (audit M-19): they
+/// are collected as [`SearchDiagnostic`]s in the returned
+/// [`FindReport`] and siblings keep matching. Only an invalid glob
+/// pattern or a failure to read `root` itself is a hard error.
+pub async fn find_names_report(
     backend: &dyn VfsBackend,
     root: &VfsPath,
     pattern: &str,
     glob: bool,
     max_depth: usize,
-) -> Result<Vec<NameMatch>, VfsError> {
+) -> Result<FindReport, VfsError> {
     let globber = if glob {
         Some(glob_regex(pattern)?)
     } else {
         None
     };
-    let entries = walk_entries(backend, root, max_depth).await?;
+    let mut walk = WalkIter::new(backend, root, max_depth);
 
-    let mut results = Vec::new();
-    for (_, path, entry) in entries {
+    let mut matches = Vec::new();
+    while let Some(item) = walk.next().await {
+        let (_, path, entry) = item?;
         let score = match &globber {
             Some(regex) => {
                 if regex.is_match(&entry.name) {
@@ -195,13 +259,35 @@ pub async fn find_names(
                 None => continue,
             },
         };
-        results.push(NameMatch {
+        matches.push(NameMatch {
             path,
             name: entry.name,
             score,
         });
     }
-    Ok(results)
+    Ok(FindReport {
+        matches,
+        diagnostics: walk.diagnostics,
+    })
+}
+
+/// Matching entry names under `root`; see [`find_names_report`] for
+/// the full contract.
+///
+/// Compatibility wrapper: diagnostics are dropped, so a partial
+/// result is indistinguishable from a complete one through this
+/// signature. Prefer [`find_names_report`] wherever a caller can act
+/// on skipped subtrees.
+pub async fn find_names(
+    backend: &dyn VfsBackend,
+    root: &VfsPath,
+    pattern: &str,
+    glob: bool,
+    max_depth: usize,
+) -> Result<Vec<NameMatch>, VfsError> {
+    Ok(find_names_report(backend, root, pattern, glob, max_depth)
+        .await?
+        .matches)
 }
 
 /// Searches the contents of regular files under `root` with a regex.
@@ -217,6 +303,50 @@ pub async fn find_names(
 /// Each match yields one [`ContentMatch`] carrying the whole line, its 1-based
 /// line number and the 1-based column of the match start. Multiple matches on
 /// one line produce multiple entries.
+///
+/// Unreadable subtrees and files no longer abort the search (audit
+/// M-19): they become [`SearchDiagnostic`]s in the returned
+/// [`GrepReport`] and every other file still contributes its matches.
+/// Only an invalid pattern or a failure to read `root` itself is a
+/// hard error.
+pub async fn grep_content_report(
+    backend: &dyn VfsBackend,
+    root: &VfsPath,
+    pattern: &str,
+    max_depth: usize,
+    max_file_bytes: u64,
+) -> Result<GrepReport, VfsError> {
+    let regex = Regex::new(pattern).map_err(|error| {
+        VfsError::InvalidPath(format!("invalid search pattern '{pattern}': {error}"))
+    })?;
+    let mut walk = WalkIter::new(backend, root, max_depth);
+
+    let mut matches = Vec::new();
+    while let Some(item) = walk.next().await {
+        let (_, path, entry) = item?;
+        if entry.kind != EntryKind::File || entry.size > max_file_bytes {
+            continue;
+        }
+        match grep_file(backend, &path, &regex, max_file_bytes).await {
+            Ok(mut file_matches) => matches.append(&mut file_matches),
+            // Recorded on the walk itself so subtree and per-file
+            // diagnostics stay in true encounter order.
+            Err(error) => walk.diagnostics.push(SearchDiagnostic { path, error }),
+        }
+    }
+    Ok(GrepReport {
+        matches,
+        diagnostics: walk.diagnostics,
+    })
+}
+
+/// Matching lines under `root`; see [`grep_content_report`] for the
+/// full contract.
+///
+/// Compatibility wrapper: diagnostics are dropped, so a partial
+/// result is indistinguishable from a complete one through this
+/// signature. Prefer [`grep_content_report`] wherever a caller can
+/// act on skipped files/subtrees.
 pub async fn grep_content(
     backend: &dyn VfsBackend,
     root: &VfsPath,
@@ -224,19 +354,11 @@ pub async fn grep_content(
     max_depth: usize,
     max_file_bytes: u64,
 ) -> Result<Vec<ContentMatch>, VfsError> {
-    let regex = Regex::new(pattern).map_err(|error| {
-        VfsError::InvalidPath(format!("invalid search pattern '{pattern}': {error}"))
-    })?;
-    let entries = walk_entries(backend, root, max_depth).await?;
-
-    let mut results = Vec::new();
-    for (_, path, entry) in entries {
-        if entry.kind != EntryKind::File || entry.size > max_file_bytes {
-            continue;
-        }
-        results.extend(grep_file(backend, &path, &regex, max_file_bytes).await?);
-    }
-    Ok(results)
+    Ok(
+        grep_content_report(backend, root, pattern, max_depth, max_file_bytes)
+            .await?
+            .matches,
+    )
 }
 
 /// Translates a `*`/`?` glob into an anchored, strictly escaped regex.
@@ -274,38 +396,111 @@ fn glob_regex(pattern: &str) -> Result<Regex, VfsError> {
     })
 }
 
-/// Walks the tree once, returning `(depth, path, entry)` for each visited
-/// child. Shared by name and content search so both obey identical depth and
-/// `.git` pruning rules.
-async fn walk_entries(
-    backend: &dyn VfsBackend,
-    root: &VfsPath,
+/// Pull-based tree walk shared by name and content search, so both
+/// obey identical depth and `.git` pruning rules.
+///
+/// Entries stream one directory listing at a time (no whole-tree
+/// materialisation before matching, audit M-19): each [`WalkIter::next`]
+/// yields the next `(depth, path, entry)` in the same deterministic
+/// pre-order the old collecting walk produced. Only the root's own
+/// listing error is returned as `Err`; unreadable subtrees and
+/// unjoinable entry names are recorded in `diagnostics` and skipped,
+/// so siblings always continue.
+struct WalkIter<'a> {
+    backend: &'a dyn VfsBackend,
     max_depth: usize,
-) -> Result<Vec<(usize, VfsPath, Entry)>, VfsError> {
-    let mut visited = Vec::new();
-    let mut stack = vec![(root.clone(), 0usize)];
+    /// Directories still to list, deepest last-in first-out, each with
+    /// the depth its *children* will be yielded at.
+    stack: Vec<(VfsPath, usize)>,
+    /// Entries of the directory currently being yielded, in order.
+    pending: std::collections::VecDeque<(usize, VfsPath, Entry)>,
+    /// Skipped subtrees/entries, in encounter order.
+    diagnostics: Vec<SearchDiagnostic>,
+    /// True until the root listing has been attempted: that first
+    /// failure is a hard error, later ones are diagnostics.
+    root_pending: bool,
+}
 
-    while let Some((directory, depth)) = stack.pop() {
-        let mut entries = backend.read_dir(&directory).await?;
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
-
-        let mut descendants = Vec::new();
-        for entry in entries {
-            if entry.kind == EntryKind::Dir && entry.name == ".git" {
-                continue;
-            }
-            let child = VfsPath::local(Path::new(directory.as_str()).join(&entry.name));
-            if entry.kind == EntryKind::Dir && depth < max_depth {
-                descendants.push(child.clone());
-            }
-            visited.push((depth, child, entry));
-        }
-        // Push in reverse so the LIFO stack pops directories in name order.
-        for child in descendants.into_iter().rev() {
-            stack.push((child, depth + 1));
+impl<'a> WalkIter<'a> {
+    fn new(backend: &'a dyn VfsBackend, root: &VfsPath, max_depth: usize) -> Self {
+        Self {
+            backend,
+            max_depth,
+            stack: vec![(root.clone(), 0)],
+            pending: std::collections::VecDeque::new(),
+            diagnostics: Vec::new(),
+            root_pending: true,
         }
     }
-    Ok(visited)
+
+    async fn next(&mut self) -> Option<Result<(usize, VfsPath, Entry), VfsError>> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(Ok(item));
+            }
+            let (directory, depth) = self.stack.pop()?;
+            let is_root_listing = self.root_pending;
+            self.root_pending = false;
+            let mut entries = match self.backend.read_dir(&directory).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    if is_root_listing {
+                        return Some(Err(error));
+                    }
+                    self.diagnostics
+                        .push(SearchDiagnostic { path: directory, error });
+                    continue;
+                }
+            };
+            entries.sort_by(|left, right| left.name.cmp(&right.name));
+
+            let mut descendants = Vec::new();
+            for entry in entries {
+                if entry.kind == EntryKind::Dir && entry.name == ".git" {
+                    continue;
+                }
+                // Entry names come from the backend and are untrusted
+                // path material: anything that is not one plain
+                // component is skipped with a diagnostic rather than
+                // joined into a path that could escape `directory`.
+                // (A real backend never reports `/` or `..` inside a
+                // single entry name; this guards hostile ones.)
+                if entry.name.is_empty()
+                    || entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.contains('/')
+                {
+                    self.diagnostics.push(SearchDiagnostic {
+                        path: directory.clone(),
+                        error: VfsError::InvalidPath(format!(
+                            "backend reported unusable entry name '{}' in {directory}",
+                            entry.name
+                        )),
+                    });
+                    continue;
+                }
+                // Scheme-aware join (audit H-11): archive/SAF children
+                // keep their URI form instead of being flattened
+                // through a local OS path.
+                let child = match directory.join(&entry.name) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        self.diagnostics
+                            .push(SearchDiagnostic { path: directory.clone(), error });
+                        continue;
+                    }
+                };
+                if entry.kind == EntryKind::Dir && depth < self.max_depth {
+                    descendants.push(child.clone());
+                }
+                self.pending.push_back((depth, child, entry));
+            }
+            // Push in reverse so the LIFO stack pops directories in name order.
+            for child in descendants.into_iter().rev() {
+                self.stack.push((child, depth + 1));
+            }
+        }
+    }
 }
 
 /// Reads one file through the async backend and finds all regex matches.
@@ -411,9 +606,16 @@ mod tests {
 mod search_tests {
     use std::time::Instant;
 
-    use sovera_vfs::{LocalBackend, VfsPath};
+    use sovera_vfs::{
+        BackendCaps, ConflictPolicy, Entry, LocalBackend, RemoveMode, VfsBackend, VfsError,
+        VfsPath,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite};
 
-    use super::{ContentMatch, find_names, fuzzy_filter, grep_content};
+    use super::{
+        ContentMatch, find_names, find_names_report, fuzzy_filter, grep_content,
+        grep_content_report,
+    };
 
     #[test]
     fn fuzzy_filter_sorts_by_score_then_index() {
@@ -578,6 +780,187 @@ mod search_tests {
                 column: 1,
                 text: "needle".to_owned(),
             }
+        );
+    }
+
+    /// A `LocalBackend` that refuses one directory listing and one
+    /// file open, so skip-and-report behaviour can be exercised
+    /// deterministically on every platform (no chmod, no rootuser
+    /// surprises).
+    struct GuardedBackend {
+        inner: LocalBackend,
+        blocked_dir_suffix: String,
+        blocked_file_suffix: String,
+    }
+
+    impl GuardedBackend {
+        fn new(blocked_dir_suffix: &str, blocked_file_suffix: &str) -> Self {
+            Self {
+                inner: LocalBackend::new(),
+                blocked_dir_suffix: blocked_dir_suffix.to_owned(),
+                blocked_file_suffix: blocked_file_suffix.to_owned(),
+            }
+        }
+    }
+
+    impl VfsBackend for GuardedBackend {
+        fn scheme(&self) -> &'static str {
+            self.inner.scheme()
+        }
+
+        fn capabilities(&self) -> BackendCaps {
+            self.inner.capabilities()
+        }
+
+        async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+            if path.as_str().ends_with(&self.blocked_dir_suffix) {
+                return Err(VfsError::PermissionDenied(format!(
+                    "{path}: permission denied (test fixture)"
+                )));
+            }
+            self.inner.read_dir(path).await
+        }
+
+        async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
+            self.inner.metadata(path).await
+        }
+
+        async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+            self.inner.create_dir(path, recursive).await
+        }
+
+        async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
+            self.inner.remove(path, mode).await
+        }
+
+        async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+            self.inner.rename(from, to).await
+        }
+
+        async fn copy_file(
+            &self,
+            from: &VfsPath,
+            to: &VfsPath,
+            policy: ConflictPolicy,
+        ) -> Result<u64, VfsError> {
+            self.inner.copy_file(from, to, policy).await
+        }
+
+        async fn open_read(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+            if path.as_str().ends_with(&self.blocked_file_suffix) {
+                return Err(VfsError::PermissionDenied(format!(
+                    "{path}: permission denied (test fixture)"
+                )));
+            }
+            self.inner.open_read(path).await
+        }
+
+        async fn open_write(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+            self.inner.open_write(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn find_report_skips_unreadable_subtree_and_keeps_siblings() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        std::fs::write(directory.path().join("alpha.rs"), b"x").expect("write alpha");
+        std::fs::write(directory.path().join("zeta.rs"), b"x").expect("write zeta");
+        std::fs::create_dir(directory.path().join("secret")).expect("create secret dir");
+        std::fs::write(directory.path().join("secret").join("inner.rs"), b"x")
+            .expect("write inner");
+
+        let backend = GuardedBackend::new("secret", "never-matches");
+        let root = VfsPath::local(directory.path());
+        let report = find_names_report(&backend, &root, "*.rs", true, 3)
+            .await
+            .expect("partial search still succeeds");
+
+        let names: Vec<&str> = report.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha.rs", "zeta.rs"]);
+        assert!(!report.is_complete());
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(report.diagnostics[0].path.as_str().ends_with("secret"));
+        assert!(matches!(
+            report.diagnostics[0].error,
+            VfsError::PermissionDenied(_)
+        ));
+
+        // The legacy wrapper drops diagnostics but keeps the matches.
+        let wrapped = find_names(&backend, &root, "*.rs", true, 3)
+            .await
+            .expect("wrapper search");
+        assert_eq!(wrapped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn grep_report_keeps_matches_around_unreadable_file_and_subtree() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        std::fs::write(directory.path().join("good.txt"), b"needle\n").expect("write good");
+        std::fs::write(directory.path().join("blocked.txt"), b"needle\n")
+            .expect("write blocked");
+        std::fs::create_dir(directory.path().join("secret")).expect("create secret dir");
+        std::fs::write(directory.path().join("secret").join("inner.txt"), b"needle\n")
+            .expect("write inner");
+        std::fs::create_dir(directory.path().join("sub")).expect("create sub dir");
+        std::fs::write(directory.path().join("sub").join("also.txt"), b"needle\n")
+            .expect("write also");
+
+        let backend = GuardedBackend::new("secret", "blocked.txt");
+        let root = VfsPath::local(directory.path());
+        let report = grep_content_report(&backend, &root, "needle", 3, 1024)
+            .await
+            .expect("partial grep still succeeds");
+
+        let paths: Vec<&str> = report.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with("good.txt")), "{paths:?}");
+        assert!(
+            paths.iter().any(|path| path.ends_with("also.txt")),
+            "{paths:?}"
+        );
+        assert!(!report.is_complete());
+        assert_eq!(report.diagnostics.len(), 2);
+        assert!(
+            report.diagnostics[0].path.as_str().ends_with("blocked.txt"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.diagnostics[1].path.as_str().ends_with("secret"));
+
+        let wrapped = grep_content(&backend, &root, "needle", 3, 1024)
+            .await
+            .expect("wrapper grep");
+        assert_eq!(wrapped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reports_still_hard_fail_on_root_and_pattern_errors() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let backend = LocalBackend::new();
+        let missing = VfsPath::local(directory.path().join("does-not-exist"));
+
+        let find_error = find_names_report(&backend, &missing, "*", true, 1).await;
+        assert!(
+            matches!(find_error, Err(VfsError::NotFound(_))),
+            "{find_error:?}"
+        );
+        let grep_error = grep_content_report(&backend, &missing, "needle", 1, 1024).await;
+        assert!(
+            matches!(grep_error, Err(VfsError::NotFound(_))),
+            "{grep_error:?}"
+        );
+
+        let root = VfsPath::local(directory.path());
+        let pattern_error = grep_content_report(&backend, &root, "(", 1, 1024).await;
+        assert!(
+            matches!(pattern_error, Err(VfsError::InvalidPath(_))),
+            "{pattern_error:?}"
         );
     }
 }
