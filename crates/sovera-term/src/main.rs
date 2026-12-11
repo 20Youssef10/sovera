@@ -25,6 +25,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
+use sovera_core::MountTable;
 use sovera_term::{
     CliError, run_archive_extract, run_archive_list, run_cp, run_doctor, run_du, run_ext_disable,
     run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry, run_ext_invoke,
@@ -693,7 +694,21 @@ fn launch_tui(path: &str) -> ExitCode {
         Ok(root) => root,
         Err(error) => return emit_err(CliError::from(error)),
     };
-    emit_tui_outcome(sovera_tui::run(root))
+    emit_tui_outcome(sovera_tui::run_with_mounts(root, launch_mounts()))
+}
+
+/// Mount table for interactive launches (TUI and picker).
+///
+/// Built the same way the `archive` commands build theirs
+/// (`MountTable::with_local_backend()` as the base — see
+/// `mount_backend` in the archive module, which then registers one
+/// mounted archive): interactive launches carry no mount-spec
+/// argument, so there is no archive file to register and only the
+/// local scheme resolves here. Archive/SAF roots therefore fail
+/// closed with a typed backend error in the TUI rather than being
+/// misread as OS paths, until a mount-spec launch argument exists.
+fn launch_mounts() -> MountTable {
+    MountTable::with_local_backend()
 }
 
 /// Runs the directory picker and prints each chosen path on its own line.
@@ -707,9 +722,9 @@ fn run_pick(multi: bool, dir: bool) -> ExitCode {
         Err(error) => return emit_err(CliError::from(error)),
     };
     let outcome = if dir {
-        sovera_tui::run_picker_dirs_only(root)
+        sovera_tui::run_picker_dirs_only_with_mounts(root, launch_mounts())
     } else {
-        sovera_tui::run_picker(root)
+        sovera_tui::run_picker_with_mounts(root, launch_mounts())
     };
     match outcome {
         Ok(Some(paths)) if !paths.is_empty() => {

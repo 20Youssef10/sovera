@@ -103,24 +103,12 @@ fn gui_face_never_constructs_concrete_backends_or_lists_os_directories() {
 }
 
 #[test]
-fn gui_preview_bypass_is_ratcheted_to_the_one_known_site() {
-    // KNOWN REMAINING BYPASS (audit H1), owned by the GUI preview
-    // slice, not yet routed through the facade:
-    // `preview_for_row` in gui/app/src/preview.rs joins an OS path and
-    // calls `sovera_preview::preview_for`, bypassing `Session`/mounts
-    // and degrading for SAF/archive roots. The VFS-friendly
-    // `preview_for_bytes` exists in sovera-preview.
-    //
-    // Ratchet: allow at most that one call site. When the preview is
-    // routed through a backend read + `preview_for_bytes`, this count
-    // drops to zero and the allowance below should be deleted (the
-    // assertion still passes, forcing a conscious tightening).
-    let hits = occurrence_lines(&production_text("gui/app/src/preview.rs"), "preview_for(");
-    assert!(
-        hits.len() <= 1,
-        "facade guard: gui/app/src/preview.rs gained preview_for( call \
-         sites at lines {hits:?}; new previews must go through \
-         sovera_core sessions + sovera_preview::preview_for_bytes, \
-         not direct OS-path preview_for"
-    );
+fn gui_preview_never_uses_os_path_preview() {
+    // Former bypass site (audit H1), now closed: the GUI preview
+    // resolves its backend through the mount table and feeds bytes
+    // to `sovera_preview::preview_for_bytes`. The OS-path entry point
+    // `preview_for(` must not creep back into the face — zero sites
+    // are permitted (this was a one-site ratchet until the frontend
+    // slice routed the preview through the backend seam).
+    assert_absent("gui/app/src/preview.rs", "preview_for(");
 }

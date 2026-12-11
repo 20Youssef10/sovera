@@ -1871,20 +1871,99 @@ pub fn run_picker_with_mounts(
 
 /// Variant of [`run_picker`] that keeps only directory selections.
 ///
-/// An empty result after filtering is reported as `None`, which the CLI maps
-/// to the cancel/empty exit code.
+/// Listings and the directory filter resolve through a
+/// `MountTable::with_local_backend()` table, so local behaviour is
+/// exactly as before (including following a symlinked directory,
+/// matching the historical `Path::is_dir` filter). An empty result
+/// after filtering is reported as `None`, which the CLI maps to the
+/// cancel/empty exit code.
 ///
 /// # Errors
 ///
 /// Returns [`TuiError`] when terminal setup or an operation fails.
 pub fn run_picker_dirs_only(root: VfsPath) -> Result<Option<Vec<VfsPath>>, TuiError> {
-    let picked = run_picker(root)?;
-    Ok(picked.map(|paths| {
-        paths
-            .into_iter()
-            .filter(|path| std::path::Path::new(path.as_str()).is_dir())
-            .collect()
-    }))
+    run_picker_dirs_only_with_mounts(root, MountTable::with_local_backend())
+}
+
+/// [`run_picker_dirs_only`] resolving through an injected
+/// [`MountTable`], so directory selections can come from mounted
+/// archive/SAF roots too. The filter asks the resolved backend for
+/// metadata instead of consulting the local OS path.
+pub fn run_picker_dirs_only_with_mounts(
+    root: VfsPath,
+    mounts: MountTable,
+) -> Result<Option<Vec<VfsPath>>, TuiError> {
+    let picked = run_picker_with_mounts(root, mounts.clone())?;
+    Ok(picked.map(|paths| filter_directories(&mounts, paths)))
+}
+
+/// Keeps only the picked paths that `mounts` reports as directories.
+///
+/// Runs on a scoped worker thread with its own current-thread
+/// runtime (the same bridge pattern as `engine` listings), so calling
+/// this from a Tokio test never nests runtimes. If the worker cannot
+/// run at all, filtering falls back to the historical local
+/// `Path::is_dir` check, which is exact for local paths.
+fn filter_directories(mounts: &MountTable, paths: Vec<VfsPath>) -> Vec<VfsPath> {
+    let joined = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime.block_on(async move {
+                let mut kept = Vec::new();
+                for path in paths {
+                    if is_directory_via_mounts(mounts, &path).await {
+                        kept.push(path);
+                    }
+                }
+                kept
+            }),
+            Err(_) => paths
+                .into_iter()
+                .filter(|path| std::path::Path::new(path.as_str()).is_dir())
+                .collect(),
+        });
+        worker.join()
+    });
+    joined.unwrap_or_default()
+}
+
+/// Whether `mounts` reports `path` as a directory, following symlink
+/// components the way `Path::is_dir` does for local paths (so a
+/// symlinked directory selection still counts, via its target).
+async fn is_directory_via_mounts(mounts: &MountTable, path: &VfsPath) -> bool {
+    let mut current = path.clone();
+    for _ in 0..8 {
+        let Ok(backend) = mounts.backend_for(&current) else {
+            return false;
+        };
+        let Ok(entry) = backend.metadata(&current).await else {
+            return false;
+        };
+        match entry.kind {
+            EntryKind::Dir => return true,
+            EntryKind::Symlink {
+                target: Some(target),
+            } => {
+                let Some(next) = resolve_link_target(&current, &target) else {
+                    return false;
+                };
+                current = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Resolves a relative symlink target against the link's parent path.
+fn resolve_link_target(link: &VfsPath, target: &str) -> Option<VfsPath> {
+    if target.starts_with('/') {
+        return VfsPath::parse(target).ok();
+    }
+    match link.as_str().rsplit_once('/') {
+        Some(("", _)) => VfsPath::parse(&format!("/{target}")).ok(),
+        Some((parent, _)) => VfsPath::parse(&format!("{parent}/{target}")).ok(),
+        None => VfsPath::parse(target).ok(),
+    }
 }
 
 /// Applies every queued extensions-panel action to `manager` (when it could
