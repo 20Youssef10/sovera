@@ -192,19 +192,23 @@ pub type SafResultSink = Arc<dyn Fn(SafResult) + Send + Sync>;
 /// `Intent.FLAG_GRANT_READ_URI_PERMISSION`: mirrors
 /// `sovera_gui_native::android::contract::SAF_GRANT_READ` (kept local for
 /// the same seam-mirroring reason as the shapes above).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const SAF_GRANT_READ: i32 = 1;
 
 /// `Intent.FLAG_GRANT_WRITE_URI_PERMISSION`: mirrors
 /// `sovera_gui_native::android::contract::SAF_GRANT_WRITE`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const SAF_GRANT_WRITE: i32 = 2;
 
 /// Builds the backend capability envelope from a delivered root's flags.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn saf_caps_from_flags(write: bool, persist: bool, list_tree: bool) -> SafCaps {
     SafCaps::new(write, persist, list_tree)
 }
 
 /// Capabilities only ever grow while roots accumulate; a revoked root rebuilds
 /// the backend from scratch instead of subtracting from this union.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn merge_saf_caps(current: SafCaps, added: SafCaps) -> SafCaps {
     SafCaps::new(
         current.write || added.write,
@@ -219,6 +223,7 @@ pub fn merge_saf_caps(current: SafCaps, added: SafCaps) -> SafCaps {
 /// carry a `/tree/` segment (`content://…/tree/…`), unlike document URIs
 /// (`content://…/document/…`). Only the segment position is inspected; the
 /// opaque remainder is never interpreted (or logged).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn is_tree_uri(uri: &str) -> bool {
     uri.contains("/tree/")
 }
@@ -242,6 +247,7 @@ pub fn is_tree_uri(uri: &str) -> bool {
 /// write-capable root shrinks `write` back to false instead of letting the
 /// backend claim write session-wide. An empty retained set is
 /// `SafCaps::none()` regardless of any flags supplied for other URIs.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn restored_caps(
     granted_flags: &BTreeMap<String, i32>,
     retained: &BTreeSet<String>,
