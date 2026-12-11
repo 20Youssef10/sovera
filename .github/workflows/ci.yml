@@ -122,9 +122,12 @@ jobs:
           import json, sys
           data = json.loads(sys.argv[1])
           assert data["schema_version"] == 1, data
-          names = {e["name"] for e in data["entries"]}
+          assert data["command"] == "ls", data
+          assert data["dry_run"] is False, data
+          entries = data["result"]["entries"]
+          names = {e["name"] for e in entries}
           assert "Cargo.toml" in names, names
-          for entry in data["entries"]:
+          for entry in entries:
               missing = {"name", "kind", "size", "hidden", "read_only"} - set(entry)
               assert not missing, (missing, entry)
           PY
@@ -137,14 +140,21 @@ jobs:
           # M5 CLI faces (ADR-0017 D5/D7): ext list and doctor JSON contracts.
           # A throwaway config dir keeps the assertion independent of the
           # runner's real ~/.config; no companion is installed in smoke, so
-          # wasm_host "absent" is the expected (accepted) value here.
+          # wasm_host "absent" is the expected (accepted) value here — but
+          # doctor exits 5 for an absent companion (it gates scripts), so
+          # capture its output tolerating 0 or 5 like the missing-path
+          # check above, then assert the enveloped shape.
           export SOVERA_CONFIG_DIR=$(mktemp -d)
           ext=$(cargo run --quiet --locked -p sovera-term -- ext list --json)
           printf '%s\n' "$ext"
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; assert d["command"]=="ext.list", d; assert isinstance(d["result"]["extensions"], list), d' "$ext"
+          set +e
           doctor=$(cargo run --quiet --locked -p sovera-term -- doctor --json)
+          doctor_code=$?
+          set -e
+          test "$doctor_code" -eq 0 -o "$doctor_code" -eq 5 || { echo "expected exit 0 or 5 for doctor, got $doctor_code"; exit 1; }
           printf '%s\n' "$doctor"
-          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; assert d["wasm_host"] in ("available","absent"), d; assert "version" in d, d' "$doctor"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"]==1, d; assert d["command"]=="doctor", d; assert d["dry_run"] is False, d; assert d["result"]["wasm_host"] in ("available","absent"), d; assert "version" in d["result"], d' "$doctor"
           unset SOVERA_CONFIG_DIR
 
           # M5 archive CLI: a stored-entry ZIP generated in-test must list.
