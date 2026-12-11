@@ -48,6 +48,34 @@ label values are unchanged.
   "This folder is empty" with nothing tappable; the button fires the
   existing `saf-pick-tree` action. No inventoried msgid names this action.
   Follow-up: none — externalised in all catalogues; no Rust edits.
+- **2026-12-11 — break-glass: Rust-face literal ceilings raised —
+  `crates/sovera-term/src` 868 → 1187, `crates/sovera-tui/src` 222 → 272,
+  `gui/app/src` 285 → 341 (CI run 48715470812).**
+  - File(s): the 2026-12-11 audit fix waves across `crates/sovera-term/src`,
+    `crates/sovera-tui/src` and `gui/app/src` — CLI honesty / extension
+    invoke surfaces, facade and mount wiring, TUI identity marks and
+    worker caches, GUI preview and features.
+  - String(s): the new hardcoded literals those slices added (production
+    code and in-file `#[cfg(test)]` tests alike — see counting note below).
+    **No `@tr("…")` msgid was added or changed**: the inventory stays at
+    74 msgids and all six catalogues still cover them (checks (a)/(b) pass).
+  - Justification: check (c) is a tripwire, not a translation inventory.
+    `check_string_freeze.py` counts every `"…"` token the regex finds in
+    every `.rs` file under the three `src/` trees — production literals,
+    test-module literals, and quoted strings inside comments/doc-comments
+    all count identically, so the frozen ceilings measure *hardcoded-literal
+    growth in the Rust faces*, not untranslated user-visible UI strings.
+    The audit fix waves unavoidably added such literals (error/JSON-field
+    strings, test fixtures and assertions) while fixing safety/correctness
+    defects; refusing the ceiling raise would either block those fixes or
+    force gaming the counter. The GUI Slint strings themselves are unchanged
+    and remain fully externalised in all catalogues.
+  - Follow-up: ceilings above are the new frozen maxima (appendix updated
+    to match, counted with `check_string_freeze.py --print-counts`); any
+    further increase still needs a break-glass entry here first. Full
+    externalisation of the Rust faces remains M7 work (ADR-0018 D1C) — until
+    then `cargo`-side user-visible strings stay English-only by design and
+    must not be described as translated.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -156,6 +184,6 @@ fails if a count *increases* without a break-glass entry above.
 
 | directory | frozen literal count |
 |---|---|
-| crates/sovera-term/src | 868 |
-| crates/sovera-tui/src | 222 |
-| gui/app/src | 285 |
+| crates/sovera-term/src | 1187 |
+| crates/sovera-tui/src | 272 |
+| gui/app/src | 341 |
