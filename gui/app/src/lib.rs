@@ -526,7 +526,7 @@ fn wire_callbacks(
                 return;
             };
             // Bare names join the current root; absolute paths pass through.
-            let target = resolve_open_target(&app.root, &path.to_string());
+            let target = resolve_open_target(&app.root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
             refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }

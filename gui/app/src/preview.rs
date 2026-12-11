@@ -16,7 +16,6 @@ use std::sync::OnceLock;
 use sovera_core::{Entry, EntryKind, MountTable, Session, VfsPath};
 use sovera_preview::{Preview, PreviewKind, extension_of, preview_for_bytes};
 use sovera_theme::ThemeTokens;
-use sovera_vfs::VfsBackend as _;
 use tokio::io::AsyncReadExt as _;
 
 use crate::FileRow;
@@ -84,7 +83,7 @@ const PREVIEW_ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
 /// only to pick the head-read bound above.
 fn is_archive_name(name: &str) -> bool {
     matches!(
-        extension_of(name),
+        extension_of(name).as_str(),
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar"
     )
 }
