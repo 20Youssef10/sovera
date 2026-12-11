@@ -718,7 +718,7 @@ fn wire_callbacks(
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
-        move |()| {
+        move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
