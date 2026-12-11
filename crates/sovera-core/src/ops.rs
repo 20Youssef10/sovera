@@ -557,7 +557,14 @@ impl OpsEngine {
                     Err(error) => return ApplyOutcome::fail(op, error),
                 };
                 if let Some(outcome) = self
-                    .move_precheck(op, &src_backend, dst_backend.clone(), src, &target, *policy)
+                    .move_precheck(
+                        op,
+                        &*src_backend,
+                        dst_backend.clone(),
+                        src,
+                        &target,
+                        *policy,
+                    )
                     .await
                 {
                     return outcome;
@@ -568,7 +575,7 @@ impl OpsEngine {
                 // cannot read the foreign source).
                 if !Arc::ptr_eq(&src_backend, &dst_backend) {
                     return self
-                        .move_fallback(op, &src_backend, &dst_backend, src, &target, *policy)
+                        .move_fallback(op, &*src_backend, &*dst_backend, src, &target, *policy)
                         .await;
                 }
                 match src_backend.rename(src, &target).await {
@@ -581,7 +588,7 @@ impl OpsEngine {
                         failed: None,
                     },
                     Err(VfsError::Unsupported(_)) => {
-                        self.move_fallback(op, &src_backend, &dst_backend, src, &target, *policy)
+                        self.move_fallback(op, &*src_backend, &*dst_backend, src, &target, *policy)
                             .await
                     }
                     Err(error) => ApplyOutcome::fail(op, error),

@@ -370,6 +370,7 @@ enum ProgressEvent {
 /// The source is read through `src_backend` and written (and
 /// verified) through `dst_backend`; for the default local manager
 /// both are the same backend.
+#[allow(clippy::too_many_arguments)]
 async fn copy_one(
     src_backend: &Arc<dyn VfsBackend>,
     dst_backend: &Arc<dyn VfsBackend>,

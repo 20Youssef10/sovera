@@ -97,7 +97,7 @@ fn list_window(selected: usize, len: usize, height: u16) -> (usize, usize) {
     if len == 0 || height == 0 {
         return (0, 0);
     }
-    let page = usize::try_from(height).unwrap_or(len).max(1);
+    let page = usize::from(height).max(1);
     let mut start = selected.saturating_add(1).saturating_sub(page);
     let max_start = len.saturating_sub(page);
     if start > max_start {
