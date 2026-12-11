@@ -10,7 +10,9 @@
 //! directory creation, metadata, content round-trips, renaming (including
 //! directory subtrees), all four copy-conflict policies, missing-source
 //! copy errors, `open_write` on a directory or under a missing parent, and
-//! removal in both modes.
+//! removal in both modes. It closes with the recycle-bin degradation
+//! probes ([`assert_trash_degradation_contract`]); bin-capable backends
+//! run the seeded [`assert_trash_contract`] alongside.
 //!
 //! Every check seeds its own files under the supplied root, which keeps the
 //! checks independent of one another and of the read-conformance fixtures.
@@ -21,7 +23,9 @@
 
 use std::time::Duration;
 
-use sovera_vfs::{ConflictPolicy, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{
+    ConflictPolicy, EntryKind, RemoveMode, TrashId, VfsBackend, VfsError, VfsPath,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Sub-directory the suite creates under the caller's root.
@@ -107,6 +111,207 @@ where
             failures.push(message);
         }
     }
+    failures.extend(assert_trash_degradation_contract(backend).await);
+    failures
+}
+
+/// Pins the documented recycle-bin degradation of a backend: every trash
+/// operation its [`TrashCaps`](sovera_vfs::TrashCaps) do not claim must
+/// report [`VfsError::Unsupported`] rather than silently succeeding or
+/// inventing a result — a backend with no bin must never make a trashed
+/// item look recoverable when no listing can find it. Operations the caps
+/// do claim are not probed here; that half is [`assert_trash_contract`].
+///
+/// The write suite already runs these probes at its end, and the
+/// read-only suite runs them for fixed-content backends (archives).
+pub async fn assert_trash_degradation_contract<B>(backend: &B) -> Vec<String>
+where
+    B: VfsBackend + ?Sized,
+{
+    let mut failures = Vec::new();
+    let caps = backend.trash_caps();
+    let probe = TrashId::new("sovera-trash-conformance-probe");
+
+    if !caps.list {
+        match backend.list_trash().await {
+            Err(VfsError::Unsupported(_)) => {}
+            Err(error) => failures.push(format!(
+                "list_trash with caps.list=false returned '{error}', expected Unsupported"
+            )),
+            Ok(entries) => failures.push(format!(
+                "list_trash returned {} entries while caps.list is false",
+                entries.len()
+            )),
+        }
+    }
+    if !caps.restore {
+        match backend.restore_trash(&probe).await {
+            Err(VfsError::Unsupported(_)) => {}
+            Err(error) => failures.push(format!(
+                "restore_trash with caps.restore=false returned '{error}', expected Unsupported"
+            )),
+            Ok(()) => failures.push(
+                "restore_trash succeeded while caps.restore is false".to_owned(),
+            ),
+        }
+    }
+    if !caps.discard {
+        match backend.discard_trash(std::slice::from_ref(&probe)).await {
+            Err(VfsError::Unsupported(_)) => {}
+            Err(error) => failures.push(format!(
+                "discard_trash with caps.discard=false returned '{error}', expected Unsupported"
+            )),
+            Ok(()) => failures.push(
+                "discard_trash succeeded while caps.discard is false".to_owned(),
+            ),
+        }
+    }
+    if !caps.empty {
+        match backend.empty_trash().await {
+            Err(VfsError::Unsupported(_)) => {}
+            Err(error) => failures.push(format!(
+                "empty_trash with caps.empty=false returned '{error}', expected Unsupported"
+            )),
+            Ok(()) => failures.push("empty_trash succeeded while caps.empty is false".to_owned()),
+        }
+    }
+
+    failures
+}
+
+/// Runs the supported half of the trash contract against `backend` at
+/// `root`: seed a file, trash it, find it in the listing, then restore it
+/// (or discard it when restore is the unsupported half) and verify the
+/// outcome. A backend whose caps report no listable bin degrades to
+/// [`assert_trash_degradation_contract`] and seeds nothing, so this is
+/// safe to call against any backend — SAF and archive runs exercise the
+/// degradation half, desktop and in-memory backends the seeded half.
+pub async fn assert_trash_contract<B>(backend: &B, root: &VfsPath) -> Vec<String>
+where
+    B: VfsBackend + ?Sized,
+{
+    if !backend.trash_caps().list {
+        return assert_trash_degradation_contract(backend).await;
+    }
+
+    let mut failures = Vec::new();
+    let work = match child(root, "sovera-trash-conformance") {
+        Ok(path) => path,
+        Err(message) => {
+            failures.push(message);
+            return failures;
+        }
+    };
+    if let Err(error) = backend.create_dir(&work, true).await {
+        failures.push(format!(
+            "create_dir({work}, recursive) for the trash contract: {error}"
+        ));
+        return failures;
+    }
+
+    let target = match child(&work, "wc-trash-contract.txt") {
+        Ok(path) => path,
+        Err(message) => {
+            failures.push(message);
+            return failures;
+        }
+    };
+    let content: &[u8] = b"recoverable";
+    if let Err(message) = seed(backend, &target, content).await {
+        failures.push(message);
+        return failures;
+    }
+    if let Err(error) = backend.remove(&target, RemoveMode::Trash).await {
+        failures.push(format!("remove({target}, Trash): {error}"));
+        return failures;
+    }
+    match backend.metadata(&target).await {
+        Err(VfsError::NotFound(_)) => {}
+        Err(error) => {
+            failures.push(format!(
+                "metadata({target}) after trash returned '{error}', expected NotFound"
+            ));
+            return failures;
+        }
+        Ok(_) => {
+            failures.push(format!("metadata({target}) succeeded after trash"));
+            return failures;
+        }
+    }
+
+    let entries = match backend.list_trash().await {
+        Ok(entries) => entries,
+        Err(error) => {
+            failures.push(format!("list_trash: {error}"));
+            return failures;
+        }
+    };
+    let entry = match entries
+        .iter()
+        .find(|entry| entry.name == "wc-trash-contract.txt")
+        .cloned()
+    {
+        Some(entry) => entry,
+        None => {
+            failures.push("list_trash is missing the trashed 'wc-trash-contract.txt'".to_owned());
+            return failures;
+        }
+    };
+    if let Some(deleted_at) = entry.deleted_at
+        && deleted_at < 0
+    {
+        failures.push(format!(
+            "trash entry has a negative deleted_at ({deleted_at}); unnormalisable \
+             times must be reported as None"
+        ));
+    }
+    if let Some(original) = &entry.original_path {
+        let leaf = original.as_str().rsplit('/').next().unwrap_or(original.as_str());
+        if leaf != entry.name {
+            failures.push(format!(
+                "trash entry original_path '{original}' does not end with its name '{}'",
+                entry.name
+            ));
+        }
+    }
+
+    let caps = backend.trash_caps();
+    if caps.restore {
+        match backend.restore_trash(&entry.id).await {
+            Ok(()) => {
+                match read_all(backend, &target).await {
+                    Ok(bytes) if bytes.as_slice() == content => {}
+                    Ok(bytes) => failures.push(format!(
+                        "restore_trash brought back {bytes:?} at {target}, expected {content:?}"
+                    )),
+                    Err(message) => failures.push(message),
+                }
+                // Best-effort cleanup so seeded runs leave no residue
+                // beyond the work directory itself.
+                let _ = backend.remove(&target, RemoveMode::Permanent).await;
+            }
+            Err(error) => failures.push(format!("restore_trash({}): {error}", entry.id)),
+        }
+    } else if caps.discard {
+        match backend.discard_trash(std::slice::from_ref(&entry.id)).await {
+            Ok(()) => match backend.list_trash().await {
+                Ok(after) if after.iter().any(|candidate| candidate.id == entry.id) => {
+                    failures.push(format!(
+                        "discarded trash entry {} is still listed",
+                        entry.id
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => failures.push(format!("list_trash after discard: {error}")),
+            },
+            Err(error) => failures.push(format!("discard_trash({}): {error}", entry.id)),
+        }
+    } else {
+        failures.push(
+            "backend lists trash but supports neither restore nor discard".to_owned(),
+        );
+    }
+
     failures
 }
 
@@ -610,14 +815,16 @@ where
     Ok(())
 }
 
-/// Trash removal hides the entry from the backend, like permanent removal.
+/// Trash removal hides the entry from the live tree, like permanent removal.
 ///
-/// Backends without a recycle bin (MemoryVfs, SAF, archives) document a
-/// degradation to permanent removal, so the cross-backend contract that
-/// every backend can honour is the observable one: after
-/// `remove(Trash)` the entry reports `NotFound` and leaves the listing.
-/// Whether the bytes survive in a platform recycle bin is a
-/// `LocalBackend` property, not part of this shared contract.
+/// Backends with a recycle bin (`LocalBackend` on `os_limited` platforms,
+/// `MemoryVfs`) keep the bytes recoverable behind `list_trash`; backends
+/// without one (SAF, archives) document a degradation to permanent
+/// removal. Either way the cross-backend contract every backend can
+/// honour is the observable one: after `remove(Trash)` the entry reports
+/// `NotFound` and leaves the listing. Recoverability itself is pinned
+/// separately by [`assert_trash_contract`] for bin-capable backends and
+/// by [`assert_trash_degradation_contract`] for the rest.
 async fn check_remove_trash<B>(backend: &B, work: &VfsPath) -> Result<(), String>
 where
     B: VfsBackend + ?Sized,
@@ -711,4 +918,97 @@ fn child(parent: &VfsPath, name: &str) -> Result<VfsPath, String> {
     parent
         .join(name)
         .map_err(|error| format!("could not build {parent}/{name}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{assert_trash_contract, assert_trash_degradation_contract};
+    use crate::MemoryVfs;
+    use sovera_vfs::{
+        BackendCaps, ConflictPolicy, Entry, RemoveMode, TrashCaps, VfsBackend, VfsError, VfsPath,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite};
+
+    /// A delegating wrapper that deliberately does not override the trash
+    /// methods, so it inherits the trait defaults over a bin-capable inner
+    /// backend: the documented degradation in miniature.
+    struct NoTrashVfs(MemoryVfs);
+
+    #[async_trait::async_trait]
+    impl VfsBackend for NoTrashVfs {
+        fn scheme(&self) -> &'static str {
+            self.0.scheme()
+        }
+
+        fn capabilities(&self) -> BackendCaps {
+            self.0.capabilities()
+        }
+
+        async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+            self.0.read_dir(path).await
+        }
+
+        async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
+            self.0.metadata(path).await
+        }
+
+        async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+            self.0.create_dir(path, recursive).await
+        }
+
+        async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
+            self.0.remove(path, mode).await
+        }
+
+        async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+            self.0.rename(from, to).await
+        }
+
+        async fn copy_file(
+            &self,
+            from: &VfsPath,
+            to: &VfsPath,
+            policy: ConflictPolicy,
+        ) -> Result<u64, VfsError> {
+            self.0.copy_file(from, to, policy).await
+        }
+
+        async fn open_read(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+            self.0.open_read(path).await
+        }
+
+        async fn open_write(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+            self.0.open_write(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_contract_passes_for_memory_backend() {
+        let backend = MemoryVfs::new();
+        let root = VfsPath::parse("/").expect("root path");
+
+        let failures = assert_trash_contract(&backend, &root).await;
+        assert!(
+            failures.is_empty(),
+            "trash contract failures: {failures:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trash_degradation_contract_passes_for_default_backend() {
+        let backend = NoTrashVfs(MemoryVfs::new());
+        assert_eq!(backend.trash_caps(), TrashCaps::unsupported());
+
+        let failures = assert_trash_degradation_contract(&backend).await;
+        assert!(
+            failures.is_empty(),
+            "trash degradation failures: {failures:#?}"
+        );
+    }
 }

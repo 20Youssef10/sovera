@@ -12,6 +12,7 @@ use crate::VfsBackend;
 use crate::entry::{BackendCaps, Entry, EntryKind, WatchLevel};
 use crate::error::VfsError;
 use crate::path::VfsPath;
+use crate::trash::{TrashCaps, TrashEntry, TrashId};
 use crate::{ConflictPolicy, RemoveMode};
 
 /// Upper bound on numbered destinations tried by [`ConflictPolicy::Rename`].
@@ -236,6 +237,255 @@ impl VfsBackend for LocalBackend {
             .map_err(|error| map_io(error, path.as_str()))?;
         Ok(Box::new(file))
     }
+
+    fn trash_caps(&self) -> TrashCaps {
+        // Mirrors the `trash` crate's own `os_limited` gate (trash 5.4:
+        // Windows plus freedesktop Unix with its default `freedesktop`
+        // feature; `cfg(windows)` is the `target_os = "windows"` alias).
+        // macOS can still recycle through `remove(Trash)` above, but has
+        // no listable bin through the crate, so it reports unsupported.
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            TrashCaps::full()
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            TrashCaps::unsupported()
+        }
+    }
+
+    async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            local_trash::list().await
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            Err(VfsError::Unsupported(
+                "LocalBackend recycle-bin listing is unavailable on this platform".to_owned(),
+            ))
+        }
+    }
+
+    async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            local_trash::restore(id).await
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            Err(VfsError::Unsupported(
+                "LocalBackend recycle-bin restore is unavailable on this platform".to_owned(),
+            ))
+        }
+    }
+
+    async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            local_trash::discard(ids).await
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            Err(VfsError::Unsupported(
+                "LocalBackend recycle-bin discard is unavailable on this platform".to_owned(),
+            ))
+        }
+    }
+
+    async fn empty_trash(&self) -> Result<(), VfsError> {
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            local_trash::empty().await
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            Err(VfsError::Unsupported(
+                "LocalBackend recycle-bin emptying is unavailable on this platform".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Desktop recycle-bin operations via the `trash` crate's `os_limited`
+/// surface.
+///
+/// The gate mirrors the crate's own `os_limited` module gate in trash 5.4
+/// (`target_os = "windows"` is the built-in `cfg(windows)` alias): the
+/// module exists only on Windows and freedesktop Unix (the `trash`
+/// dependency's default `freedesktop` feature), so macOS keeps
+/// `remove(Trash)` working through `trash::delete` while
+/// listing/restore/discard/empty stay honestly `Unsupported`, and Android
+/// never compiles the `trash` crate at all.
+///
+/// Every call is synchronous and, on Linux, touches the mount-point
+/// queries the crate flags as needing care around concurrent `getmntent`
+/// users, so each one runs on `spawn_blocking`, serialised like the
+/// existing `trash::delete` path in `remove`. The bin listed is the
+/// user's shared OS recycle bin: `os_limited` has no per-application
+/// namespace, so — as with any other client of it — items trashed by
+/// other applications appear here too.
+#[cfg(any(
+    windows,
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+mod local_trash {
+    use crate::VfsPath;
+    use crate::error::VfsError;
+    use crate::trash::{TrashEntry, TrashId};
+
+    /// Lists the shared OS recycle bin as [`TrashEntry`] values.
+    pub(super) async fn list() -> Result<Vec<TrashEntry>, VfsError> {
+        let task = tokio::task::spawn_blocking(|| -> Result<Vec<TrashEntry>, VfsError> {
+            let items = trash::os_limited::list()
+                .map_err(|error| map_error("listing trash", error))?;
+            let mut entries = Vec::with_capacity(items.len());
+            for item in &items {
+                // Size is best-effort: one unreadable item must not fail
+                // the whole listing, and directories report an entry
+                // count rather than bytes, which `size()` maps to `None`.
+                let size = trash::os_limited::metadata(item)
+                    .ok()
+                    .and_then(|metadata| metadata.size.size());
+                entries.push(entry_from(item, size));
+            }
+            Ok(entries)
+        });
+        await_task(task).await
+    }
+
+    /// Restores one item by re-listing the bin and matching on id, because
+    /// `restore_all` consumes whole crate items rather than ids.
+    pub(super) async fn restore(id: &TrashId) -> Result<(), VfsError> {
+        let wanted = TrashId::new(id.as_str());
+        let task = tokio::task::spawn_blocking(move || -> Result<(), VfsError> {
+            let items = trash::os_limited::list()
+                .map_err(|error| map_error("listing trash", error))?;
+            let found = find_item(&items, &wanted)?;
+            trash::os_limited::restore_all([found])
+                .map_err(|error| map_error("restoring trash item", error))
+        });
+        await_task(task).await
+    }
+
+    /// Purges the selected items. Every id is validated against a fresh
+    /// listing before anything is purged, so a stale id cannot half-empty
+    /// the caller's selection.
+    pub(super) async fn discard(ids: &[TrashId]) -> Result<(), VfsError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut wanted = ids.to_vec();
+        wanted.sort();
+        wanted.dedup();
+        let task = tokio::task::spawn_blocking(move || -> Result<(), VfsError> {
+            let items = trash::os_limited::list()
+                .map_err(|error| map_error("listing trash", error))?;
+            let mut selected = Vec::with_capacity(wanted.len());
+            for id in &wanted {
+                selected.push(find_item(&items, id)?);
+            }
+            trash::os_limited::purge_all(selected)
+                .map_err(|error| map_error("purging trash items", error))
+        });
+        await_task(task).await
+    }
+
+    /// Purges the whole shared OS bin (list, then purge what was listed).
+    pub(super) async fn empty() -> Result<(), VfsError> {
+        let task = tokio::task::spawn_blocking(|| -> Result<(), VfsError> {
+            let items = trash::os_limited::list()
+                .map_err(|error| map_error("listing trash", error))?;
+            trash::os_limited::purge_all(items)
+                .map_err(|error| map_error("emptying trash", error))
+        });
+        await_task(task).await
+    }
+
+    /// Maps one crate trash item onto the shared [`TrashEntry`] shape.
+    fn entry_from(item: &trash::TrashItem, size: Option<u64>) -> TrashEntry {
+        TrashEntry {
+            // The crate's own system id (the Windows parsing name, the
+            // Linux `.trashinfo` path), lossily stringified. `TrashItem`
+            // equality is defined over this id alone, and restore/purge
+            // above re-list and match on the same string, so ids stay
+            // stable across sessions with no invented encoding built from
+            // the original path or the deletion time.
+            id: TrashId(item.id.to_string_lossy().into_owned()),
+            name: item.name.to_string_lossy().into_owned(),
+            original_path: Some(VfsPath::local(item.original_path())),
+            // Without its `jiff` feature the crate reports a negative
+            // `time_deleted` on Linux; never surface that as a date.
+            deleted_at: (item.time_deleted >= 0).then_some(item.time_deleted),
+            size,
+            backend_scheme: "local",
+        }
+    }
+
+    /// Finds the live crate item for `id` in a freshly listed bin.
+    fn find_item(items: &[trash::TrashItem], id: &TrashId) -> Result<trash::TrashItem, VfsError> {
+        items
+            .iter()
+            .find(|item| item.id.to_string_lossy().into_owned() == id.as_str())
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(format!("trash id '{}'", id.as_str())))
+    }
+
+    /// Maps a `trash` crate failure onto the shared VFS error surface,
+    /// naming the blocking path for restore collisions and twins.
+    fn map_error(operation: &str, error: trash::Error) -> VfsError {
+        match error {
+            trash::Error::RestoreCollision { path, .. } => VfsError::Io(format!(
+                "{operation}: restore collision at '{}'",
+                path.display()
+            )),
+            trash::Error::RestoreTwins { path, .. } => VfsError::Io(format!(
+                "{operation}: duplicate trash items for '{}'",
+                path.display()
+            )),
+            error => VfsError::Io(format!("{operation}: {error}")),
+        }
+    }
+
+    /// Awaits a blocking trash task, mapping a panicked task onto `Io`.
+    async fn await_task<T>(
+        task: tokio::task::JoinHandle<Result<T, VfsError>>,
+    ) -> Result<T, VfsError> {
+        match task.await {
+            Ok(result) => result,
+            Err(error) => Err(VfsError::Io(format!("trash task failed: {error}"))),
+        }
+    }
 }
 
 /// Rejects paths carrying a foreign URI scheme before touching the OS.
@@ -447,5 +697,145 @@ mod tests {
             .await
             .expect_err("missing directory must fail");
         assert!(matches!(error, VfsError::NotFound(_)));
+    }
+
+    #[test]
+    fn trash_caps_match_platform_support() {
+        let caps = LocalBackend::new().trash_caps();
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            assert!(caps.list, "os_limited platforms can list the bin");
+            assert!(caps.restore);
+            assert!(caps.discard);
+            assert!(caps.empty);
+            assert!(caps.supported());
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            use crate::trash::TrashCaps;
+
+            assert_eq!(caps, TrashCaps::unsupported());
+            assert!(!caps.supported());
+        }
+    }
+
+    /// Real-bin round trip through the OS trash in a temp directory.
+    ///
+    /// The bin is shared with the whole user account, so the trashed
+    /// entry is located by name rather than assumed to be the only item,
+    /// and only that entry is restored/discarded — `empty_trash` is never
+    /// exercised against a real user bin here.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn trash_round_trip_restores_the_original_file() {
+        let backend = LocalBackend::new();
+        #[cfg(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            use crate::RemoveMode;
+
+            let directory = tempfile::tempdir().expect("temp directory");
+            let file = directory.path().join("sovera-trash-round-trip.txt");
+            std::fs::write(&file, b"recoverable").expect("write file");
+            let path = VfsPath::local(&file);
+
+            backend
+                .remove(&path, RemoveMode::Trash)
+                .await
+                .expect("trash file");
+            assert!(matches!(
+                backend.metadata(&path).await,
+                Err(VfsError::NotFound(_))
+            ));
+
+            let entries = backend.list_trash().await.expect("list trash");
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == "sovera-trash-round-trip.txt")
+                .expect("trashed entry is listed");
+            assert!(entry.original_path.is_some());
+            // `deleted_at` normalises the crate's Linux negative-time
+            // quirk to `None`; a reported value must never be pre-epoch.
+            assert!(matches!(entry.deleted_at, None | Some(0..)));
+            // Size is best-effort per platform (a metadata call); when a
+            // platform reports one it must be the seeded length.
+            assert!(matches!(entry.size, None | Some(11)));
+
+            backend
+                .restore_trash(&entry.id)
+                .await
+                .expect("restore trashed file");
+            assert_eq!(
+                std::fs::read(&file).expect("read restored file"),
+                b"recoverable".to_vec()
+            );
+        }
+        #[cfg(not(any(
+            windows,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            use crate::trash::TrashCaps;
+
+            assert_eq!(backend.trash_caps(), TrashCaps::unsupported());
+            assert!(matches!(
+                backend.list_trash().await,
+                Err(VfsError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[cfg(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    ))]
+    #[tokio::test]
+    async fn trash_discard_purges_only_the_selected_entry() {
+        use crate::RemoveMode;
+
+        let backend = LocalBackend::new();
+        let directory = tempfile::tempdir().expect("temp directory");
+        let file = directory.path().join("sovera-trash-discard.txt");
+        std::fs::write(&file, b"purge me").expect("write file");
+        let path = VfsPath::local(&file);
+
+        backend
+            .remove(&path, RemoveMode::Trash)
+            .await
+            .expect("trash file");
+        let entries = backend.list_trash().await.expect("list trash");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == "sovera-trash-discard.txt")
+            .cloned()
+            .expect("trashed entry is listed");
+
+        backend
+            .discard_trash(&[entry.id.clone()])
+            .await
+            .expect("discard trashed file");
+
+        let after = backend.list_trash().await.expect("list trash again");
+        assert!(
+            after.iter().all(|candidate| candidate.id != entry.id),
+            "discarded entry must leave the bin"
+        );
+        assert!(matches!(
+            backend.metadata(&path).await,
+            Err(VfsError::NotFound(_))
+        ));
+        // Discarding again now reports the stale id as not found.
+        assert!(matches!(
+            backend.discard_trash(&[entry.id]).await,
+            Err(VfsError::NotFound(_))
+        ));
     }
 }

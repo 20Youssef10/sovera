@@ -8,13 +8,18 @@
 //! backend or any other implementation. Each operation (`read_dir`,
 //! `metadata`, `create_dir`, `remove`, `rename`, `copy_file`, `open_read`,
 //! `open_write`) consumes one [`Script`] from its own queue; an exhausted
-//! queue delegates to the inner backend unchanged.
+//! queue delegates to the inner backend unchanged. The recycle-bin
+//! operations are not scripted: they delegate straight to the inner
+//! backend, so its bin semantics (and [`TrashCaps`]) show through.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use sovera_vfs::{BackendCaps, ConflictPolicy, Entry, RemoveMode, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{
+    BackendCaps, ConflictPolicy, Entry, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsBackend,
+    VfsError, VfsPath,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::memory::MemoryVfs;
@@ -202,5 +207,76 @@ impl<B: VfsBackend> VfsBackend for ScriptedVfs<B> {
     ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
         Self::decide(&self.open_write).await?;
         self.inner.open_write(path).await
+    }
+
+    // Trash operations are deliberately unscripted (see the module docs):
+    // they delegate so a scripted wrapper around a bin-capable backend
+    // reports and behaves with that backend's real recycle bin.
+
+    fn trash_caps(&self) -> TrashCaps {
+        self.inner.trash_caps()
+    }
+
+    async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+        self.inner.list_trash().await
+    }
+
+    async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
+        self.inner.restore_trash(id).await
+    }
+
+    async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
+        self.inner.discard_trash(ids).await
+    }
+
+    async fn empty_trash(&self) -> Result<(), VfsError> {
+        self.inner.empty_trash().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OperationScripts, ScriptedVfs};
+    use crate::memory::MemoryVfs;
+    use sovera_vfs::{RemoveMode, TrashCaps, VfsBackend, VfsPath};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn trash_operations_delegate_to_the_inner_backend() {
+        let mut inner = MemoryVfs::new();
+        inner.insert_file("/delegate.txt", b"delegate");
+        let backend = ScriptedVfs::with_scripts(inner, OperationScripts::default());
+        let path = VfsPath::parse("/delegate.txt").expect("file path");
+
+        assert_eq!(backend.trash_caps(), TrashCaps::full());
+        backend
+            .remove(&path, RemoveMode::Trash)
+            .await
+            .expect("trash file");
+        let entries = backend.list_trash().await.expect("list trash");
+        assert_eq!(entries.len(), 1);
+
+        backend
+            .restore_trash(&entries[0].id)
+            .await
+            .expect("restore trashed file");
+        let mut reader = backend.open_read(&path).await.expect("open restored file");
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.expect("read restored file");
+        assert_eq!(bytes, b"delegate".to_vec());
+
+        // Discard and empty delegate too (a default implementation would
+        // refuse both with Unsupported).
+        backend
+            .remove(&path, RemoveMode::Trash)
+            .await
+            .expect("trash file again");
+        let entries = backend.list_trash().await.expect("list trash again");
+        backend
+            .discard_trash(&[entries[0].id.clone()])
+            .await
+            .expect("discard trashed file");
+        assert!(backend.list_trash().await.expect("list trash").is_empty());
+        backend.empty_trash().await.expect("empty trash");
     }
 }

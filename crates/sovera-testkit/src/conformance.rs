@@ -171,7 +171,10 @@ where
 /// - an unknown path is [`VfsError::NotFound`];
 /// - `probe` (a `path`-style child of `root`, `/`-separated) reports the
 ///   seeded size through `metadata` and streams exactly `probe_content`
-///   through `open_read`.
+///   through `open_read`;
+/// - every recycle-bin operation the backend's caps do not claim reports
+///   `Unsupported` (the trash degradation probes — non-mutating for
+///   honestly-reporting backends, which is all a read-only subset may do).
 ///
 /// The returned vector is empty when every check passes.
 pub async fn assert_read_only_contract<B>(
@@ -199,6 +202,9 @@ where
 
     check_unknown_path(backend, &root, &mut failures).await;
     check_probe(backend, &root, probe, probe_content, &mut failures).await;
+    failures.extend(
+        crate::write_conformance::assert_trash_degradation_contract(backend).await,
+    );
 
     failures
 }

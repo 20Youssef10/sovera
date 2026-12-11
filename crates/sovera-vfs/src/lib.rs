@@ -55,11 +55,21 @@
 //! still hard-codes `LocalBackend` in `sovera-core`; wiring the registry (and
 //! `Session::with_backend(root, Arc<dyn VfsBackend>)`) is a separate, later
 //! change owned by core/gui.
+//!
+//! # Recycle bin
+//!
+//! [`VfsBackend`] gains five trash methods with default `Unsupported`
+//! implementations ([`TrashCaps`], [`TrashEntry`], [`TrashId`]), so backends
+//! without a bin keep compiling unchanged and degrade honestly.
+//! `LocalBackend` implements them through the `trash` crate's `os_limited`
+//! surface where that exists (Windows and freedesktop Unix); elsewhere they
+//! stay `Unsupported` even though `remove(Trash)` may still recycle.
 
 mod entry;
 mod error;
 mod local;
 mod path;
+mod trash;
 
 // SAF is Unix/Android-only: `std::os::fd` and `fcntl` do not exist on Windows.
 // The module and its re-exports are simply absent there; no compile_error, so
@@ -71,6 +81,7 @@ pub use entry::{BackendCaps, Entry, EntryKind, WatchLevel};
 pub use error::VfsError;
 pub use local::LocalBackend;
 pub use path::VfsPath;
+pub use trash::{TrashCaps, TrashEntry, TrashId};
 
 #[cfg(all(feature = "saf", unix))]
 pub use saf::{
@@ -194,6 +205,63 @@ pub trait VfsBackend: Send + Sync {
         &self,
         path: &VfsPath,
     ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError>;
+
+    /// Recycle-bin capabilities of this backend.
+    ///
+    /// The default reports no support, matching the default trash methods
+    /// below. Deliberately separate from [`BackendCaps`]: that struct is
+    /// built by literal in every backend, so new fields there would break
+    /// all of them for no benefit.
+    fn trash_caps(&self) -> TrashCaps {
+        TrashCaps::unsupported()
+    }
+
+    /// Lists the items currently in this backend's recycle bin.
+    ///
+    /// The default reports [`VfsError::Unsupported`]. Ordering is
+    /// unspecified; callers sort when they need a stable order.
+    async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+        Err(VfsError::Unsupported(format!(
+            "backend '{}' has no recycle bin",
+            self.scheme()
+        )))
+    }
+
+    /// Restores the trashed item identified by `id` to its original path.
+    ///
+    /// The default reports [`VfsError::Unsupported`]. An unknown `id` is
+    /// [`VfsError::NotFound`] in implementations that support restore.
+    async fn restore_trash(&self, _id: &TrashId) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!(
+            "backend '{}' has no recycle bin",
+            self.scheme()
+        )))
+    }
+
+    /// Permanently purges the trashed items identified by `ids`.
+    ///
+    /// The default reports [`VfsError::Unsupported`]. An empty `ids` slice
+    /// is a no-op in implementations that support discard.
+    async fn discard_trash(&self, _ids: &[TrashId]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!(
+            "backend '{}' has no recycle bin",
+            self.scheme()
+        )))
+    }
+
+    /// Permanently purges every item in this backend's recycle bin.
+    ///
+    /// The default reports [`VfsError::Unsupported`] and is deliberately
+    /// *not* built on `list_trash` + `discard_trash`: defaulting a
+    /// destructive "purge everything" onto a backend that only overrode
+    /// listing would be a footgun. Backends that implement discard may
+    /// implement this as list-then-discard themselves.
+    async fn empty_trash(&self) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!(
+            "backend '{}' has no recycle bin",
+            self.scheme()
+        )))
+    }
 }
 
 /// A scheme-keyed set of backends.
