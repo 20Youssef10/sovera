@@ -477,6 +477,23 @@ pub fn canonicalise_path_lexically(input: &str) -> String {
     VfsPath::canonicalise_path_lexically(input)
 }
 
+/// Unfolds a `sovera://local` URI to the bare absolute path `VfsPath`
+/// stores for the local scheme (`sovera://local/docs` and `/docs` are
+/// the same path), so URI-spelled local scopes compare equal to the
+/// bare paths hosts actually open. Other schemes keep their URI form
+/// on both sides. A merely similar authority (`sovera://localdocs`)
+/// is left untouched and therefore never matches a bare path.
+fn strip_local_uri_prefix(input: &str) -> &str {
+    const LOCAL: &str = "sovera://local";
+    if input == LOCAL {
+        return "/";
+    }
+    match input.strip_prefix(LOCAL) {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => input,
+    }
+}
+
 /// Matches a stored `scope` against a requested `path`.
 ///
 /// Both sides are lexically canonicalised first (see
@@ -500,6 +517,13 @@ pub fn canonicalise_path_lexically(input: &str) -> String {
 ///    `/home/sam/Downloads/a.txt`.
 /// 5. Anything else does not match.
 ///
+/// Local scopes spelled as `sovera://local/...` URIs compare in bare
+/// absolute-path space (the form [`VfsPath`](sovera_vfs::VfsPath) stores
+/// for the local scheme), so `sovera://local/**` matches `/` and every
+/// bare absolute path, and `sovera://local/docs/**` matches
+/// `/docs/a.txt` but not `/etc/passwd`. Other schemes keep their URI
+/// form on both sides.
+///
 /// Matching is textual and path-separator aware; it does not touch the
 /// filesystem, so a grant on a path that no longer exists still matches.
 /// Symlink traversal is *not* covered here (see
@@ -509,6 +533,8 @@ pub fn scope_matches(scope: &str, path: &str) -> bool {
     if scope == WILDCARD_ALL {
         return true;
     }
+    let scope = strip_local_uri_prefix(scope);
+    let path = strip_local_uri_prefix(path);
     if let Some(prefix) = scope.strip_suffix("/**") {
         let prefix = canonicalise_path_lexically(prefix);
         let path = canonicalise_path_lexically(path);
@@ -602,6 +628,18 @@ mod tests {
         assert!(!scope_matches("/home/sam/*", "/home/sam"));
 
         assert!(!scope_matches("/home/sam", "/home/sam/../etc/passwd"));
+
+        // Local URI scopes compare in bare-path space (the form
+        // `VfsPath` stores), including the scheme root itself.
+        assert!(scope_matches("sovera://local/**", "/"));
+        assert!(scope_matches("sovera://local/**", "/alpha.txt"));
+        assert!(scope_matches("sovera://local/**", "sovera://local/alpha.txt"));
+        assert!(scope_matches("sovera://local", "/"));
+        assert!(scope_matches("sovera://local/docs/**", "/docs/a.txt"));
+        assert!(!scope_matches("sovera://local/docs/**", "/etc/passwd"));
+        assert!(!scope_matches("sovera://local/docs/**", "/docs/../etc/passwd"));
+        assert!(!scope_matches("sovera://local/**", "sovera://archive/abc123"));
+        assert!(!scope_matches("sovera://localdocs/**", "/docs/a.txt"));
     }
 
     #[test]
