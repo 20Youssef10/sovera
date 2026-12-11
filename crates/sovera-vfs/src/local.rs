@@ -299,7 +299,7 @@ impl VfsBackend for LocalBackend {
         }
     }
 
-    async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
+    async fn restore_trash(&self, _id: &TrashId) -> Result<(), VfsError> {
         #[cfg(any(
             windows,
             all(
@@ -310,7 +310,7 @@ impl VfsBackend for LocalBackend {
             )
         ))]
         {
-            local_trash::restore(id).await
+            local_trash::restore(_id).await
         }
         #[cfg(not(any(
             windows,
@@ -328,7 +328,7 @@ impl VfsBackend for LocalBackend {
         }
     }
 
-    async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
+    async fn discard_trash(&self, _ids: &[TrashId]) -> Result<(), VfsError> {
         #[cfg(any(
             windows,
             all(
@@ -339,7 +339,7 @@ impl VfsBackend for LocalBackend {
             )
         ))]
         {
-            local_trash::discard(ids).await
+            local_trash::discard(_ids).await
         }
         #[cfg(not(any(
             windows,
