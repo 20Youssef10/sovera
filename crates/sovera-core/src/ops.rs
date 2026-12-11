@@ -12,8 +12,8 @@
 //! # Undo limits (honest contract)
 //!
 //! [`UndoLog`] stores the *inverse* of each successful action, not the action
-//! itself. Inverses are deliberately shallow because the VFS does not yet
-//! expose snapshots, trash restoration or version history:
+//! itself. Inverses are deliberately shallow because the VFS exposes no
+//! snapshots or version history:
 //!
 //! - `CreateDir` inverts to `Remove(Permanent)`. If the directory already
 //!   existed (allowed with `recursive: true`), undoing deletes that pre-existing
@@ -28,9 +28,18 @@
 //!   cannot be recovered.
 //! - `Rename` inverts to a `Rename` back. An existing destination is replaced,
 //!   as in the forward direction.
-//! - `Remove(Trash)` has **no** inverse: restoring from the recycle bin needs
-//!   trash APIs that are not part of the VFS contract today.
+//! - `Remove(Trash)` inverts to `Op::RestoreTrash { path }`, but only where
+//!   the backend reports `trash_caps().restore` *and* execute-time listing
+//!   verifies that a new recycle-bin entry for that original path actually
+//!   appeared. The backend's `remove` returns no trash id, so the inverse
+//!   stores the original path and undo re-resolves the id by listing again
+//!   (the entry whose `original_path` matches, most recent `deleted_at`).
+//!   Where restore is unsupported, or no new entry is found after the
+//!   delete, no inverse is recorded — the same `None` convention as a
+//!   permanent removal besides it.
 //! - `Remove(Permanent)` has **no** inverse: the bytes are gone.
+//! - `RestoreTrash` has **no** inverse recorded: a restored entry can be
+//!   removed again by a new explicit action.
 //!
 //! `undo()` does not record new inverses for the actions it applies, so the log
 //! shrinks monotonically and never ping-pongs between two states.
@@ -55,10 +64,14 @@
 //! [`OpsEngine::set_hooks`], empty by default) do not change the
 //! local-only rejection.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use sovera_vfs::{ConflictPolicy, RemoveMode, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{
+    ConflictPolicy, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsBackend, VfsError, VfsPath,
+};
 
+use crate::config::BehaviourConfig;
 use crate::hooks::{OpContext, OpHook, after_op_all, before_op_all};
 use crate::mount::{BackendResolver, MountTable};
 use crate::{CoreError, is_non_local_path};
@@ -110,6 +123,18 @@ pub enum Op {
         /// Whether the entry goes to the trash or is deleted immediately.
         mode: RemoveMode,
     },
+    /// Restores a previously trashed entry to its original path.
+    ///
+    /// This variant is keyed on the *original path*, never on a trash
+    /// id: the backend's `remove` returns no id, so no id exists at
+    /// plan time. At apply time the engine lists the backend's
+    /// recycle bin, matches entries whose `original_path` equals
+    /// `path`, picks the most recently deleted one, and restores it
+    /// by that entry's id.
+    RestoreTrash {
+        /// Original path the trashed entry is restored to.
+        path: VfsPath,
+    },
 }
 
 impl Op {
@@ -136,9 +161,17 @@ impl Op {
                 from: to.clone(),
                 to: from.clone(),
             }),
-            // Trash restoration and permanent deletion need snapshots or
-            // recycle-bin APIs that the VFS does not expose yet.
+            // Permanent deletion cannot be inverted. A trash removal's
+            // inverse is conditional on live backend state (restore
+            // support plus a verified bin entry at execute time), so it
+            // is not derivable purely here; the engine records a
+            // `RestoreTrash` inverse directly when those conditions
+            // hold (see `apply_remove_trash`).
             Self::Remove { .. } => None,
+            // Restoring is itself the undo direction; re-trashing a
+            // restored entry is a new explicit `Remove`, not a recorded
+            // inverse.
+            Self::RestoreTrash { .. } => None,
         }
     }
 }
@@ -146,7 +179,9 @@ impl Op {
 /// Every operand path of `op`, for mount-table resolution checks.
 fn op_paths(op: &Op) -> Vec<&VfsPath> {
     match op {
-        Op::CreateDir { path, .. } | Op::Remove { path, .. } => vec![path],
+        Op::CreateDir { path, .. }
+        | Op::Remove { path, .. }
+        | Op::RestoreTrash { path } => vec![path],
         Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => vec![src, dst],
         Op::Rename { from, to } => vec![from, to],
     }
@@ -155,9 +190,9 @@ fn op_paths(op: &Op) -> Vec<&VfsPath> {
 /// Returns the first path in `op` that the local-only engine cannot address.
 fn non_local_path(op: &Op) -> Option<&VfsPath> {
     match op {
-        Op::CreateDir { path, .. } | Op::Remove { path, .. } => {
-            is_non_local_path(path).then_some(path)
-        }
+        Op::CreateDir { path, .. }
+        | Op::Remove { path, .. }
+        | Op::RestoreTrash { path } => is_non_local_path(path).then_some(path),
         Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => {
             if is_non_local_path(src) {
                 Some(src)
@@ -189,6 +224,7 @@ fn op_context(op: &Op) -> OpContext {
             OpContext::new("rename", from.clone()).with_secondary(to.clone())
         }
         Op::Remove { path, .. } => OpContext::new("remove", path.clone()),
+        Op::RestoreTrash { path } => OpContext::new("restore_trash", path.clone()),
     }
 }
 
@@ -229,6 +265,17 @@ impl UndoLog {
         }
     }
 
+    /// Records an already-resolved inverse action.
+    ///
+    /// Used for inverses that cannot be derived purely from the
+    /// performed action because they depend on live backend state —
+    /// currently the `RestoreTrash` inverse of a trash removal, which
+    /// is recorded only after execute-time listing verifies a new
+    /// recycle-bin entry (see the module docs).
+    pub fn record_inverse(&mut self, inverse: Op) {
+        self.entries.push(inverse);
+    }
+
     /// Pops the most recently recorded inverse.
     pub fn pop(&mut self) -> Option<Op> {
         self.entries.pop()
@@ -253,6 +300,11 @@ impl UndoLog {
 struct ApplyOutcome {
     performed: Vec<Op>,
     failed: Option<(Op, String)>,
+    /// Inverses resolved against live backend state during `apply`,
+    /// recorded in order after the performed actions' own inverses.
+    /// Carries the conditional `RestoreTrash` inverse of a trash
+    /// removal; empty for every other action.
+    inverses: Vec<Op>,
 }
 
 impl ApplyOutcome {
@@ -261,6 +313,7 @@ impl ApplyOutcome {
         Self {
             performed: Vec::new(),
             failed: Some((op.clone(), error.to_string())),
+            inverses: Vec::new(),
         }
     }
 }
@@ -402,6 +455,41 @@ impl OpsEngine {
         OperationPlan { actions }
     }
 
+    /// Plans removal of `entries` through the recycle-bin policy
+    /// ([`crate::recycle::resolve_remove_mode`]).
+    ///
+    /// The effective [`RemoveMode`] is resolved from `requested`, the
+    /// backend's `caps`, `behaviour.trash_by_default` and
+    /// `permanent_confirmed` (caller-owned: the face folds its
+    /// confirmation dialogue outcome — and, if it wishes, the user's
+    /// `confirm_permanent_delete` preference — into this boolean;
+    /// see the [`crate::recycle`] module docs). Only
+    /// `trash_by_default` is read from `behaviour` here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::PermissionDenied`] exactly when a `Trash`
+    /// request would have to degrade to a permanent deletion on a
+    /// backend with no recycle bin, the user is on the
+    /// trash-by-default path, and no permanent deletion was
+    /// confirmed. No plan is produced in that case, so nothing can
+    /// be executed from it.
+    pub fn plan_remove_with_policy(
+        entries: &[VfsPath],
+        requested: RemoveMode,
+        caps: TrashCaps,
+        behaviour: &BehaviourConfig,
+        permanent_confirmed: bool,
+    ) -> Result<OperationPlan, VfsError> {
+        let mode = crate::recycle::resolve_remove_mode(
+            requested,
+            caps,
+            behaviour.trash_by_default,
+            permanent_confirmed,
+        )?;
+        Ok(Self::plan_remove(entries, mode))
+    }
+
     /// Applies every action in `plan` and returns its journal.
     ///
     /// Failures are per-action and never abort the remaining plan. Successful
@@ -462,6 +550,9 @@ impl OpsEngine {
                 self.undo_log.record(&done);
                 journal.completed.push(done);
             }
+            for inverse in outcome.inverses {
+                self.undo_log.record_inverse(inverse);
+            }
             if let Some((failed_op, message)) = outcome.failed {
                 journal.failed.push((failed_op, message));
             }
@@ -518,6 +609,7 @@ impl OpsEngine {
                     Ok(()) => ApplyOutcome {
                         performed: vec![op.clone()],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(error) => ApplyOutcome::fail(op, error),
                 }
@@ -539,6 +631,7 @@ impl OpsEngine {
                             policy: *policy,
                         }],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(error) => ApplyOutcome::fail(op, error),
                 }
@@ -586,6 +679,7 @@ impl OpsEngine {
                             policy: *policy,
                         }],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(VfsError::Unsupported(_)) => {
                         self.move_fallback(op, &*src_backend, &*dst_backend, src, &target, *policy)
@@ -603,6 +697,7 @@ impl OpsEngine {
                     Ok(()) => ApplyOutcome {
                         performed: vec![op.clone()],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(error) => ApplyOutcome::fail(op, error),
                 }
@@ -612,12 +707,106 @@ impl OpsEngine {
                     Ok(backend) => backend,
                     Err(error) => return ApplyOutcome::fail(op, error),
                 };
-                match backend.remove(path, *mode).await {
+                match mode {
+                    RemoveMode::Permanent => {
+                        match backend.remove(path, RemoveMode::Permanent).await {
+                            Ok(()) => ApplyOutcome {
+                                performed: vec![op.clone()],
+                                failed: None,
+                                inverses: Vec::new(),
+                            },
+                            Err(error) => ApplyOutcome::fail(op, error),
+                        }
+                    }
+                    RemoveMode::Trash => self.apply_remove_trash(op, &backend, path).await,
+                }
+            }
+            Op::RestoreTrash { path } => {
+                let backend = match self.resolver.backend_for(path) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                // The backend's `remove` returned no trash id, so the
+                // inverse stored only this original path. Resolve the
+                // id now, by listing the bin again and matching
+                // `original_path` (most recent `deleted_at` wins).
+                let entries = match backend.list_trash().await {
+                    Ok(entries) => entries,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                let Some(entry) = most_recent_trash_entry(&entries, path, &HashSet::new())
+                else {
+                    return ApplyOutcome::fail(
+                        op,
+                        VfsError::NotFound(format!(
+                            "{path}: no recycle-bin entry with this original path"
+                        )),
+                    );
+                };
+                let id = entry.id.clone();
+                match backend.restore_trash(&id).await {
                     Ok(()) => ApplyOutcome {
                         performed: vec![op.clone()],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(error) => ApplyOutcome::fail(op, error),
+                }
+            }
+        }
+    }
+
+    /// Applies a trash removal and, where the backend can restore,
+    /// verifies that a new recycle-bin entry landed for `path` so the
+    /// undo log gains a real [`Op::RestoreTrash`] inverse.
+    ///
+    /// Id-lookup honesty: [`VfsBackend::remove`] returns no trash id,
+    /// so the candidate entry can only be found by listing. Before
+    /// deleting, the ids already listed for this original path are
+    /// snapshotted; after deleting, the most recently deleted entry
+    /// *not* in that snapshot is the candidate. The captured entry
+    /// only proves the item landed in the bin — the recorded inverse
+    /// stores the path, and undo resolves the id again by listing
+    /// (see the `RestoreTrash` arm of `apply`).
+    ///
+    /// If the backend reports no restore support, or no new entry is
+    /// found after the delete, the removal still succeeds and is
+    /// journaled as completed, but no inverse is recorded: the
+    /// existing `None` convention for `Remove`, degraded honestly
+    /// rather than recorded as a failure for work that did happen.
+    async fn apply_remove_trash(
+        &self,
+        op: &Op,
+        backend: &Arc<dyn VfsBackend>,
+        path: &VfsPath,
+    ) -> ApplyOutcome {
+        let restore_supported = backend.trash_caps().restore;
+        let pre_existing: HashSet<TrashId> = if restore_supported {
+            match backend.list_trash().await {
+                Ok(entries) => entries
+                    .iter()
+                    .filter(|entry| entry.original_path.as_ref() == Some(path))
+                    .map(|entry| entry.id.clone())
+                    .collect(),
+                Err(_) => HashSet::new(),
+            }
+        } else {
+            HashSet::new()
+        };
+        match backend.remove(path, RemoveMode::Trash).await {
+            Err(error) => ApplyOutcome::fail(op, error),
+            Ok(()) => {
+                let mut inverses = Vec::new();
+                if restore_supported
+                    && let Ok(entries) = backend.list_trash().await
+                    && most_recent_trash_entry(&entries, path, &pre_existing).is_some()
+                {
+                    inverses.push(Op::RestoreTrash { path: path.clone() });
+                }
+                ApplyOutcome {
+                    performed: vec![op.clone()],
+                    failed: None,
+                    inverses,
                 }
             }
         }
@@ -686,16 +875,43 @@ impl OpsEngine {
                     Ok(()) => ApplyOutcome {
                         performed: vec![copied, removal],
                         failed: None,
+                        inverses: Vec::new(),
                     },
                     Err(error) => ApplyOutcome {
                         performed: vec![copied],
                         failed: Some((removal, error.to_string())),
+                        inverses: Vec::new(),
                     },
                 }
             }
             Err(error) => ApplyOutcome::fail(op, error),
         }
     }
+}
+
+/// Returns the most recently deleted trash entry whose
+/// `original_path` is `path`, ignoring entries whose id is in
+/// `exclude`.
+///
+/// Entries without a `deleted_at` sort oldest, and ties resolve to
+/// the last such entry in the listing (`max_by_key` keeps the last
+/// maximum): listing order is unspecified by the trait contract and
+/// second-resolution timestamps can tie, so this is the documented
+/// deterministic choice rather than a hidden one. Callers that
+/// snapshot pre-existing ids (`apply_remove_trash`) exclude them
+/// here so an older entry for the same path is never mistaken for
+/// the one just trashed.
+fn most_recent_trash_entry<'a>(
+    entries: &'a [TrashEntry],
+    path: &VfsPath,
+    exclude: &HashSet<TrashId>,
+) -> Option<&'a TrashEntry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.original_path.as_ref() == Some(path) && !exclude.contains(&entry.id)
+        })
+        .max_by_key(|entry| entry.deleted_at.unwrap_or(i64::MIN))
 }
 
 /// Resolves the path a copy or move will actually write.
@@ -763,10 +979,15 @@ fn plan_destination(src: &VfsPath, dst: &VfsPath) -> VfsPath {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+    use sovera_vfs::{BackendCaps, Entry, TrashEntry, VfsBackend};
+    use tokio::io::{AsyncRead, AsyncWrite};
+
     use super::{
-        ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, UndoLog, VfsError, VfsPath,
+        ConflictPolicy, Op, OperationPlan, OpsEngine, RemoveMode, TrashCaps, UndoLog, VfsError,
+        VfsPath,
     };
-    use crate::CoreError;
+    use crate::{BehaviourConfig, CoreError};
 
     #[test]
     fn plan_copy_appends_name_for_directory_destination() {
@@ -890,6 +1111,13 @@ mod tests {
                     path: path("a"),
                     mode: RemoveMode::Permanent,
                 },
+                None,
+            ),
+            // Pure inverse stays `None`: the conditional `RestoreTrash`
+            // inverse is recorded by the engine at execute time, not
+            // derivable here (see the module docs).
+            (
+                Op::RestoreTrash { path: path("a") },
                 None,
             ),
         ];
@@ -1146,5 +1374,348 @@ mod tests {
             .expect("injected create executes");
         assert_eq!(journal.completed.len(), 1);
         assert!(journal.failed.is_empty(), "{:?}", journal.failed);
+    }
+
+    #[test]
+    fn plan_remove_with_policy_degrades_correctly() {
+        let entries = [VfsPath::parse("/doomed.txt").expect("entry path")];
+        let behaviour = BehaviourConfig::default();
+
+        // A listable bin exists: the trash request stands.
+        let plan = OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            TrashCaps::full(),
+            &behaviour,
+            false,
+        )
+        .expect("supported caps must plan");
+        assert_eq!(
+            plan.actions,
+            vec![Op::Remove {
+                path: entries[0].clone(),
+                mode: RemoveMode::Trash,
+            }]
+        );
+
+        // No bin, trash-by-default, unconfirmed: refused outright.
+        let denied = OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            TrashCaps::unsupported(),
+            &behaviour,
+            false,
+        );
+        assert!(
+            matches!(denied, Err(VfsError::PermissionDenied(_))),
+            "expected PermissionDenied, got {denied:?}"
+        );
+
+        // No bin, but the permanent deletion was confirmed.
+        let confirmed = OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            TrashCaps::unsupported(),
+            &behaviour,
+            true,
+        )
+        .expect("confirmed permanent deletion must plan");
+        assert_eq!(
+            confirmed.actions,
+            vec![Op::Remove {
+                path: entries[0].clone(),
+                mode: RemoveMode::Permanent,
+            }]
+        );
+
+        // No bin, and the user opted out of trash-by-default.
+        let mut opted_out = BehaviourConfig::default();
+        opted_out.trash_by_default = false;
+        let opted_out_plan = OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            TrashCaps::unsupported(),
+            &opted_out,
+            false,
+        )
+        .expect("opted-out permanent deletion must plan");
+        assert_eq!(
+            opted_out_plan.actions,
+            vec![Op::Remove {
+                path: entries[0].clone(),
+                mode: RemoveMode::Permanent,
+            }]
+        );
+
+        // An explicit permanent request is honoured as-is.
+        let permanent = OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Permanent,
+            TrashCaps::full(),
+            &behaviour,
+            false,
+        )
+        .expect("explicit permanent request must plan");
+        assert_eq!(
+            permanent.actions,
+            vec![Op::Remove {
+                path: entries[0].clone(),
+                mode: RemoveMode::Permanent,
+            }]
+        );
+    }
+
+    /// Delegates to `MemoryVfs` but reports caller-chosen trash caps.
+    ///
+    /// `list_trash` delegates only when `caps.list` is set and
+    /// otherwise matches the trait default (`Unsupported`);
+    /// `restore_trash` is never overridden, so it keeps the trait
+    /// default too. This stands in for backends whose reported caps
+    /// do not match a usable bin (for example an archive backend,
+    /// which reports the default unsupported caps).
+    struct CapsFakeVfs {
+        inner: sovera_testkit::MemoryVfs,
+        caps: TrashCaps,
+    }
+
+    #[async_trait]
+    impl VfsBackend for CapsFakeVfs {
+        fn scheme(&self) -> &'static str {
+            self.inner.scheme()
+        }
+
+        fn capabilities(&self) -> BackendCaps {
+            self.inner.capabilities()
+        }
+
+        async fn read_dir(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+            self.inner.read_dir(path).await
+        }
+
+        async fn metadata(&self, path: &VfsPath) -> Result<Entry, VfsError> {
+            self.inner.metadata(path).await
+        }
+
+        async fn create_dir(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+            self.inner.create_dir(path, recursive).await
+        }
+
+        async fn remove(&self, path: &VfsPath, mode: RemoveMode) -> Result<(), VfsError> {
+            self.inner.remove(path, mode).await
+        }
+
+        async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+            self.inner.rename(from, to).await
+        }
+
+        async fn copy_file(
+            &self,
+            from: &VfsPath,
+            to: &VfsPath,
+            policy: ConflictPolicy,
+        ) -> Result<u64, VfsError> {
+            self.inner.copy_file(from, to, policy).await
+        }
+
+        async fn open_read(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncRead + Unpin + Send>, VfsError> {
+            self.inner.open_read(path).await
+        }
+
+        async fn open_write(
+            &self,
+            path: &VfsPath,
+        ) -> Result<Box<dyn AsyncWrite + Unpin + Send>, VfsError> {
+            self.inner.open_write(path).await
+        }
+
+        fn trash_caps(&self) -> TrashCaps {
+            self.caps
+        }
+
+        async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+            if self.caps.list {
+                self.inner.list_trash().await
+            } else {
+                Err(VfsError::Unsupported(
+                    "fake backend has no recycle bin".to_owned(),
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_restores_file_trashed_on_memory_backend() {
+        use std::sync::Arc;
+
+        use sovera_testkit::MemoryVfs;
+
+        let mut stored = MemoryVfs::new();
+        stored.insert_file("/doomed.txt", b"restore me");
+        let backend: Arc<dyn VfsBackend> = Arc::new(stored);
+        let path = VfsPath::parse("/doomed.txt").expect("entry path");
+        let caps = backend.trash_caps();
+        assert!(caps.restore, "MemoryVfs must advertise restore support");
+
+        let mut engine = OpsEngine::with_backend(Arc::clone(&backend));
+        let plan = OpsEngine::plan_remove_with_policy(
+            std::slice::from_ref(&path),
+            RemoveMode::Trash,
+            caps,
+            &BehaviourConfig::default(),
+            false,
+        )
+        .expect("policy plan for a trash removal");
+        let journal = engine.execute(plan).await.expect("execute trash removal");
+        assert!(journal.failed.is_empty(), "{:?}", journal.failed);
+        assert_eq!(
+            journal.completed,
+            vec![Op::Remove {
+                path: path.clone(),
+                mode: RemoveMode::Trash,
+            }]
+        );
+        assert_eq!(
+            engine.undo_len(),
+            1,
+            "a verified trash removal must record a RestoreTrash inverse"
+        );
+        assert!(matches!(
+            backend.metadata(&path).await,
+            Err(VfsError::NotFound(_))
+        ));
+        assert_eq!(backend.list_trash().await.expect("list trash").len(), 1);
+
+        let undone = engine
+            .undo()
+            .await
+            .expect("undo trash removal")
+            .expect("a RestoreTrash inverse must be present");
+        assert_eq!(undone, Op::RestoreTrash { path: path.clone() });
+
+        let mut reader = backend.open_read(&path).await.expect("read restored file");
+        let mut restored = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut restored)
+            .await
+            .expect("read restored bytes");
+        assert_eq!(restored, b"restore me");
+        assert!(backend.list_trash().await.expect("list trash").is_empty());
+        assert_eq!(engine.undo_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unsupported_trash_backend_without_confirmation_denies_and_deletes_nothing() {
+        use std::sync::Arc;
+
+        use sovera_testkit::MemoryVfs;
+
+        let mut stored = MemoryVfs::new();
+        stored.insert_file("/keep.txt", b"keep me");
+        let fake = Arc::new(CapsFakeVfs {
+            inner: stored,
+            caps: TrashCaps::unsupported(),
+        });
+        let path = VfsPath::parse("/keep.txt").expect("entry path");
+
+        let denied = OpsEngine::plan_remove_with_policy(
+            std::slice::from_ref(&path),
+            RemoveMode::Trash,
+            fake.trash_caps(),
+            &BehaviourConfig::default(),
+            false,
+        );
+        assert!(
+            matches!(denied, Err(VfsError::PermissionDenied(_))),
+            "expected PermissionDenied, got {denied:?}"
+        );
+
+        // Planning was refused, so nothing executed: bytes intact.
+        let mut reader = fake.open_read(&path).await.expect("file must be untouched");
+        let mut untouched = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut untouched)
+            .await
+            .expect("read untouched bytes");
+        assert_eq!(untouched, b"keep me");
+    }
+
+    #[tokio::test]
+    async fn trash_remove_without_restore_support_records_no_inverse() {
+        use std::sync::Arc;
+
+        use sovera_testkit::MemoryVfs;
+
+        let mut stored = MemoryVfs::new();
+        stored.insert_file("/doomed.txt", b"gone for good");
+        let fake = Arc::new(CapsFakeVfs {
+            inner: stored,
+            // Listable bin, but no restore: the removal happens, the
+            // inverse must degrade to none.
+            caps: TrashCaps::new(true, false, false, false),
+        });
+        let path = VfsPath::parse("/doomed.txt").expect("entry path");
+
+        let mut engine = OpsEngine::with_backend(fake.clone() as Arc<dyn VfsBackend>);
+        let journal = engine
+            .execute(OpsEngine::plan_remove(
+                std::slice::from_ref(&path),
+                RemoveMode::Trash,
+            ))
+            .await
+            .expect("execute trash removal");
+        assert!(journal.failed.is_empty(), "{:?}", journal.failed);
+        assert!(matches!(
+            fake.metadata(&path).await,
+            Err(VfsError::NotFound(_))
+        ));
+        assert_eq!(
+            engine.undo_len(),
+            0,
+            "without restore support no inverse may be recorded"
+        );
+        assert!(engine.undo().await.expect("empty undo").is_none());
+    }
+
+    #[tokio::test]
+    async fn undo_restore_is_a_recorded_failure_when_the_trash_entry_is_gone() {
+        use std::sync::Arc;
+
+        use sovera_testkit::MemoryVfs;
+
+        let mut stored = MemoryVfs::new();
+        stored.insert_file("/doomed.txt", b"restore me");
+        let backend: Arc<dyn VfsBackend> = Arc::new(stored);
+        let path = VfsPath::parse("/doomed.txt").expect("entry path");
+
+        let mut engine = OpsEngine::with_backend(Arc::clone(&backend));
+        let journal = engine
+            .execute(OpsEngine::plan_remove(
+                std::slice::from_ref(&path),
+                RemoveMode::Trash,
+            ))
+            .await
+            .expect("execute trash removal");
+        assert!(journal.failed.is_empty(), "{:?}", journal.failed);
+        assert_eq!(engine.undo_len(), 1);
+
+        // The bin entry vanishes before undo (emptied elsewhere):
+        // undo must fail recorded, never silently claim a restore.
+        let entries = backend.list_trash().await.expect("list trash");
+        assert_eq!(entries.len(), 1);
+        backend
+            .discard_trash(std::slice::from_ref(&entries[0].id))
+            .await
+            .expect("discard trash entry");
+
+        let result = engine.undo().await;
+        assert!(
+            matches!(result, Err(CoreError::Operation(_))),
+            "expected a recorded operation failure, got {result:?}"
+        );
+        assert!(matches!(
+            backend.metadata(&path).await,
+            Err(VfsError::NotFound(_))
+        ));
     }
 }

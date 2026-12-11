@@ -18,13 +18,17 @@
 //! remain under their module for clarity.
 //!
 //! M1 adds the operations engine ([`ops`]) with its undo journal and the
-//! bounded bulk-transfer manager ([`transfer`]). M5 adds budgeted
+//! bounded bulk-transfer manager ([`transfer`]). The Explorer recycle
+//! slice adds the policy-only [`recycle`] module (`resolve_remove_mode`),
+//! wired into ops removal planning. M5 adds budgeted
 //! operation hooks ([`hooks`], registered via `OpsEngine::set_hooks` /
 //! `TransferManager::set_hooks`, empty by default) and the
 //! scheme/archive [`MountTable`] ([`mount`]) behind
 //! [`Session::with_mounts`]. The Explorer slice adds the
 //! storage-roots catalogue ([`roots`]): the named places faces offer,
-//! with stable ids and honest availability states.
+//! with stable ids and honest availability states, the Android
+//! volumes-snapshot merge and the [`RootRoute`] router that decides
+//! how each entry opens.
 //!
 //! # Backend injection and the M4 SAF limit
 //!
@@ -49,6 +53,7 @@ pub mod grants;
 pub mod hooks;
 pub mod mount;
 pub mod ops;
+pub mod recycle;
 pub mod roots;
 pub mod store;
 pub mod transfer;
@@ -65,9 +70,15 @@ pub use grants::{
 pub use hooks::{HOOK_BUDGET, HookDecision, NoopHooks, OpContext, OpHook};
 pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
-pub use roots::{RootAvailability, RootEntry, RootId, annotate_bookmarks, discover_roots};
+pub use recycle::resolve_remove_mode;
+pub use roots::{
+    ANDROID_PRIMARY_VOLUME_UUID, RootAvailability, RootEntry, RootId, RootRoute,
+    android_volume_entries, annotate_bookmarks, discover_roots, merge_android_volumes,
+    route_for_entry,
+};
 pub use sovera_vfs::{
-    BackendRegistry, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsError, VfsPath,
+    BackendRegistry, ConflictPolicy, Entry, EntryKind, RemoveMode, TrashCaps, TrashEntry, TrashId,
+    VfsError, VfsPath,
 };
 pub use store::{Bookmark, GENESIS_PREV_HASH, Store, StoreError};
 pub use transfer::{TransferManager, TransferProgress, TransferReport};
