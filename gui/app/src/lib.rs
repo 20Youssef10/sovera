@@ -246,6 +246,16 @@ pub fn resolve_open_target(root: &str, path: &str) -> String {
     if path.contains("://") || Path::new(path).is_absolute() {
         return path.to_owned();
     }
+    // Join through VfsPath, not the OS PathBuf: roots are canonical
+    // '/'-joined VfsPaths on every platform (see the sovera-vfs path
+    // contract), while PathBuf::join emits '\' on Windows and would mix
+    // separators into the browsing root. Root spellings VfsPath rejects
+    // fall back to the OS join, preserving previous behaviour there.
+    if let Ok(root_path) = sovera_core::VfsPath::parse(root)
+        && let Ok(joined) = root_path.join(path)
+    {
+        return joined.as_str().to_owned();
+    }
     Path::new(root).join(path).to_string_lossy().into_owned()
 }
 
@@ -776,11 +786,9 @@ fn open_action(ui: &AppWindow, app: &GuiApp) -> GuiAction {
     if name.is_empty() || name.starts_with('↑') {
         return GuiAction::Open(app.root.clone());
     }
-    let target = Path::new(app.root.as_str())
-        .join(name.as_str())
-        .to_string_lossy()
-        .into_owned();
-    GuiAction::Open(target)
+    // Same canonical join as every other face-supplied open (see
+    // `resolve_open_target`): no OS-separator PathBuf joins here either.
+    GuiAction::Open(resolve_open_target(&app.root, &name))
 }
 
 /// One listing/preview job for the directory worker.

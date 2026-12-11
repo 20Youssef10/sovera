@@ -41,6 +41,8 @@ pub(crate) fn note_user_interaction() {
 }
 
 /// Whether any user-visible interaction has been recorded this session.
+/// (`bridge` is android-only, so this reads dead on host builds.)
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn user_interacted() -> bool {
     USER_INTERACTED.load(Ordering::SeqCst)
 }
@@ -59,16 +61,19 @@ pub(crate) fn request_explicit_pick() {
 }
 
 /// Whether an explicit tree pick awaits launch on the pump tick.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn explicit_pick_pending() -> bool {
     EXPLICIT_PICK_PENDING.load(Ordering::SeqCst)
 }
 
 /// Clears a handled explicit tree pick (launched or terminally failed).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn clear_explicit_pick_request() {
     EXPLICIT_PICK_PENDING.store(false, Ordering::SeqCst);
 }
 
 /// Installs (or replaces) the SAF backend used for preview/listing of SAF roots.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn install_saf_backend(backend: Arc<dyn VfsBackend>) {
     // Recover a poisoned slot instead of silently keeping the previous
     // backend in place: after a revocation that would leave a stale,
@@ -446,7 +451,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             // Bare names (preview tap) join the current root; absolute
             // paths and SAF URLs pass through unchanged.
             let target =
-                sovera_gui::resolve_open_target(&app.snapshot_state().root, &path.to_string());
+                sovera_gui::resolve_open_target(&app.snapshot_state().root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
             let _ = refresh(&ui, &mut app, &controller);
         }
@@ -794,7 +799,8 @@ mod tests {
                 .contains("Nothing to go back to")
         );
         dispatch(&mut app, "toggle-mark:2");
-        assert!(app.snapshot_state().status.contains("marked row 2"));
+        // Shared GuiApp status contract (state.rs ToggleMark arm).
+        assert!(app.snapshot_state().status.contains("Marked row 2"));
     }
 
     #[test]
