@@ -21,15 +21,15 @@
 
 #![allow(unsafe_code)]
 
-use super::contract::{facade, A11yAction, A11yHost, JniBridgeError};
+use super::contract::{A11yAction, A11yHost, JniBridgeError, facade};
 use super::jni::env_from_raw;
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_android::{InjectingAdapter, QueuedEvents};
+use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject};
 use jni::sys::jclass;
-use jni::JavaVM;
 use sovera_a11y::A11yIntent;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Produces a full or incremental `TreeUpdate` from the current GUI snapshot.
