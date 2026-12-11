@@ -567,4 +567,11 @@ implemented and green on CI")
   single-sample timing gates, TUI archive-at-launch unmounted,
   palette-command execution dispatch unwired in panels (CLI
   `ext invoke` shipped), TalkBack/device evidence OPEN (M6-A11Y-01).
+- 2026-12-11: post-gate stack iterated to green through static-only
+  first-compile faults (store map_err/E0593/E0277, AuditQueue import,
+  preview const cfg, budgets best-of-3 Duration annotations) and a
+  macOS single-sample budget flake (deflaked best-of-3, budgets
+  unchanged). **Definitive run 48818160166 on `8315391`: ALL 23 JOBS
+  SUCCESS** including every gate fix. Engagement closed pending
+  owner decision on SG-M4 registry-key custody.
 - (fix log entries appended below as waves land)
