@@ -481,17 +481,27 @@ impl<'a> WalkIter<'a> {
                     });
                     continue;
                 }
-                // Scheme-aware join (audit H-11): archive/SAF children
-                // keep their URI form instead of being flattened
-                // through a local OS path.
-                let child = match directory.join(&entry.name) {
-                    Ok(child) => child,
-                    Err(error) => {
-                        self.diagnostics.push(SearchDiagnostic {
-                            path: directory.clone(),
-                            error,
-                        });
-                        continue;
+                // Scheme-aware child construction (audit H-11):
+                // archive/SAF children keep their URI form via the
+                // typed join, while local children keep the OS-path
+                // form `VfsPath::local` built before this walk existed
+                // (MAIN_SEPARATOR joins on Windows). `VfsPath::join`
+                // is specified `/`-separated for local paths, so using
+                // it here would mix separators into local results and
+                // break path identity against OS-built paths. The
+                // single-component check above makes the OS join safe.
+                let child = if directory.scheme() == "local" {
+                    VfsPath::local(std::path::Path::new(directory.as_str()).join(&entry.name))
+                } else {
+                    match directory.join(&entry.name) {
+                        Ok(child) => child,
+                        Err(error) => {
+                            self.diagnostics.push(SearchDiagnostic {
+                                path: directory.clone(),
+                                error,
+                            });
+                            continue;
+                        }
                     }
                 };
                 if entry.kind == EntryKind::Dir && depth < self.max_depth {

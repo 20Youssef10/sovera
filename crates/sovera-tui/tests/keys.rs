@@ -417,7 +417,11 @@ fn background_transfer_completes_through_the_dialog() {
     );
 }
 
-#[cfg(unix)]
+// Linux only: the fixture creates a file with invalid-UTF-8 name
+// bytes, which APFS (macOS) rejects outright (and Windows has no
+// Unix OsStringExt names at all). The omission behaviour itself is
+// platform-independent and stays covered here on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_entries_are_omitted_not_mangled() {
     use std::os::unix::ffi::OsStringExt;
