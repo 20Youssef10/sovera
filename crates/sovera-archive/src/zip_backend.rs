@@ -304,9 +304,10 @@ impl FormatDriver for ZipDriver {
             } else if let Some(target) = &entry.link_target
                 && !entry.link_is_hard
             {
+                // unix_permissions masks file-type bits off, so go
+                // through add_symlink, which re-adds S_IFLNK itself.
                 options = options.unix_permissions(zip_link_mode(entry.mode));
-                writer.start_file(entry.name.clone(), options)?;
-                writer.write_all(target.as_bytes())?;
+                writer.add_symlink(entry.name.clone(), target.as_str(), options)?;
             } else {
                 if let Some(mode) = entry.mode {
                     options = options.unix_permissions(zip_regular_mode(mode));
@@ -429,29 +430,36 @@ mod tests {
         // and the reader follows its central-directory locator to it.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dup.zip");
-        let entries = vec![
-            WriteEntry {
-                name: "a.txt".into(),
-                data: b"first".to_vec(),
-                is_dir: false,
-                modified: None,
-                mode: None,
-                link_target: None,
-                link_is_hard: false,
-            },
-            WriteEntry {
-                name: "a.txt".into(),
-                data: b"second-longer".to_vec(),
-                is_dir: false,
-                modified: None,
-                mode: None,
-                link_target: None,
-                link_is_hard: false,
-            },
-        ];
-        ZipDriver
-            .write_archive(&path, &entries)
-            .expect("write dup zip");
+        // zip 9's ZipWriter refuses duplicate names (its file map is
+        // keyed by name), so write the second entry under an equally
+        // long placeholder name, then rename it in both headers.
+        {
+            let file = std::fs::File::create(&path).expect("create dup zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("a.txt", options).expect("write first");
+            writer.write_all(b"first").expect("write first data");
+            writer.start_file("c.txt", options).expect("write second");
+            writer
+                .write_all(b"second-longer")
+                .expect("write second data");
+            writer.finish().expect("finish dup zip");
+        }
+        let mut bytes = std::fs::read(&path).expect("read dup zip");
+        let mut patched = 0;
+        let mut at = 0;
+        while at + 5 <= bytes.len() {
+            if bytes[at..at + 5] == *b"c.txt" {
+                bytes[at..at + 5].copy_from_slice(b"a.txt");
+                patched += 1;
+                at += 5;
+            } else {
+                at += 1;
+            }
+        }
+        assert_eq!(patched, 2);
+        std::fs::write(&path, &bytes).expect("write patched dup zip");
         let index = ZipDriver.index(&path, &Limits::default()).expect("index");
         assert_eq!(index.entries.len(), 1);
         let entry = index.lookup("a.txt").expect("a entry");
