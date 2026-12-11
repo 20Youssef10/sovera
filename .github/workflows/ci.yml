@@ -781,7 +781,7 @@ jobs:
       - name: Cache cargo artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Test Android contract seams (a11y, SAF unit tests, JNI facade, Local/Memory conformance)
+      - name: Test Android contract seams (a11y, JNI facade, Local/Memory/Scripted + archive conformance)
         run: cargo test -p sovera-a11y -p sovera-vfs -p sovera-gui-native -p sovera-testkit --locked
 
       - name: Lint Android contract seams (clippy, warnings are errors)
@@ -791,20 +791,17 @@ jobs:
       # the ADR D6 combined commands above compile but SKIP the SAF backend
       # tests. Enable it explicitly for those two crates so the Java-free SAF
       # unit tests actually run on every PR.
-      # Reality check (WS5 F-01, corrected 2026-12-11): this runs
-      # sovera-vfs's own SAF unit tests (against its in-memory JNI fake) plus
-      # sovera-testkit's Local/Memory/Scripted conformance tests. It does NOT
-      # run the shared conformance suites against SafBackend:
-      # crates/sovera-testkit/tests/ contain no SafBackend invocation (the
-      # SafFixtureWriter in sovera-testkit compiles but is presently unused
-      # by any test), and ArchiveBackend has no FixtureWriter or conformance
-      # invocation at all. Wiring those suites is testkit code owned outside
-      # this workflow; until it lands, do not claim SAF or archive-backend
-      # conformance coverage from this job.
-      - name: Test SAF backend unit tests + Local/Memory conformance (feature saf)
+      # With the feature on, the shared read and write conformance suites
+      # also run against SafBackend over testkit's in-memory MemoryJni fake:
+      # read via SafFixtureWriter, write via SafConformanceBackend (which
+      # composes create-on-open_write over SafBackend and declares
+      # rename_replaces_occupied: false for SAF's documented divergence).
+      # The archive backend's read-only conformance subset (no cfg gate)
+      # runs in the core workspace step and in both testkit steps here.
+      - name: Test SAF backend unit tests + SAF conformance (feature saf)
         run: cargo test -p sovera-vfs -p sovera-testkit --features saf --locked
 
-      - name: Lint SAF backend + Local/Memory conformance (clippy, warnings are errors)
+      - name: Lint SAF backend + conformance (clippy, warnings are errors)
         run: cargo clippy -p sovera-vfs -p sovera-testkit --features saf --all-targets --locked -- -D warnings
 
       # WS5 F-02: sovera-gui-android's tests (seams.rs, mobile.rs, lib.rs)
