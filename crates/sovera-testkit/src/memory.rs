@@ -1218,7 +1218,7 @@ mod tests {
         assert_ne!(first_id, second_id);
 
         backend
-            .discard_trash(&[first_id.clone()])
+            .discard_trash(std::slice::from_ref(&first_id))
             .await
             .expect("discard first");
         let entries = backend.list_trash().await.expect("list trash again");

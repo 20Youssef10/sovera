@@ -231,7 +231,7 @@ mod tests {
             Err(VfsError::Unsupported(_))
         ));
         assert!(matches!(
-            backend.discard_trash(&[probe.clone()]).await,
+            backend.discard_trash(std::slice::from_ref(&probe)).await,
             Err(VfsError::Unsupported(_))
         ));
         assert!(matches!(

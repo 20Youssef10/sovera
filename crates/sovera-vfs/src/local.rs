@@ -898,7 +898,7 @@ mod tests {
             .expect("trashed entry is listed");
 
         backend
-            .discard_trash(&[entry.id.clone()])
+            .discard_trash(std::slice::from_ref(&entry.id))
             .await
             .expect("discard trashed file");
 
