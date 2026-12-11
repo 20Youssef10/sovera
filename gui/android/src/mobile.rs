@@ -450,8 +450,7 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             };
             // Bare names (preview tap) join the current root; absolute
             // paths and SAF URLs pass through unchanged.
-            let target =
-                sovera_gui::resolve_open_target(&app.snapshot_state().root, path.as_ref());
+            let target = sovera_gui::resolve_open_target(&app.snapshot_state().root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
             let _ = refresh(&ui, &mut app, &controller);
         }
