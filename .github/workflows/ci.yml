@@ -894,7 +894,7 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
@@ -1033,7 +1033,7 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK (API 35, build-tools 35, platform-tools)
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
