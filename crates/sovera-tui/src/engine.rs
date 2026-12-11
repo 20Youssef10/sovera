@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SOVERA contributors
 
-//! Synchronous bridges to the asynchronous core, plus local directory reading.
+//! Synchronous bridges to the asynchronous core and directory listing.
 //!
 //! `handle_key` is deliberately synchronous so tests can drive one key at a
 //! time. Core mutations are asynchronous, so each mutation is executed on a
@@ -13,66 +13,48 @@
 use std::sync::{Arc, Mutex};
 
 use sovera_core::{
-    ConflictPolicy, GrantStore, Op, OpHook, OpJournal, OperationPlan, OpsEngine, Store,
-    TransferManager, TransferProgress, TransferReport,
+    ConflictPolicy, GrantStore, MountTable, Op, OpHook, OpJournal, OperationPlan, OpsEngine,
+    Session, Store, TransferManager, TransferProgress, TransferReport,
 };
 use sovera_ext::{CapabilityGateway, ExtensionHooks, ExtensionManager};
-use sovera_vfs::{Entry, EntryKind, VfsPath};
+use sovera_vfs::{Entry, VfsPath};
 
 use crate::error::TuiError;
 use crate::state::sort_entries;
 
 /// Reads and deterministically sorts the direct children of `path`.
 ///
+/// Listings go through the Layer-1 facade (`Session::list`, audit H1)
+/// instead of reading the OS directory directly, so the pane, the mutation
+/// engines and any future mounted roots all resolve paths the same
+/// way. The listing runs on a scoped worker thread with its own
+/// current-thread runtime, exactly like [`execute_plan`], so calling
+/// this from inside a Tokio test never nests runtimes.
+///
 /// Errors are surfaced to the caller so the status bar can explain why a pane
 /// is empty; the listing itself never panics on unusual metadata.
 pub(crate) fn list_dir(path: &VfsPath) -> Result<Vec<Entry>, TuiError> {
-    let mut entries = Vec::new();
-    for item in std::fs::read_dir(std::path::Path::new(path.as_str()))? {
-        let item = item?;
-        // A non-UTF-8 name would be mangled by `to_string_lossy`, and the
-        // mangled string would become the entry's identity: later rename,
-        // delete and copy operations would then target a nonexistent (or,
-        // worse, coincidentally existing) path. Until the entry identity can
-        // carry raw bytes, such entries are omitted from the listing rather
-        // than silently retargeted.
-        let Some(name) = item.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let metadata = std::fs::symlink_metadata(item.path())?;
-        let file_type = metadata.file_type();
-        let kind = if file_type.is_dir() {
-            EntryKind::Dir
-        } else if file_type.is_symlink() {
-            let target = std::fs::read_link(item.path())
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned());
-            EntryKind::Symlink { target }
-        } else if file_type.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_secs()).ok());
-        let extension = std::path::Path::new(&name)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .filter(|extension| !extension.is_empty())
-            .map(str::to_owned);
-        entries.push(Entry {
-            hidden: name.starts_with('.'),
-            name,
-            kind,
-            size: metadata.len(),
-            modified,
-            read_only: metadata.permissions().readonly(),
-            extension,
+    let session = Session::open(path.clone());
+    let joined = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| TuiError::Io(error.to_string()))?;
+            runtime.block_on(session.list()).map_err(TuiError::Core)
         });
-    }
+        worker.join()
+    });
+    let mut entries = flatten(joined)?;
+    // A non-UTF-8 name would be mangled by the backend's lossy
+    // conversion, and the mangled string would become the entry's
+    // identity: later rename, delete and copy operations would then
+    // target a nonexistent (or, worse, coincidentally existing) path.
+    // Until entry identity can carry raw bytes, entries whose names
+    // carry the lossy replacement character are omitted from the
+    // listing rather than silently retargeted (the pre-facade raw
+    // `read_dir` listing skipped non-UTF-8 names outright).
+    entries.retain(|entry| !entry.name.contains('\u{fffd}'));
     sort_entries(&mut entries);
     Ok(entries)
 }
@@ -108,6 +90,10 @@ pub(crate) fn extension_manager() -> Option<Arc<ExtensionManager>> {
     let grants = Arc::new(GrantStore::open(&state_db).ok()?);
     let store = Arc::new(Store::open(&state_db).ok()?);
     let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+    // Wire the gateway's mount table (audit H2) so WASM guest→host
+    // filesystem callbacks resolve through the same core mount seam
+    // as listings instead of failing closed as unconfigured.
+    gateway.set_mounts(MountTable::with_local_backend());
     Some(Arc::new(ExtensionManager::new(
         config_dir.join("extensions"),
         gateway,

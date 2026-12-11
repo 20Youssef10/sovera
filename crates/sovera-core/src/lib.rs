@@ -31,11 +31,14 @@
 //! [`LocalBackend`]; Android storage-access-framework (SAF) roots use
 //! [`Session::with_backend`] to inject a different backend.
 //!
-//! Only [`Session::list`] is backend-agnostic today. [`ops::OpsEngine`] and
-//! [`transfer::TransferManager`] still own a [`LocalBackend`] in M4: a SAF or
-//! otherwise non-local path reaching them is rejected up front with
-//! [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]) instead of being
-//! silently interpreted as a local filename.
+//! [`Session::list`] is backend-agnostic. [`ops::OpsEngine`] and
+//! [`transfer::TransferManager`] default to the local backend with
+//! the historical up-front rejection of non-local paths, but both can
+//! be constructed over an injected backend or a [`MountTable`]
+//! (`with_backend` / `with_mounts`) so mounted (archive/SAF/memory)
+//! backends execute operations without faces naming concrete backend
+//! types. Cross-backend operands still fail per operation rather than
+//! being silently reinterpreted as local filenames.
 
 #![forbid(unsafe_code)]
 

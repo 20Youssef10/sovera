@@ -13,14 +13,12 @@
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use sovera_core::{CoreError, Op, OpJournal, OperationPlan, OpsEngine, Session};
+use sovera_core::{CoreError, MountTable, Op, OpJournal, OperationPlan, OpsEngine, Session};
 use sovera_hash::{
     Algorithm, Hash, HashError, hash_reader, parse_checksum_file, render_checksum_line, verify_all,
 };
 use sovera_search::{find_names, grep_content};
-use sovera_vfs::{
-    ConflictPolicy, Entry, EntryKind, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath,
-};
+use sovera_vfs::{ConflictPolicy, Entry, EntryKind, RemoveMode, VfsBackend, VfsError, VfsPath};
 
 mod archive;
 mod ext;
@@ -29,7 +27,7 @@ pub use archive::{run_archive_extract, run_archive_list};
 pub use ext::{
     DoctorReport, doctor_report, open_default_manager, open_manager_at, run_doctor,
     run_ext_disable, run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry,
-    run_ext_list, run_ext_registry_install, run_ext_registry_verify,
+    run_ext_invoke, run_ext_list, run_ext_registry_install, run_ext_registry_verify,
     run_ext_registry_verify_with_pubkey, run_ext_remove, run_ext_update, tui_snapshot,
 };
 pub use sovera_ext::{ExtStatus, ExtensionHooks, ExtensionManager};
@@ -338,8 +336,26 @@ fn sort_entries(entries: &mut [Entry]) {
 }
 
 /// Builds the child path for an entry listed in `directory`.
+///
+/// Uses the scheme-aware `VfsPath::join` (so archive/SAF children keep
+/// their URI form instead of being flattened to OS paths — audit H1),
+/// falling back to the historical local join for names `join` rejects.
 fn child_path(directory: &VfsPath, name: &str) -> VfsPath {
-    VfsPath::local(Path::new(directory.as_str()).join(name))
+    directory
+        .join(name)
+        .unwrap_or_else(|_| VfsPath::local(Path::new(directory.as_str()).join(name)))
+}
+
+/// Resolves the backend for `path` through the core mount table.
+///
+/// This face never constructs a concrete backend: the local scheme is
+/// registered by core (`MountTable::with_local_backend`), and paths
+/// the table cannot resolve (for example an unmounted archive) fail
+/// closed with a typed error instead of being misread as OS paths.
+fn resolve_backend(path: &VfsPath) -> Result<Arc<dyn VfsBackend>, CliError> {
+    MountTable::with_local_backend()
+        .backend_for(path)
+        .map_err(CliError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +413,7 @@ struct TreeResult {
 /// recorded in `errors` and that subtree is skipped, so one unreadable
 /// directory no longer discards the whole listing (audit M-14).
 fn collect_tree<'a>(
-    backend: &'a LocalBackend,
+    backend: &'a dyn VfsBackend,
     path: &'a VfsPath,
     depth: usize,
     max_depth: usize,
@@ -490,10 +506,10 @@ fn render_tree_human(root: &str, nodes: &[TreeNode], errors: &[WalkDiagnostic]) 
 /// [`CliError::Partial`].
 pub async fn run_tree(path: &str, depth: usize, json: bool) -> Result<String, CliError> {
     let root = VfsPath::parse(path)?;
-    let backend = LocalBackend::new();
+    let backend = resolve_backend(&root)?;
     let mut nodes = Vec::new();
     let mut errors: WalkErrors = Vec::new();
-    collect_tree(&backend, &root, 0, depth, &mut nodes, &mut errors).await?;
+    collect_tree(&*backend, &root, 0, depth, &mut nodes, &mut errors).await?;
 
     let diagnostics: Vec<WalkDiagnostic> = errors
         .iter()
@@ -552,7 +568,7 @@ struct StatResult {
 /// [`CliError::Usage`] when it cannot be parsed.
 pub async fn run_stat(path: &str, json: bool) -> Result<String, CliError> {
     let root = VfsPath::parse(path)?;
-    let backend = LocalBackend::new();
+    let backend = resolve_backend(&root)?;
     let entry = backend.metadata(&root).await?;
     let result = StatResult {
         path: root.as_str().to_owned(),
@@ -603,7 +619,7 @@ struct DuResult {
 /// propagates; unreadable subtrees are recorded and skipped so their
 /// siblings still count (audit M-14).
 fn du_walk<'a>(
-    backend: &'a LocalBackend,
+    backend: &'a dyn VfsBackend,
     path: &'a VfsPath,
     depth: usize,
     max_depth: usize,
@@ -671,10 +687,10 @@ fn du_walk<'a>(
 /// [`CliError::Partial`].
 pub async fn run_du(path: &str, depth: usize, top: usize, json: bool) -> Result<String, CliError> {
     let root = VfsPath::parse(path)?;
-    let backend = LocalBackend::new();
+    let backend = resolve_backend(&root)?;
     let mut rows = Vec::new();
     let mut errors: WalkErrors = Vec::new();
-    let total = du_walk(&backend, &root, 0, depth, &mut rows, &mut errors).await?;
+    let total = du_walk(&*backend, &root, 0, depth, &mut rows, &mut errors).await?;
     rows.push(DuRow {
         path: root.as_str().to_owned(),
         size: total,
@@ -771,16 +787,24 @@ pub async fn run_find(
             "find requires at least one root".to_owned(),
         ));
     }
-    let backend = LocalBackend::new();
     let mut output = String::new();
     let mut first_error: Option<CliError> = None;
     for root in roots {
         let found = match VfsPath::parse(root).map_err(CliError::from) {
-            Ok(path) => match find_names(&backend, &path, pattern, glob, max_depth).await {
-                Ok(found) => found,
+            Ok(path) => match resolve_backend(&path) {
+                Ok(backend) => match find_names(&*backend, &path, pattern, glob, max_depth).await
+                {
+                    Ok(found) => found,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(CliError::from(error));
+                        }
+                        continue;
+                    }
+                },
                 Err(error) => {
                     if first_error.is_none() {
-                        first_error = Some(CliError::from(error));
+                        first_error = Some(error);
                     }
                     continue;
                 }
@@ -853,8 +877,9 @@ pub async fn run_grep(
     jsonl: bool,
 ) -> Result<String, CliError> {
     let path = VfsPath::parse(root)?;
-    let backend = LocalBackend::new();
-    let matches = grep_content(&backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
+    let backend = resolve_backend(&path)?;
+    let matches =
+        grep_content(&*backend, &path, pattern, max_depth, GREP_MAX_FILE_BYTES).await?;
 
     let mut output = String::new();
     for found in matches {
@@ -1227,11 +1252,11 @@ pub async fn run_hash(
         None => None,
     };
 
-    let backend = LocalBackend::new();
     let mut output = String::new();
     let mut failures = 0usize;
     for path in paths {
         let vpath = VfsPath::parse(path)?;
+        let backend = resolve_backend(&vpath)?;
         let reader = backend.open_read(&vpath).await?;
         let hash = hash_reader(reader, algorithm).await?;
         let name = Path::new(path)
@@ -1325,7 +1350,7 @@ struct VerifyLine<'a> {
 pub async fn run_verify(path: &str, hashfile: &str, jsonl: bool) -> Result<String, CliError> {
     let base = VfsPath::parse(path)?;
     let checksums = load_checksums(hashfile).await?;
-    let backend = LocalBackend::new();
+    let backend = resolve_backend(&base)?;
     let mut output = String::new();
     let mut failures = 0usize;
 

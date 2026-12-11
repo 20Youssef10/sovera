@@ -33,7 +33,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sovera_core::{OpHook, Store, scope_matches};
+use serde_json::Value;
+use sovera_core::{HookDecision, MountTable, OpContext, OpHook, Store, scope_matches};
 
 use crate::gateway::{CapabilityGateway, capability_scope, core_capability};
 use crate::{Capability, ExtensionManifest, ExtensionTier, parse_manifest};
@@ -521,6 +522,135 @@ impl ExtensionManager {
         }
     }
 
+    /// Resolves the entry artefact of `manifest` to a canonical path
+    /// inside its installed extension directory.
+    ///
+    /// The manifest `entry` string is publisher-controlled, so it is
+    /// treated as untrusted here: the id must be a single path
+    /// component and the canonicalised entry must stay under the
+    /// extension's own directory, whatever `..` or absolute spellings
+    /// the manifest carries.
+    fn entry_path(&self, manifest: &ExtensionManifest) -> Result<PathBuf, ExtError> {
+        validate_path_safe_id(&manifest.id)?;
+        let canonical_root = fs::canonicalize(&self.root).map_err(io_error)?;
+        let ext_dir = canonical_root.join(&manifest.id);
+        let entry = ext_dir.join(&manifest.entry);
+        let canonical = fs::canonicalize(&entry).map_err(|error| {
+            ExtError::Io(format!(
+                "cannot read entry '{}' for {}: {error}",
+                manifest.entry, manifest.id
+            ))
+        })?;
+        if !canonical.starts_with(&ext_dir) {
+            return Err(ExtError::InvalidManifest(format!(
+                "entry '{}' escapes the extension directory",
+                manifest.entry
+            )));
+        }
+        Ok(canonical)
+    }
+
+    /// Runs the installed extension `id` through its tier host and
+    /// returns the invocation result as JSON.
+    ///
+    /// This is the execution entry point faces were missing (audit
+    /// H3): the gateway remains the sole authority path — every
+    /// filesystem/network host call the guest makes still goes
+    /// through `CapabilityGateway::check` with this extension's
+    /// manifest scopes and user grants — and this method adds the
+    /// invoke-level gate the hosts do not share: the extension must
+    /// be registered, loadable in this build and *enabled*
+    /// (deny by default, audited as `ext.deny`). `mounts` becomes
+    /// the gateway's mount table for the duration of the call (via
+    /// `set_mounts`), so Lua/JS host calls and protocol-v2 WASM
+    /// callbacks resolve paths through it; faces should pass the
+    /// same table they wire at construction
+    /// (`MountTable::with_local_backend()` today).
+    ///
+    /// Tier behaviour: Lua (`script`) runs the entry source and its
+    /// scalar return becomes a JSON string (`payload` is unused —
+    /// Lua scripts take no payload); JS runs the entry source with
+    /// `sovera.invoke(payload)` and returns its JSON result; WASM
+    /// spawns the companion with the gateway as protocol-v2 callback
+    /// handler and returns the guest result JSON. The entry artefact
+    /// must resolve inside the extension directory (see
+    /// `entry_path`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::UnknownExtension`] for unknown ids,
+    /// [`ExtError::NotGranted`] when disabled, [`ExtError::TierNotImplemented`]
+    /// for tiers this build cannot load (native always; lua/js without
+    /// their features), [`ExtError::CompanionUnavailable`] when the
+    /// WASM companion binary cannot be found, and the host's own
+    /// errors (`Script`/`Timeout`/`Protocol`/…) otherwise. Grant
+    /// semantics are exactly the gateway's: consent is never widened
+    /// here.
+    pub async fn invoke(
+        &self,
+        id: &str,
+        mounts: MountTable,
+        payload: Value,
+    ) -> Result<Value, ExtError> {
+        let manifest = self
+            .lookup_manifest(id)
+            .ok_or_else(|| ExtError::UnknownExtension(id.to_owned()))?;
+        self.check_loadable(id)?;
+        if !self.gateway.is_enabled(id) {
+            self.audit(
+                "ext.deny",
+                &format!("{id} invoke deny: extension is not enabled"),
+            );
+            return Err(ExtError::NotGranted(format!(
+                "{id}: extension is not enabled"
+            )));
+        }
+        let entry_path = self.entry_path(&manifest)?;
+        self.audit(
+            "ext.invoke",
+            &format!("{id} invoke allow tier={}", tier_name(manifest.tier)),
+        );
+        self.gateway.set_mounts(mounts.clone());
+        match manifest.tier {
+            ExtensionTier::Script => {
+                run_lua_entry(Arc::clone(&self.gateway), mounts, id, &entry_path).await
+            }
+            ExtensionTier::Js => {
+                run_js_entry(Arc::clone(&self.gateway), mounts, id, &entry_path, payload).await
+            }
+            ExtensionTier::Wasm => {
+                let companion = crate::wasm_client::default_companion_path();
+                let is_file = fs::metadata(&companion).map(|m| m.is_file()).unwrap_or(false);
+                if !is_file {
+                    return Err(ExtError::CompanionUnavailable(format!(
+                        "{} (set $SOVERA_EXTWASM to the sovera-extwasm companion)",
+                        companion.display()
+                    )));
+                }
+                let client = crate::WasmClient::with_handler(
+                    companion,
+                    Arc::clone(&self.gateway) as Arc<dyn crate::HostCallHandler>,
+                );
+                client
+                    .call_method(
+                        "invoke",
+                        serde_json::json!({
+                            "ext_id": manifest.id,
+                            "wasm_path": entry_path.display().to_string(),
+                            "payload": payload,
+                        }),
+                    )
+                    .await
+            }
+            // Unreachable in practice: `check_loadable` above already
+            // refused the native tier. Kept exhaustive without a panic.
+            ExtensionTier::Native => Err(ExtError::TierNotImplemented(format!(
+                "extension tier '{}' is not available in this build",
+                tier_name(manifest.tier)
+            ))),
+        }
+    }
+
     fn install_dir_inner(
         &self,
         path: &Path,
@@ -628,16 +758,82 @@ impl ExtensionManager {
     }
 }
 
+/// Runs a Lua entry source through a fresh [`crate::LuaHost`], for
+/// [`ExtensionManager::invoke`]. The scalar script result becomes a
+/// JSON string. Without the `lua` feature the tier is unimplemented
+/// in this build, matching `check_loadable`'s contract.
+#[cfg(feature = "lua")]
+async fn run_lua_entry(
+    gateway: Arc<CapabilityGateway>,
+    mounts: MountTable,
+    id: &str,
+    entry_path: &Path,
+) -> Result<Value, ExtError> {
+    let source = fs::read_to_string(entry_path).map_err(io_error)?;
+    let host = crate::LuaHost::new(gateway, mounts);
+    Ok(Value::String(host.run_script(id, &source).await?))
+}
+
+/// Lua-less builds cannot run script-tier entries (see above).
+#[cfg(not(feature = "lua"))]
+async fn run_lua_entry(
+    _gateway: Arc<CapabilityGateway>,
+    _mounts: MountTable,
+    _id: &str,
+    _entry_path: &Path,
+) -> Result<Value, ExtError> {
+    Err(ExtError::TierNotImplemented(format!(
+        "extension tier '{}' is not available in this build",
+        tier_name(ExtensionTier::Script)
+    )))
+}
+
+/// Runs a JS entry source through a fresh [`crate::JsHost`], for
+/// [`ExtensionManager::invoke`], returning its JSON result.
+#[cfg(feature = "js")]
+async fn run_js_entry(
+    gateway: Arc<CapabilityGateway>,
+    mounts: MountTable,
+    id: &str,
+    entry_path: &Path,
+    payload: Value,
+) -> Result<Value, ExtError> {
+    let source = fs::read_to_string(entry_path).map_err(io_error)?;
+    let host = crate::JsHost::new(gateway, mounts);
+    host.run_script(id, &source, &payload).await
+}
+
+/// JS-less builds cannot run JS entries (see above).
+#[cfg(not(feature = "js"))]
+async fn run_js_entry(
+    _gateway: Arc<CapabilityGateway>,
+    _mounts: MountTable,
+    _id: &str,
+    _entry_path: &Path,
+    _payload: Value,
+) -> Result<Value, ExtError> {
+    Err(ExtError::TierNotImplemented(format!(
+        "extension tier '{}' is not available in this build",
+        tier_name(ExtensionTier::Js)
+    )))
+}
+
 /// The extension host's operation hook (ADR-0017 D4): the handle faces
 /// register with `OpsEngine::set_hooks` / `TransferManager::set_hooks`,
 /// constructed trivially as `ExtensionHooks(Arc<ExtensionManager>)`
 /// (tuple field) or via [`ExtensionHooks::new`].
 ///
-/// It holds the manager for future veto/audit policy. At M5-leftovers
-/// it is still a deliberate pass-through — `OpHook`'s default `Allow`
-/// everywhere — because `OpContext` carries no invoking-extension
-/// identity yet, so there is no per-extension policy to enforce.
-/// Registering it is therefore behaviour-neutral by construction.
+/// Behaviour: every `before_op`/`after_op` decision is appended to
+/// the audit chain through the gateway (`ext.op.before` /
+/// `ext.op.after` with the operation kind and primary path), so face
+/// operations driven while extensions are installed leave the same
+/// hash-chained record as extension host calls. The decision itself
+/// remains `Allow` by construction: `OpContext` carries no
+/// invoking-extension identity, so there is no per-extension veto
+/// policy to enforce yet — registering the hook is observability,
+/// never a silent widening or narrowing of grants. Per-file
+/// `before_transfer` stays unaudited deliberately: bulk transfers
+/// would otherwise flood the chain one row per file.
 /// Holding the manager is sound now that `Store` is `Sync`
 /// (mutex-wrapped connection), which makes `ExtensionManager` itself
 /// `Send + Sync` as `OpHook` requires.
@@ -650,7 +846,23 @@ impl ExtensionHooks {
     }
 }
 
-impl OpHook for ExtensionHooks {}
+impl OpHook for ExtensionHooks {
+    fn before_op(&self, ctx: &OpContext) -> HookDecision {
+        self.0.gateway().audit(
+            "ext.op.before",
+            &format!("{} {} allow", ctx.op, ctx.path),
+        );
+        HookDecision::Allow
+    }
+
+    fn after_op(&self, ctx: &OpContext) -> HookDecision {
+        self.0.gateway().audit(
+            "ext.op.after",
+            &format!("{} {} allow", ctx.op, ctx.path),
+        );
+        HookDecision::Allow
+    }
+}
 
 /// Rejects ids that cannot be a single path component under the root.
 fn validate_path_safe_id(id: &str) -> Result<(), ExtError> {
@@ -1072,5 +1284,94 @@ value = "{scope}"
             manager.remove("dev.example.absent"),
             Err(ExtError::UnknownExtension(_))
         ));
+    }
+
+    /// Writes a Lua extension whose entry reads `/data/a.txt` through
+    /// the gateway and returns its contents.
+    fn write_lua_reader(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("extension dir");
+        std::fs::write(
+            dir.join("sovera.toml"),
+            r#"
+id = "dev.example.reader"
+name = "Reader"
+version = "1.0.0"
+api = "0"
+tier = "script"
+entry = "main.lua"
+
+[[capabilities]]
+kind = "fs-read"
+value = "/data/**"
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("main.lua"),
+            b"return sovera.fs.read('/data/a.txt')",
+        )
+        .expect("write entry");
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn invoke_runs_enabled_lua_extension_through_the_gateway() {
+        use sovera_core::MountTable;
+        use sovera_testkit::MemoryVfs;
+
+        let base = tempfile::tempdir().expect("base");
+        let source = base.path().join("package");
+        write_lua_reader(&source);
+        let (manager, _gateway, store) = manager(&base.path().join("root"));
+        manager.install_dir(&source).expect("install");
+        manager
+            .grant_extension(
+                "dev.example.reader",
+                &Capability::FsRead("/data/**".to_owned()),
+                "/data/**",
+            )
+            .expect("grant");
+
+        let mut vfs = MemoryVfs::new();
+        vfs.insert_file("/data/a.txt", b"hello");
+        let mounts =
+            MountTable::with_default_backend(Arc::new(vfs) as Arc<dyn sovera_vfs::VfsBackend>);
+
+        // Disabled extensions are denied at the invoke gate, before
+        // any guest code runs.
+        let denied = manager
+            .invoke("dev.example.reader", mounts.clone(), serde_json::json!(null))
+            .await;
+        assert!(
+            matches!(denied, Err(ExtError::NotGranted(_))),
+            "disabled invoke must be denied: {denied:?}"
+        );
+
+        manager.set_enabled("dev.example.reader", true).expect("enable");
+        let result = manager
+            .invoke("dev.example.reader", mounts, serde_json::json!(null))
+            .await
+            .expect("enabled invoke runs");
+        assert_eq!(result, serde_json::json!("hello"));
+        assert!(store.verify_audit_chain(), "invoke rows must chain");
+    }
+
+    #[test]
+    fn extension_hooks_audit_and_allow() {
+        use sovera_core::{HookDecision, OpContext, OpHook};
+
+        use super::ExtensionHooks;
+
+        let base = tempfile::tempdir().expect("base");
+        let (manager, _gateway, store) = manager(&base.path().join("root"));
+        let manager = Arc::new(manager);
+        let hooks = ExtensionHooks::new(Arc::clone(&manager));
+        let ctx = OpContext::new("copy", sovera_vfs::VfsPath::parse("/data/a.txt").expect("path"));
+
+        // Decisions stay Allow (no per-extension identity exists to
+        // veto on yet), but every decision lands in the audit chain.
+        assert_eq!(hooks.before_op(&ctx), HookDecision::Allow);
+        assert_eq!(hooks.after_op(&ctx), HookDecision::Allow);
+        assert!(store.verify_audit_chain(), "hook audit rows must chain");
     }
 }

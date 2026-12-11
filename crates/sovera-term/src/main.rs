@@ -27,10 +27,10 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 use sovera_term::{
     CliError, run_archive_extract, run_archive_list, run_cp, run_doctor, run_du, run_ext_disable,
-    run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry, run_ext_list,
-    run_ext_registry_install, run_ext_registry_verify, run_ext_remove, run_ext_update, run_find,
-    run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename, run_rm, run_stat, run_tree,
-    run_verify,
+    run_ext_enable, run_ext_info, run_ext_install, run_ext_install_registry, run_ext_invoke,
+    run_ext_list, run_ext_registry_install, run_ext_registry_verify, run_ext_remove,
+    run_ext_update, run_find, run_grep, run_hash, run_ls, run_mkdir, run_mv, run_rename, run_rm,
+    run_stat, run_tree, run_verify,
 };
 use sovera_tui::{TuiError, TuiOutcome};
 use sovera_vfs::VfsPath;
@@ -408,6 +408,24 @@ enum ExtAction {
         json: bool,
     },
 
+    /// Run an installed extension through the gateway.
+    ///
+    /// The extension must be enabled and granted for every host call
+    /// it makes (deny by default, audited); `--payload` is JSON text
+    /// for the JS/WASM tiers (Lua scripts take no payload).
+    Invoke {
+        /// Extension id, for example `dev.example.tagger`.
+        id: String,
+
+        /// Invoke payload as JSON text.
+        #[arg(long, default_value = "null", value_name = "JSON")]
+        payload: String,
+
+        /// Emit the versioned JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Verify a signed registry index and list its entries.
     Registry {
         #[command(subcommand)]
@@ -617,6 +635,9 @@ async fn main() -> ExitCode {
                 yes_grant_all,
                 json,
             } => emit(run_ext_update(&path, dry_run, yes_grant_all, json)),
+            ExtAction::Invoke { id, payload, json } => {
+                emit(run_ext_invoke(&id, &payload, json).await)
+            }
             ExtAction::Registry { action } => match action {
                 RegistryAction::Verify { file, json } => emit(run_ext_registry_verify(&file, json)),
                 RegistryAction::Install {

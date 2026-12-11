@@ -18,24 +18,31 @@
 //! a failure in [`TransferReport::failed`] even though the backend reported
 //! success.
 //!
-//! # Local-only limit (M4)
+//! # Backend resolution (M4, generalised in Wave 2)
 //!
-//! [`TransferManager`] owns a [`LocalBackend`] and does not use the backend
-//! injected into a [`Session`](crate::Session). A SAF root or any other
-//! non-local source or destination is rejected by [`Self::copy_many`] up front
-//! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]); it is never
-//! attempted as a local path.
+//! The default manager ([`TransferManager::new`]) is local-only as in
+//! M4: a SAF root or any other non-local source or destination is
+//! rejected by [`Self::copy_many`] up front with
+//! [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]); it is
+//! never attempted as a local path. Managers built with
+//! [`TransferManager::with_backend`] or
+//! [`TransferManager::with_mounts`] resolve each file's source and
+//! destination through the injected backend/mount table instead;
+//! a mount table that cannot resolve an operand refuses the whole
+//! transfer up front, and cross-backend copies fail per file (the
+//! destination backend cannot read a foreign source path).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sovera_vfs::{ConflictPolicy, LocalBackend, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{ConflictPolicy, VfsBackend, VfsError, VfsPath};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::CoreError;
 use crate::hooks::{OpContext, OpHook, after_op_all, before_transfer_all};
 use crate::is_non_local_path;
+use crate::mount::{BackendResolver, MountTable};
 use crate::ops::resolve_target;
 
 /// A snapshot of a transfer in progress.
@@ -68,7 +75,7 @@ pub struct TransferReport {
 /// Runs bulk copies with bounded parallelism and cooperative cancellation.
 #[derive(Clone)]
 pub struct TransferManager {
-    backend: Arc<LocalBackend>,
+    resolver: BackendResolver,
     workers: usize,
     cancelled: Arc<AtomicBool>,
     hooks: Arc<Vec<Arc<dyn OpHook>>>,
@@ -95,9 +102,35 @@ impl TransferManager {
     /// Creates a manager with `workers` concurrent file tasks.
     ///
     /// Values below one are clamped to one, so the constructor is infallible.
+    /// The default manager is local-only (see the module docs).
     pub fn new(workers: usize) -> Self {
         Self {
-            backend: Arc::new(LocalBackend::new()),
+            resolver: BackendResolver::local(),
+            workers: workers.max(1),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hooks: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Creates a manager with `workers` concurrent file tasks that runs
+    /// every copy on the injected `backend` (see
+    /// [`OpsEngine::with_backend`](crate::ops::OpsEngine::with_backend)
+    /// for the same shape on the operations engine).
+    pub fn with_backend(workers: usize, backend: Arc<dyn VfsBackend>) -> Self {
+        Self {
+            resolver: BackendResolver::Single(backend),
+            workers: workers.max(1),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hooks: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Creates a manager with `workers` concurrent file tasks that
+    /// resolves each file's source and destination backends through
+    /// `mounts`.
+    pub fn with_mounts(workers: usize, mounts: MountTable) -> Self {
+        Self {
+            resolver: BackendResolver::Mounts(mounts),
             workers: workers.max(1),
             cancelled: Arc::new(AtomicBool::new(false)),
             hooks: Arc::new(Vec::new()),
@@ -140,11 +173,12 @@ impl TransferManager {
     /// Returns [`CoreError::Cancelled`] when cancellation was requested before
     /// or during the transfer. Storage failures are per-file and collected in
     /// [`TransferReport::failed`] instead. Returns [`CoreError::Vfs`] wrapping
-    /// [`VfsError::Unsupported`] when a source or destination is a SAF or
-    /// otherwise non-local path; no task is spawned in that case. Likewise,
-    /// when hooks are set, a `before_transfer` denial, panic or budget
-    /// timeout aborts the transfer before any file is copied, with the
-    /// reason in the error message.
+    /// [`VfsError::Unsupported`] when the default local-only manager sees a
+    /// SAF or otherwise non-local path, or when a mount-table manager
+    /// cannot resolve some operand; no task is spawned in those cases.
+    /// Likewise, when hooks are set, a `before_transfer` denial, panic or
+    /// budget timeout aborts the transfer before any file is copied, with
+    /// the reason in the error message.
     pub async fn copy_many<F>(
         &self,
         pairs: Vec<(VfsPath, VfsPath, ConflictPolicy)>,
@@ -157,14 +191,23 @@ impl TransferManager {
             return Err(CoreError::Cancelled);
         }
 
-        for (src, dst, _) in &pairs {
-            for path in [src, dst] {
-                if is_non_local_path(path) {
-                    return Err(CoreError::Vfs(VfsError::Unsupported(format!(
-                        "{path}: transfer manager is local-only in M4; SAF roots are not supported"
-                    ))));
+        if self.resolver.is_local_only() {
+            for (src, dst, _) in &pairs {
+                for path in [src, dst] {
+                    if is_non_local_path(path) {
+                        return Err(CoreError::Vfs(VfsError::Unsupported(format!(
+                            "{path}: transfer manager is local-only in M4; SAF roots are not supported"
+                        ))));
+                    }
                 }
             }
+        } else {
+            // Mount-table managers refuse the whole transfer up front
+            // when an operand does not resolve; single-backend
+            // managers always resolve and report per-file instead.
+            self.resolver
+                .ensure_resolvable(pairs.iter().flat_map(|(src, dst, _)| [src, dst]))
+                .map_err(CoreError::Vfs)?;
         }
 
         // Hook gate: every file is vetted before any copy starts, so a
@@ -186,7 +229,9 @@ impl TransferManager {
         let files_total = pairs.len();
         let mut total = 0u64;
         for (src, _, _) in &pairs {
-            if let Ok(entry) = self.backend.metadata(src).await {
+            if let Ok(backend) = self.resolver.backend_for(src)
+                && let Ok(entry) = backend.metadata(src).await
+            {
                 total = total.saturating_add(entry.size);
             }
         }
@@ -203,15 +248,27 @@ impl TransferManager {
         let semaphore = Arc::new(Semaphore::new(self.workers));
         let (sender, mut receiver) = mpsc::unbounded_channel::<ProgressEvent>();
         let mut tasks = JoinSet::new();
+        let mut failed: Vec<String> = Vec::new();
 
         for (src, dst, policy) in pairs {
-            let backend = Arc::clone(&self.backend);
+            // Resolution was pre-validated for mount tables above and
+            // is infallible for local/single resolvers; a failure here
+            // is recorded per file rather than panicking the transfer.
+            let (src_backend, dst_backend) =
+                match (self.resolver.backend_for(&src), self.resolver.backend_for(&dst)) {
+                    (Ok(src_backend), Ok(dst_backend)) => (src_backend, dst_backend),
+                    (Err(error), _) | (_, Err(error)) => {
+                        failed.push(format!("{src} -> {dst}: {error}"));
+                        continue;
+                    }
+                };
             let semaphore = Arc::clone(&semaphore);
             let cancelled = Arc::clone(&self.cancelled);
             let task_sender = sender.clone();
             tasks.spawn(async move {
                 let _ = copy_one(
-                    &backend,
+                    &src_backend,
+                    &dst_backend,
                     &semaphore,
                     &cancelled,
                     &src,
@@ -229,7 +286,6 @@ impl TransferManager {
         let mut bytes = 0u64;
         let mut files_done = 0usize;
         let mut files_ok = 0usize;
-        let mut failed = Vec::new();
         let mut cancellation_emitted = false;
 
         while let Some(event) = receiver.recv().await {
@@ -308,8 +364,13 @@ enum ProgressEvent {
 }
 
 /// Copies and verifies one file, emitting its progress events.
+///
+/// The source is read through `src_backend` and written (and
+/// verified) through `dst_backend`; for the default local manager
+/// both are the same backend.
 async fn copy_one(
-    backend: &LocalBackend,
+    src_backend: &Arc<dyn VfsBackend>,
+    dst_backend: &Arc<dyn VfsBackend>,
     semaphore: &Semaphore,
     cancelled: &AtomicBool,
     src: &VfsPath,
@@ -337,14 +398,14 @@ async fn copy_one(
 
     let _ = sender.send(ProgressEvent::Started);
 
-    let source = match backend.metadata(src).await {
+    let source = match src_backend.metadata(src).await {
         Ok(entry) => entry,
         Err(error) => {
             finish(sender, FileOutcome::Failed(format!("{src}: {error}")));
             return;
         }
     };
-    let target = match resolve_target(backend, dst, policy).await {
+    let target = match resolve_target(&**dst_backend, dst, policy).await {
         Ok(target) => target,
         Err(error) => {
             finish(sender, FileOutcome::Failed(format!("{dst}: {error}")));
@@ -352,8 +413,8 @@ async fn copy_one(
         }
     };
 
-    match backend.copy_file(src, dst, policy).await {
-        Ok(written) => match backend.metadata(&target).await {
+    match dst_backend.copy_file(src, dst, policy).await {
+        Ok(written) => match dst_backend.metadata(&target).await {
             Ok(destination) if destination.size == source.size => {
                 let _ = sender.send(ProgressEvent::Copied(written));
                 finish(sender, FileOutcome::Ok);
@@ -530,5 +591,38 @@ mod tests {
             matches!(&result, Err(CoreError::Vfs(VfsError::Unsupported(_)))),
             "expected a documented unsupported error, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mounted_manager_copies_within_memory_backend() {
+        use sovera_testkit::MemoryVfs;
+
+        let vfs = Arc::new(MemoryVfs::new());
+        vfs.insert_dir("/out");
+        vfs.insert_file("/a.txt", b"hello");
+        vfs.insert_file("/b.txt", b"world!");
+        let mounts = crate::MountTable::with_default_backend(
+            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>,
+        );
+        let manager = TransferManager::with_mounts(2, mounts);
+        let pairs = vec![
+            (
+                VfsPath::parse("/a.txt").expect("source a"),
+                VfsPath::parse("/out/a.txt").expect("destination a"),
+                ConflictPolicy::Overwrite,
+            ),
+            (
+                VfsPath::parse("/b.txt").expect("source b"),
+                VfsPath::parse("/out/b.txt").expect("destination b"),
+                ConflictPolicy::Overwrite,
+            ),
+        ];
+        let report = manager
+            .copy_many(pairs, |_| {})
+            .await
+            .expect("mounted transfer succeeds");
+        assert_eq!(report.files, 2);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.bytes, 11);
     }
 }

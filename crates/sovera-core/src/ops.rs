@@ -35,21 +35,32 @@
 //! `undo()` does not record new inverses for the actions it applies, so the log
 //! shrinks monotonically and never ping-pongs between two states.
 //!
-//! # Local-only limit (M4)
+//! # Backend resolution (M4, generalised in Wave 2)
 //!
-//! [`OpsEngine`] owns a [`LocalBackend`]; it does not use the backend injected
-//! into a [`Session`](crate::Session). A SAF root or any other non-local path
-//! reaching [`OpsEngine::execute`] is rejected before the first action runs
-//! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]), so it can
-//! never be silently interpreted as a local filename or partially applied.
+//! The default engine ([`OpsEngine::new`]) is local-only as in M4: a
+//! SAF root or any other non-local path reaching
+//! [`OpsEngine::execute`] is rejected before the first action runs
+//! with [`VfsError::Unsupported`] (wrapped in [`CoreError::Vfs`]), so
+//! it can never be silently interpreted as a local filename or
+//! partially applied. Faces that inject a backend
+//! ([`OpsEngine::with_backend`]) or a mount table
+//! ([`OpsEngine::with_mounts`]) get a generic engine instead: each
+//! action runs on the backend resolved for its path, failures are
+//! recorded per action in the journal as usual, and a mount table
+//! that cannot resolve some operand refuses the whole plan up front.
+//! Cross-backend copies/moves still fail per action (the destination
+//! backend cannot read a foreign source path) rather than silently
+//! succeeding — same-backend mounted operations are the working shape.
 //! Operation hooks ([`crate::hooks`], registered via
-//! [`OpsEngine::set_hooks`], empty by default) do not change this rejection.
+//! [`OpsEngine::set_hooks`], empty by default) do not change the
+//! local-only rejection.
 
 use std::sync::Arc;
 
-use sovera_vfs::{ConflictPolicy, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{ConflictPolicy, RemoveMode, VfsBackend, VfsError, VfsPath};
 
 use crate::hooks::{OpContext, OpHook, after_op_all, before_op_all};
+use crate::mount::{BackendResolver, MountTable};
 use crate::{CoreError, is_non_local_path};
 
 /// Upper bound on numbered destinations probed for `ConflictPolicy::Rename`.
@@ -129,6 +140,15 @@ impl Op {
             // recycle-bin APIs that the VFS does not expose yet.
             Self::Remove { .. } => None,
         }
+    }
+}
+
+/// Every operand path of `op`, for mount-table resolution checks.
+fn op_paths(op: &Op) -> Vec<&VfsPath> {
+    match op {
+        Op::CreateDir { path, .. } | Op::Remove { path, .. } => vec![path],
+        Op::Copy { src, dst, .. } | Op::Move { src, dst, .. } => vec![src, dst],
+        Op::Rename { from, to } => vec![from, to],
     }
 }
 
@@ -245,14 +265,14 @@ impl ApplyOutcome {
     }
 }
 
-/// Executes plans against the local backend and maintains their undo log.
+/// Executes plans against the resolved backend(s) and maintains their undo log.
 ///
 /// The engine is intentionally single-threaded: journals must have a stable
 /// action order, which is easier to guarantee without concurrent execution.
 /// Bulk, high-throughput copies belong in
 /// [`TransferManager`](crate::transfer::TransferManager).
 pub struct OpsEngine {
-    backend: LocalBackend,
+    resolver: BackendResolver,
     undo_log: UndoLog,
     next_id: u64,
     hooks: Vec<Arc<dyn OpHook>>,
@@ -262,7 +282,7 @@ impl std::fmt::Debug for OpsEngine {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("OpsEngine")
-            .field("backend", &self.backend)
+            .field("resolver", &self.resolver)
             .field("undo_log", &self.undo_log)
             .field("next_id", &self.next_id)
             .field("hooks", &self.hooks.len())
@@ -278,9 +298,43 @@ impl Default for OpsEngine {
 
 impl OpsEngine {
     /// Creates an empty engine with a fresh undo log.
+    ///
+    /// The default engine is local-only (see the module docs): SAF and
+    /// other non-local operands are rejected before the first action.
     pub fn new() -> Self {
         Self {
-            backend: LocalBackend::new(),
+            resolver: BackendResolver::local(),
+            undo_log: UndoLog::default(),
+            next_id: 0,
+            hooks: Vec::new(),
+        }
+    }
+
+    /// Creates an engine that runs every action on `backend`.
+    ///
+    /// Faces inject a mounted backend (for example a SAF backend or an
+    /// archive backend) through this constructor so they never name the
+    /// concrete backend type themselves (audit H1/H2). There is no
+    /// up-front local-only rejection in this mode: the backend decides
+    /// per operation, and failures land in the journal.
+    pub fn with_backend(backend: Arc<dyn VfsBackend>) -> Self {
+        Self {
+            resolver: BackendResolver::Single(backend),
+            undo_log: UndoLog::default(),
+            next_id: 0,
+            hooks: Vec::new(),
+        }
+    }
+
+    /// Creates an engine that resolves each action's backend through
+    /// `mounts` (scheme registry plus per-archive mounts).
+    ///
+    /// A plan whose operands do not all resolve is refused before its
+    /// first action runs; operands that resolve to *different*
+    /// backends fail per action (see the module docs).
+    pub fn with_mounts(mounts: MountTable) -> Self {
+        Self {
+            resolver: BackendResolver::Mounts(mounts),
             undo_log: UndoLog::default(),
             next_id: 0,
             hooks: Vec::new(),
@@ -303,10 +357,12 @@ impl OpsEngine {
     ///
     /// When `dst` resolves to a directory on the local filesystem, the source
     /// file name is appended so `cpy(src/a.txt, dst/)` copies to
-    /// `dst/a.txt`. Planning probes the local filesystem because this engine
-    /// only owns a [`LocalBackend`]; a non-existent `dst` is treated as a file
-    /// destination. Callers wanting a new folder should plan a `CreateDir`
-    /// action first.
+    /// `dst/a.txt`. Planning probes the local filesystem only (these
+    /// associated constructors are synchronous and backend-free); a
+    /// non-existent or non-local `dst` is treated as a file destination.
+    /// Callers wanting a new folder should plan a `CreateDir` action
+    /// first, and callers planning against mounted backends should
+    /// build their `Op::Copy` destinations explicitly.
     pub fn plan_copy(sources: &[VfsPath], dst: &VfsPath, policy: ConflictPolicy) -> OperationPlan {
         let actions = sources
             .iter()
@@ -359,18 +415,28 @@ impl OpsEngine {
     ///
     /// # Errors
     ///
-    /// Storage errors for local paths do not fail this method; they are
+    /// Storage errors for resolved paths do not fail this method; they are
     /// recorded in [`OpJournal::failed`]. It returns [`CoreError::Vfs`] with
-    /// [`VfsError::Unsupported`] when any action targets a SAF or otherwise
-    /// non-local path, before any action is applied, and likewise when a
-    /// `before_op` hook denies or overruns its budget (the reason is in the
-    /// message). This engine has no other failure mode today.
+    /// [`VfsError::Unsupported`] when the default local-only engine sees a
+    /// SAF or otherwise non-local path, when a mount-table engine cannot
+    /// resolve some operand — both before any action is applied — and
+    /// likewise when a `before_op` hook denies or overruns its budget
+    /// (the reason is in the message).
     pub async fn execute(&mut self, plan: OperationPlan) -> Result<OpJournal, CoreError> {
-        if let Some(path) = plan.actions.iter().find_map(non_local_path) {
+        if self.resolver.is_local_only()
+            && let Some(path) = plan.actions.iter().find_map(non_local_path)
+        {
             return Err(CoreError::Vfs(VfsError::Unsupported(format!(
                 "{path}: ops engine is local-only in M4; SAF roots are not supported"
             ))));
         }
+        // Mount-table engines resolve every operand before the first
+        // action, so an unresolvable plan fails whole instead of
+        // half-applying. Local/single resolvers always pass here and
+        // report per-operation failures in the journal instead.
+        self.resolver
+            .ensure_resolvable(plan.actions.iter().flat_map(op_paths))
+            .map_err(CoreError::Vfs)?;
 
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -435,10 +501,20 @@ impl OpsEngine {
 
     /// Applies one action, expanding `Move` into copy + remove when the backend
     /// reports that rename is unsupported.
+    ///
+    /// Each action resolves its backend(s) through the engine's
+    /// resolver first; a resolution failure is recorded as the action's
+    /// failure (mount-table plans are pre-validated in `execute`, so
+    /// this only fires for single-backend engines whose backend
+    /// rejects the path itself).
     async fn apply(&self, op: &Op) -> ApplyOutcome {
         match op {
             Op::CreateDir { path, recursive } => {
-                match self.backend.create_dir(path, *recursive).await {
+                let backend = match self.resolver.backend_for(path) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                match backend.create_dir(path, *recursive).await {
                     Ok(()) => ApplyOutcome {
                         performed: vec![op.clone()],
                         failed: None,
@@ -447,11 +523,15 @@ impl OpsEngine {
                 }
             }
             Op::Copy { src, dst, policy } => {
-                let target = match resolve_target(&self.backend, dst, *policy).await {
+                let backend = match self.resolver.backend_for(dst) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                let target = match resolve_target(&*backend, dst, *policy).await {
                     Ok(target) => target,
                     Err(error) => return ApplyOutcome::fail(op, error),
                 };
-                match self.backend.copy_file(src, dst, *policy).await {
+                match backend.copy_file(src, dst, *policy).await {
                     Ok(_) => ApplyOutcome {
                         performed: vec![Op::Copy {
                             src: src.clone(),
@@ -464,14 +544,34 @@ impl OpsEngine {
                 }
             }
             Op::Move { src, dst, policy } => {
-                let target = match resolve_target(&self.backend, dst, *policy).await {
+                let src_backend = match self.resolver.backend_for(src) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                let dst_backend = match self.resolver.backend_for(dst) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                let target = match resolve_target(&*dst_backend, dst, *policy).await {
                     Ok(target) => target,
                     Err(error) => return ApplyOutcome::fail(op, error),
                 };
-                if let Some(outcome) = self.move_precheck(op, src, &target, *policy).await {
+                if let Some(outcome) = self
+                    .move_precheck(op, &src_backend, dst_backend.clone(), src, &target, *policy)
+                    .await
+                {
                     return outcome;
                 }
-                match self.backend.rename(src, &target).await {
+                // Rename only exists within one backend; across
+                // backends the copy+delete fallback is the honest path
+                // (and fails per action if the destination backend
+                // cannot read the foreign source).
+                if !Arc::ptr_eq(&src_backend, &dst_backend) {
+                    return self
+                        .move_fallback(op, &src_backend, &dst_backend, src, &target, *policy)
+                        .await;
+                }
+                match src_backend.rename(src, &target).await {
                     Ok(()) => ApplyOutcome {
                         performed: vec![Op::Move {
                             src: src.clone(),
@@ -481,25 +581,38 @@ impl OpsEngine {
                         failed: None,
                     },
                     Err(VfsError::Unsupported(_)) => {
-                        self.move_fallback(op, src, &target, *policy).await
+                        self.move_fallback(op, &src_backend, &dst_backend, src, &target, *policy)
+                            .await
                     }
                     Err(error) => ApplyOutcome::fail(op, error),
                 }
             }
-            Op::Rename { from, to } => match self.backend.rename(from, to).await {
-                Ok(()) => ApplyOutcome {
-                    performed: vec![op.clone()],
-                    failed: None,
-                },
-                Err(error) => ApplyOutcome::fail(op, error),
-            },
-            Op::Remove { path, mode } => match self.backend.remove(path, *mode).await {
-                Ok(()) => ApplyOutcome {
-                    performed: vec![op.clone()],
-                    failed: None,
-                },
-                Err(error) => ApplyOutcome::fail(op, error),
-            },
+            Op::Rename { from, to } => {
+                let backend = match self.resolver.backend_for(from) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                match backend.rename(from, to).await {
+                    Ok(()) => ApplyOutcome {
+                        performed: vec![op.clone()],
+                        failed: None,
+                    },
+                    Err(error) => ApplyOutcome::fail(op, error),
+                }
+            }
+            Op::Remove { path, mode } => {
+                let backend = match self.resolver.backend_for(path) {
+                    Ok(backend) => backend,
+                    Err(error) => return ApplyOutcome::fail(op, error),
+                };
+                match backend.remove(path, *mode).await {
+                    Ok(()) => ApplyOutcome {
+                        performed: vec![op.clone()],
+                        failed: None,
+                    },
+                    Err(error) => ApplyOutcome::fail(op, error),
+                }
+            }
         }
     }
 
@@ -508,18 +621,20 @@ impl OpsEngine {
     async fn move_precheck(
         &self,
         op: &Op,
+        src_backend: &dyn VfsBackend,
+        dst_backend: Arc<dyn VfsBackend>,
         src: &VfsPath,
         target: &VfsPath,
         policy: ConflictPolicy,
     ) -> Option<ApplyOutcome> {
-        let destination = match self.backend.metadata(target).await {
+        let destination = match dst_backend.metadata(target).await {
             Ok(entry) => entry,
             Err(VfsError::NotFound(_)) => return None,
             Err(error) => return Some(ApplyOutcome::fail(op, error)),
         };
         match policy {
             ConflictPolicy::Skip => Some(ApplyOutcome::default()),
-            ConflictPolicy::Compare => match self.backend.metadata(src).await {
+            ConflictPolicy::Compare => match src_backend.metadata(src).await {
                 Ok(source)
                     if source.size == destination.size
                         && source.modified == destination.modified =>
@@ -536,15 +651,20 @@ impl OpsEngine {
     /// Implements a move on a backend that cannot rename: copy, then delete.
     ///
     /// Both steps are journaled. If the deletion fails the copy is still kept
-    /// in `performed`, leaving an honest partial journal.
+    /// in `performed`, leaving an honest partial journal. The copy runs
+    /// on the destination backend and the removal on the source
+    /// backend, so cross-backend moves fail at the copy step rather
+    /// than silently landing on the wrong filesystem.
     async fn move_fallback(
         &self,
         op: &Op,
+        src_backend: &dyn VfsBackend,
+        dst_backend: &dyn VfsBackend,
         src: &VfsPath,
         target: &VfsPath,
         policy: ConflictPolicy,
     ) -> ApplyOutcome {
-        match self.backend.copy_file(src, target, policy).await {
+        match dst_backend.copy_file(src, target, policy).await {
             Ok(_) => {
                 let copied = Op::Copy {
                     src: src.clone(),
@@ -555,7 +675,7 @@ impl OpsEngine {
                     path: src.clone(),
                     mode: RemoveMode::Permanent,
                 };
-                match self.backend.remove(src, RemoveMode::Permanent).await {
+                match src_backend.remove(src, RemoveMode::Permanent).await {
                     Ok(()) => ApplyOutcome {
                         performed: vec![copied, removal],
                         failed: None,
@@ -965,5 +1085,55 @@ mod tests {
             matches!(&result, Err(CoreError::Vfs(VfsError::Unsupported(_)))),
             "expected a documented unsupported error, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mounted_and_injected_engines_run_on_memory_backend() {
+        use std::sync::Arc;
+
+        use sovera_testkit::MemoryVfs;
+        use sovera_vfs::VfsBackend as _;
+
+        let vfs = Arc::new(MemoryVfs::new());
+        vfs.insert_dir("/out");
+        vfs.insert_file("/a.txt", b"hello");
+
+        // Mount-table engine: operands resolve through the table.
+        let mounts = crate::MountTable::with_default_backend(
+            Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>,
+        );
+        let mut engine = OpsEngine::with_mounts(mounts);
+        let plan = OperationPlan {
+            actions: vec![Op::Copy {
+                src: VfsPath::parse("/a.txt").expect("source path"),
+                dst: VfsPath::parse("/out/b.txt").expect("destination path"),
+                policy: ConflictPolicy::Overwrite,
+            }],
+        };
+        let journal = engine.execute(plan).await.expect("mounted copy executes");
+        assert_eq!(journal.completed.len(), 1);
+        assert!(journal.failed.is_empty(), "{:?}", journal.failed);
+        let mut reader = vfs
+            .open_read(&VfsPath::parse("/out/b.txt").expect("copied path"))
+            .await
+            .expect("read copied file");
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf)
+            .await
+            .expect("read copied bytes");
+        assert_eq!(buf, b"hello");
+
+        // Single injected backend: no mounts involved.
+        let mut single =
+            OpsEngine::with_backend(Arc::clone(&vfs) as Arc<dyn sovera_vfs::VfsBackend>);
+        let plan = OperationPlan {
+            actions: vec![Op::CreateDir {
+                path: VfsPath::parse("/made").expect("directory path"),
+                recursive: false,
+            }],
+        };
+        let journal = single.execute(plan).await.expect("injected create executes");
+        assert_eq!(journal.completed.len(), 1);
+        assert!(journal.failed.is_empty(), "{:?}", journal.failed);
     }
 }

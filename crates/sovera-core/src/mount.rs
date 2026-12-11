@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use sovera_vfs::{BackendRegistry, VfsBackend, VfsError, VfsPath};
+use sovera_vfs::{BackendRegistry, LocalBackend, VfsBackend, VfsError, VfsPath};
 
 const ARCHIVE_PREFIX: &str = "sovera://archive/";
 
@@ -61,6 +61,21 @@ impl MountTable {
     /// Creates an empty mount table: no schemes, no archives, no fallback.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a mount table with only the local filesystem backend
+    /// registered under the `local` scheme.
+    ///
+    /// This is the facade-side factory faces use instead of naming
+    /// `LocalBackend` themselves (audit H1): the concrete backend type
+    /// stays inside core, and faces resolve every path through the
+    /// table. Unknown schemes still fail closed — no fallback is set.
+    /// Registration on a fresh table cannot collide, so construction
+    /// is infallible.
+    pub fn with_local_backend() -> Self {
+        let mut table = Self::new();
+        let _ = table.register_backend(Arc::new(LocalBackend::new()));
+        table
     }
 
     /// Creates a mount table from an existing scheme [`BackendRegistry`].
@@ -144,6 +159,78 @@ impl MountTable {
                 Some(fallback) => Ok(Arc::clone(fallback)),
                 None => Err(error),
             },
+        }
+    }
+}
+
+/// How an operations engine resolves the backend for a path: the
+/// default local filesystem, one injected backend for every path, or
+/// a [`MountTable`] dispatching per path.
+///
+/// Crate-private on purpose: faces choose between the three shapes via
+/// the engines' public constructors (`OpsEngine::new` /
+/// `OpsEngine::with_backend` / `OpsEngine::with_mounts`, and the
+/// `TransferManager` equivalents) without ever naming a concrete
+/// backend type (audit H1/H2). The `Local` shape is also the
+/// *local-only* mode: engines in that mode keep the historical up-front
+/// rejection of non-local paths, while the other shapes let the
+/// resolved backend decide per operation.
+#[derive(Clone)]
+pub(crate) enum BackendResolver {
+    /// The platform local filesystem (the historical default).
+    Local(Arc<LocalBackend>),
+    /// One injected backend serving every path.
+    Single(Arc<dyn VfsBackend>),
+    /// Per-path dispatch through a mount table.
+    Mounts(MountTable),
+}
+
+impl BackendResolver {
+    /// The default local-filesystem resolver.
+    pub(crate) fn local() -> Self {
+        Self::Local(Arc::new(LocalBackend::new()))
+    }
+
+    /// Resolves the backend that owns `path` under this resolver.
+    pub(crate) fn backend_for(&self, path: &VfsPath) -> Result<Arc<dyn VfsBackend>, VfsError> {
+        match self {
+            Self::Local(backend) => Ok(Arc::clone(backend) as Arc<dyn VfsBackend>),
+            Self::Single(backend) => Ok(Arc::clone(backend)),
+            Self::Mounts(mounts) => mounts.backend_for(path),
+        }
+    }
+
+    /// Whether every path is forced onto the local filesystem (and
+    /// non-local operands must therefore be rejected up front, as the
+    /// engines historically did).
+    pub(crate) fn is_local_only(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    /// Fails when a mount-table resolver cannot resolve any of
+    /// `paths`, so an engine can refuse a whole plan/transfer before
+    /// its first action instead of half-applying it. Local and
+    /// single-backend resolvers always succeed here; the backend
+    /// itself reports per-operation failures for those.
+    pub(crate) fn ensure_resolvable<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a VfsPath>,
+    ) -> Result<(), VfsError> {
+        if matches!(self, Self::Mounts(_)) {
+            for path in paths {
+                self.backend_for(path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for BackendResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(_) => formatter.write_str("BackendResolver::Local"),
+            Self::Single(_) => formatter.write_str("BackendResolver::Single"),
+            Self::Mounts(_) => formatter.write_str("BackendResolver::Mounts"),
         }
     }
 }

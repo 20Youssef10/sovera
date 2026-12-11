@@ -4,9 +4,11 @@
 //! Minimal `sovera archive list|extract` CLI (ADR-0017 D5).
 //!
 //! Mounts the local archive with workstream A's
-//! [`ArchiveRegistry::mount`](sovera_archive::ArchiveRegistry::mount) and
-//! walks its [`ArchiveBackend`](sovera_archive::ArchiveBackend) with the
-//! `VfsBackend::read_dir`/`open_read` pair: listing reports every entry in
+//! [`ArchiveRegistry::mount`](sovera_archive::ArchiveRegistry::mount),
+//! registers the mounted backend in a core `MountTable`, and walks it
+//! through that table with the `VfsBackend::read_dir`/`open_read` pair
+//! (audit H1: the face resolves backends via the Layer-1 facade seam):
+//! listing reports every entry in
 //! the tree, extraction copies files to local paths under the destination
 //! directory. Entry names are re-validated with [`safe_join`] before any
 //! write, so a hostile archive can never escape the destination even if a
@@ -33,7 +35,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
-use sovera_archive::{ArchiveBackend, ArchiveError, ArchiveRegistry};
+use sovera_archive::{ArchiveError, ArchiveRegistry};
+use sovera_core::MountTable;
 use sovera_vfs::{EntryKind, VfsBackend, VfsPath};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -83,15 +86,23 @@ fn archive_to_cli(error: ArchiveError) -> CliError {
     CliError::from(sovera_vfs::VfsError::from(error))
 }
 
-/// Mounts `file` in a fresh registry and returns the mount plus its backend.
-/// The registry may be dropped: the backend keeps the mount alive.
-async fn mount_backend(
-    file: &str,
-) -> Result<(Arc<sovera_archive::ArchiveMount>, Arc<ArchiveBackend>), CliError> {
+/// Mounts `file` in a fresh registry and returns the mount plus a
+/// core mount table dispatching archive paths to its backend.
+///
+/// Mounting itself necessarily goes through the archive crate (core
+/// deliberately does not depend on it), but every subsequent read
+/// resolves through the `MountTable` seam like any other facade path.
+/// The registry may be dropped: the mounted backend keeps the mount
+/// alive inside the table.
+async fn mount_backend(file: &str) -> Result<(Arc<sovera_archive::ArchiveMount>, MountTable), CliError> {
     let registry = ArchiveRegistry::new();
     let mount = registry.mount(file).await.map_err(archive_to_cli)?;
-    let backend = mount.backend();
-    Ok((mount, backend))
+    let mut mounts = MountTable::with_local_backend();
+    mounts.mount_archive(
+        mount.oid().to_string(),
+        mount.backend() as Arc<dyn VfsBackend>,
+    );
+    Ok((mount, mounts))
 }
 
 /// Joins an archive entry name onto `dest`, rejecting absolute paths, drive
@@ -122,12 +133,13 @@ pub(crate) fn safe_join(dest: &Path, inner: &str) -> Result<PathBuf, CliError> {
 /// Collects `(inner path, entry)` for the whole tree under `dir`, depth
 /// first in backend (sorted) order.
 fn collect_entries<'a>(
-    backend: &'a ArchiveBackend,
+    mounts: &'a MountTable,
     dir: &'a VfsPath,
     prefix: &'a str,
     out: &'a mut Vec<(String, sovera_vfs::Entry)>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CliError>> + Send + 'a>> {
     Box::pin(async move {
+        let backend = mounts.backend_for(dir).map_err(CliError::from)?;
         let mut entries = backend.read_dir(dir).await?;
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         for entry in entries {
@@ -140,7 +152,7 @@ fn collect_entries<'a>(
             out.push((inner.clone(), entry));
             if is_dir {
                 let child = VfsPath::archive(archive_oid(dir), &inner);
-                collect_entries(backend, &child, &inner, out).await?;
+                collect_entries(mounts, &child, &inner, out).await?;
             }
         }
         Ok(())
@@ -156,10 +168,10 @@ fn archive_oid(path: &VfsPath) -> &str {
 /// Mounts the archive (format detected from content; guard breaches fail
 /// the mount) and lists every indexed entry, directories included.
 pub async fn run_archive_list(file: &str, json: bool) -> Result<String, CliError> {
-    let (mount, backend) = mount_backend(file).await?;
+    let (mount, mounts) = mount_backend(file).await?;
     let root = VfsPath::archive(mount.oid(), "");
     let mut collected = Vec::new();
-    collect_entries(&backend, &root, "", &mut collected).await?;
+    collect_entries(&mounts, &root, "", &mut collected).await?;
 
     let entries: Vec<ArchiveEntryInfo> = collected
         .iter()
@@ -358,7 +370,7 @@ pub async fn run_archive_extract(
     overwrite: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let (mount, backend) = mount_backend(file).await?;
+    let (mount, mounts) = mount_backend(file).await?;
     let dest_path = Path::new(dest);
     std::fs::create_dir_all(dest_path).map_err(|error| CliError::Io(format!("{dest}: {error}")))?;
     let canonical_dest = std::fs::canonicalize(dest_path)
@@ -366,7 +378,7 @@ pub async fn run_archive_extract(
 
     let root = VfsPath::archive(mount.oid(), "");
     let mut collected = Vec::new();
-    collect_entries(&backend, &root, "", &mut collected).await?;
+    collect_entries(&mounts, &root, "", &mut collected).await?;
 
     // Preflight: fail before writing anything when a name escapes, a
     // component is a planted symlink, the claimed total breaches the
@@ -444,8 +456,20 @@ pub async fn run_archive_extract(
                         stopped_at(&planned.inner, error, extracted, total_bytes)
                     })?;
                 }
-                let reader = backend
-                    .open_read(&VfsPath::archive(mount.oid(), &planned.inner))
+                let entry_path = VfsPath::archive(mount.oid(), &planned.inner);
+                let entry_backend = match mounts.backend_for(&entry_path) {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        return Err(stopped_at(
+                            &planned.inner,
+                            CliError::from(error),
+                            extracted,
+                            total_bytes,
+                        ));
+                    }
+                };
+                let reader = entry_backend
+                    .open_read(&entry_path)
                     .await
                     .map_err(|error| {
                         stopped_at(

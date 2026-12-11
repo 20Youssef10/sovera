@@ -173,6 +173,11 @@ pub fn open_manager_at(root: &Path, state_db: &Path) -> Result<ExtensionManager,
         Arc::new(GrantStore::open(state_db).map_err(|error| CliError::Io(error.to_string()))?);
     let store = Arc::new(Store::open(state_db).map_err(|error| CliError::Io(error.to_string()))?);
     let gateway = Arc::new(CapabilityGateway::new(grants, Arc::clone(&store)));
+    // Wire the gateway's mount table at construction (audit H2), so
+    // WASM guest→host filesystem callbacks resolve through the core
+    // mount seam in normal runs instead of failing closed with
+    // "no mount table configured".
+    gateway.set_mounts(sovera_core::MountTable::with_local_backend());
     Ok(ExtensionManager::new(root.to_path_buf(), gateway, store))
 }
 
@@ -647,6 +652,66 @@ fn render_update(result: &ExtUpdateResult, dry_run: bool, json: bool) -> Result<
             result.id,
             result.needs_regrant
         ))
+    }
+}
+
+/// Result document for `ext invoke`.
+#[derive(Serialize)]
+struct ExtInvokeResult {
+    id: String,
+    result: serde_json::Value,
+}
+
+/// `sovera ext invoke <id> [--payload <json>] [--json]`.
+///
+/// Runs the installed, enabled extension `id` through its tier host
+/// ([`ExtensionManager::invoke`]) with the gateway's mount table
+/// wired to the local scheme; every host call the guest makes still
+/// passes the gateway's manifest+grant checks, and a disabled or
+/// ungranted extension is denied exactly as in the library hosts.
+/// `payload` is JSON text for the JS/WASM tiers (Lua scripts take
+/// no payload).
+pub async fn run_ext_invoke(id: &str, payload: &str, json: bool) -> Result<String, CliError> {
+    let payload: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|error| CliError::Usage(format!("invalid --payload JSON: {error}")))?;
+    let manager = open_default_manager()?;
+    invoke_with(&manager, id, payload, json).await
+}
+
+async fn invoke_with(
+    manager: &ExtensionManager,
+    id: &str,
+    payload: serde_json::Value,
+    json: bool,
+) -> Result<String, CliError> {
+    let result = manager
+        .invoke(
+            id,
+            sovera_core::MountTable::with_local_backend(),
+            payload,
+        )
+        .await
+        .map_err(|error| ext_to_cli(&error))?;
+    if json {
+        render_command_json(
+            "ext.invoke",
+            false,
+            &ExtInvokeResult {
+                id: id.to_owned(),
+                result,
+            },
+        )
+    } else {
+        // Lua results are scalar strings and print bare; structured
+        // JS/WASM results print as JSON text.
+        let mut text = match &result {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        Ok(text)
     }
 }
 
@@ -1758,6 +1823,63 @@ mod tests {
         let report = doctor_report(&exe, Some(&dangling));
         assert_eq!(report.wasm_host, "absent");
         assert_eq!(report.companion_path, None);
+    }
+
+    #[tokio::test]
+    async fn invoke_with_runs_enabled_extension_and_denies_disabled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Canonical root first: the mounts walk resolves symlinks, so
+        // scopes and request paths must agree on the resolved prefix
+        // (e.g. /var -> /private/var on macOS).
+        let root = std::fs::canonicalize(dir.path()).expect("canonical root");
+        let data_file = root.join("data.txt");
+        std::fs::write(&data_file, b"hello invoke").expect("write data file");
+        let scope = format!("{}/**", root.display());
+        let src = write_source_ext(
+            dir.path(),
+            "src-invoke",
+            "dev.example.invoker",
+            "0.1.0",
+            "script",
+            "main.lua",
+            &read_capability_block(&scope),
+        );
+        std::fs::write(
+            src.join("main.lua"),
+            format!("return sovera.fs.read('{}')", data_file.display()),
+        )
+        .expect("write entry script");
+
+        let manager = test_manager(&dir.path().join("extensions"));
+        manager.install_dir(&src).expect("install");
+        manager
+            .grant_extension(
+                "dev.example.invoker",
+                &ExtCapability::FsRead(scope.clone()),
+                &scope,
+            )
+            .expect("grant");
+
+        let denied = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), true)
+            .await;
+        assert!(
+            matches!(denied, Err(CliError::PermissionDenied(_))),
+            "disabled extension must be denied: {denied:?}"
+        );
+
+        manager.set_enabled("dev.example.invoker", true).expect("enable");
+        let output = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), true)
+            .await
+            .expect("enabled invoke succeeds");
+        let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        assert_eq!(document["command"], "ext.invoke");
+        assert_eq!(document["result"]["id"], "dev.example.invoker");
+        assert_eq!(document["result"]["result"], "hello invoke");
+
+        let human = super::invoke_with(&manager, "dev.example.invoker", serde_json::json!(null), false)
+            .await
+            .expect("human invoke succeeds");
+        assert_eq!(human, "hello invoke\n");
     }
 
     #[test]

@@ -408,6 +408,10 @@ fn extension_manager() -> Option<ExtensionManagerHandle> {
         grants,
         Arc::clone(&store),
     ));
+    // Wire the gateway's mount table at construction (audit H2), so
+    // WASM guest→host filesystem callbacks resolve through the core
+    // mount seam instead of failing closed as unconfigured.
+    gateway.set_mounts(sovera_core::MountTable::with_local_backend());
     let manager = sovera_ext::ExtensionManager::new(config_dir.join("extensions"), gateway, store);
     Some(Arc::new(manager))
 }
