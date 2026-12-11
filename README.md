@@ -41,17 +41,19 @@ SOVERA (app id `com.exapps.sovera`) is a cross-platform file manager written in 
 
 **1.0 targets** (goal, not current artefacts): Windows, macOS, Linux and Android are the four GA platforms that ship together at 1.0; iOS is optional and best-effort and does not gate milestones, budgets or release readiness ([ADR-0014](docs/adr/ADR-0014-ios-optional.md)).
 
-**Current pre-release artefacts** (`.github/workflows/release.yml`, verified 2026-12-11):
+**Current pre-release builds** (`.github/workflows/release.yml`; dual-architecture desktop builds landed in commit `1586079`, proven by push CI 48844247932 and a prepare-only release dispatch 48844345101, both all-success):
 
 | Platform | Current build reality |
 |---|---|
-| Windows | x86_64 only (`x86_64-pc-windows-msvc`); no aarch64 desktop artefact |
-| macOS | x86_64 only (`x86_64-apple-darwin`, Intel runner); no universal binary and no `lipo` step |
-| Linux | x86_64 only (`x86_64-unknown-linux-gnu`, `amd64` for `.deb`/`.rpm`); built on `ubuntu-latest` |
+| Windows | x86_64 **and** aarch64 (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, built natively on matching runners) |
+| macOS | x86_64 **and** aarch64 (`x86_64-apple-darwin`, `aarch64-apple-darwin`), plus a universal archive (`sovera-<version>-universal-apple-darwin.tar.gz`) produced by a `lipo` job that fails closed unless both slices are present in every binary |
+| Linux | x86_64 **and** aarch64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`); `.deb` for `amd64` and `arm64`, `.rpm` for `x86_64` and `aarch64` |
 | Android | Per-ABI APKs for `arm64-v8a`, `armeabi-v7a` and `x86_64` (`minSdk` 26, `targetSdk` 35, `android/app/build.gradle.kts`) |
 | iOS / iPadOS | No artefact in the release workflow; optional/nightly only ([ADR-0014](docs/adr/ADR-0014-ios-optional.md)) |
 
-No minimum OS/glibc versions are claimed for current artefacts: earlier minimums (Windows 10 1809, macOS 12, glibc 2.31) appeared in no build configuration and are not corroborated by the x86_64-only, `ubuntu-latest`-built release workflow, so they are withdrawn until a build actually targets them.
+**Published-availability precision:** the aarch64 and universal-macOS artefacts above are *built and proven in prepare-only dispatches*; **no aarch64 or universal asset has been published in a public release yet** — the next `publish=true` release will be the first to include them. Code-signing status is unchanged for every slice: macOS codesign/notarisation and Windows Authenticode remain secret-gated stubs, and nothing here implies arm64 signing is live.
+
+No minimum OS/glibc versions are claimed for current artefacts: earlier minimums (Windows 10 1809, macOS 12, glibc 2.31) appeared in no build configuration, so they stay withdrawn until a build actually declares and targets them.
 
 ## Distribution
 
@@ -61,9 +63,9 @@ Current reality is **prepare-only** (see [packaging/README.md](packaging/README.
 
 | Platform | Channels (current state) |
 |---|---|
-| Windows | NSIS per-user installer prepared (`packaging/windows/sovera.nsi`, ADR-0018 chose NSIS over MSI); winget manifests rendered, submission gated on `WINGET_PAT` *(prepared)*; portable zip from GitHub Releases. **No scoop bucket and no MSI exist under `packaging/`** |
-| macOS | Homebrew formula/cask rendering prepared, tap push gated on tap secrets *(prepared)*; codesign/notarisation are secret-gated stubs — **no notarised DMG/PKG is published** while Apple account credentials are pending |
-| Linux | `.deb`/`.rpm` (x86_64/amd64, numeric version `0.1.0` with the pre-release suffix stripped by the workflow) and signed apt/RPM repository trees prepared *(prepared)*; Flatpak/AUR metadata prepared for manual submission. **No AppImage exists under `packaging/`** |
+| Windows | NSIS per-user installers prepared for both architectures — `Sovera-Setup.exe` (x64) and `Sovera-Setup-arm64.exe` (arm64 payload; the NSIS stub itself is x86 and runs under emulation on Windows ARM64) (`packaging/windows/sovera.nsi`, ADR-0018 chose NSIS over MSI); dual-arch winget manifests rendered, but automated submission still submits the x64 installer only and remains gated on `WINGET_PAT` *(prepared)*; portable zips from GitHub Releases. **No scoop bucket and no MSI exist under `packaging/`** |
+| macOS | x86_64, aarch64 and universal (`lipo`) archives prepared; Homebrew formula/cask rendering prepared, tap push gated on tap secrets *(prepared)*; codesign/notarisation are secret-gated stubs for every slice including the universal binary — **no notarised DMG/PKG is published** while Apple account credentials are pending |
+| Linux | `.deb` (`amd64` + `arm64`) and `.rpm` (`x86_64` + `aarch64`) packages, numeric version `0.1.0` with the pre-release suffix stripped by the workflow, and signed apt/RPM repository trees prepared *(prepared)*; Flatpak/AUR metadata prepared for manual submission. **No AppImage exists under `packaging/`** |
 | Android | Per-ABI APKs on GitHub Releases (signed from the `ANDROID_KEYSTORE_*` CI secrets where configured — see [SECURITY.md](SECURITY.md)); IzzyOnDroid metadata prepared *(prepared, manual submission)* |
 | CLI / TUI | From a checkout: `cargo install --locked --path crates/sovera-term` (installs the `sovera` binary; there is no `sovera` or `sovera-term` crate published on crates.io — see below); plain `cargo build --release` archives prepared by `release.yml`, **not** cargo-dist tarballs |
 | iOS (optional) | No `.ipa` prepared by the release workflow; sideload/EU-web channels in [ADR-0010](docs/adr/ADR-0010-store-free-distribution.md) remain 1.0 intentions, not current artefacts |
