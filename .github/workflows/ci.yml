@@ -181,13 +181,21 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # macos-15-intel instead of macos-latest: the arm64 macOS runners
-          # were queue-cancelled twice (15 min with no runner assigned). There
-          # is no macos-latest leg: Apple Silicon is covered only by the core
-          # matrix's aarch64-apple-darwin cross-check (compile only), so no
-          # GUI test executes on Apple Silicon.
+          # ubuntu-24.04-arm: the Linux Slint headers below are arch-neutral
+          # package names and install identically on arm64.
+          - ubuntu-24.04-arm
+          # macos-15-intel (x86_64) and macos-15 (arm64 Apple Silicon, per the
+          # official GitHub hosted-runner reference). The arm64 macOS runners
+          # were queue-cancelled twice in December 2026, which is why this job
+          # was Intel-only; native arm GUI coverage is now required to match
+          # the release macos-15 leg, so the Intel leg is kept and the arm leg
+          # added alongside it rather than replacing it.
           - macos-15-intel
+          - macos-15
           - windows-latest
+          # windows-11-arm: no step below assumes x86_64 (Slint headers are
+          # Linux-only, the rest is cargo), so the GUI suite runs natively.
+          - windows-11-arm
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -292,14 +300,21 @@ jobs:
           Z=$(printf '0%.0s' {1..64})
           python3 packaging/homebrew/render.py --version 0.1.0 --formula-url https://example.invalid/s.tar.gz --formula-sha256 "$Z" --out /tmp/hb
           python3 packaging/aur/generate.py --version 0.1.0 --sha256 "$Z" --out /tmp/aur
-          python3 packaging/winget/generate.py --version 0.1.0 --url-x64 https://example.invalid/Sovera-Setup.exe --sha256-x64 "$Z" --out /tmp/winget
+          python3 packaging/winget/generate.py --version 0.1.0 --url-x64 https://example.invalid/Sovera-Setup.exe --sha256-x64 "$Z" --url-arm64 https://example.invalid/Sovera-Setup-arm64.exe --sha256-arm64 "$Z" --out /tmp/winget
       - name: Deb/RPM dry-runs (linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq rpm
           mkdir -p /tmp/bin && printf '#!/bin/sh\n' | tee /tmp/bin/sovera /tmp/bin/sovera-extwasm >/dev/null && chmod +x /tmp/bin/*
-          bash packaging/debian/build_deb.sh 0.1.0 amd64 /tmp/bin /tmp/pkg-out
-          bash packaging/rpm/build_rpm.sh 0.1.0 /tmp/bin /tmp/pkg-out
+          # Deb/RPM arch follows the host arch (amd64/x86_64 on ubuntu-latest,
+          # arm64/aarch64 on an arm runner) instead of a hard-coded amd64, so
+          # this dry-run stays correct if an arm leg is added to this matrix.
+          case "$(uname -m)" in
+            aarch64|arm64) deb_arch=arm64; rpm_arch=aarch64 ;;
+            *) deb_arch=amd64; rpm_arch=x86_64 ;;
+          esac
+          bash packaging/debian/build_deb.sh 0.1.0 "$deb_arch" /tmp/bin /tmp/pkg-out
+          bash packaging/rpm/build_rpm.sh 0.1.0 /tmp/bin /tmp/pkg-out "$rpm_arch"
       - name: NSIS compile smoke (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -616,10 +631,14 @@ jobs:
   # M5 companion gate (ADR-0017 D7): wasmtime lives only in sovera-extwasm,
   # so the portable core matrix excludes it (like the GUI crates) and this
   # job owns it. Ubuntu builds and tests for real; windows-latest is a
-  # smoke leg (build + --help). The Rust WASM examples build for
+  # smoke leg (build + --help). The arm legs (ubuntu-24.04-arm,
+  # windows-11-arm) run the same companion build/test, WASM examples and
+  # --help steps: none of them assumes x86_64. The one x86_64-only step
+  # (the pinned Javy download, below) is gated explicitly to the
+  # ubuntu-latest leg. The Rust WASM examples build for
   # wasm32-wasip1 and their artefacts are asserted; the TS example builds
-  # to WASM with the pinned Javy CLI on ubuntu (required), while the
-  # windows leg skips the TS step entirely (graceful).
+  # to WASM with the pinned Javy CLI on ubuntu-latest (required there),
+  # while every other leg skips the TS step entirely (graceful, gated).
   extwasm:
     name: extwasm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -632,7 +651,9 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
+          - ubuntu-24.04-arm
           - windows-latest
+          - windows-11-arm
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -679,10 +700,15 @@ jobs:
           ls examples/extensions/image-converter/target/wasm32-wasip1/release/*.wasm
 
       # Pinned Javy CLI 9.1.0: release assets are bare gzipped binaries
-      # (verified asset: javy-x86_64-linux-v9.1.0.gz). Ubuntu REQUIRES the
-      # TS example's .wasm; the windows leg skips both steps (graceful).
-      - name: Install pinned Javy CLI 9.1.0 (Linux)
-        if: runner.os == 'Linux'
+      # (verified asset: javy-x86_64-linux-v9.1.0.gz). That asset is
+      # x86_64-linux only: its checksum would verify on an arm64 runner but
+      # the binary could not execute there. The gate is therefore the exact
+      # runner (ubuntu-latest = Linux x86_64), NOT runner.os == 'Linux',
+      # which would silently break the ubuntu-24.04-arm leg. ubuntu-latest
+      # REQUIRES the TS example's .wasm; all other legs skip both steps
+      # (graceful, explicitly gated per-arch).
+      - name: Install pinned Javy CLI 9.1.0 (Linux x86_64 only)
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
@@ -701,8 +727,8 @@ jobs:
           echo "$RUNNER_TEMP/javy-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/javy-bin/javy" --version
 
-      - name: Build TS example to WASM (required on Linux)
-        if: runner.os == 'Linux'
+      - name: Build TS example to WASM (required on Linux x86_64 only)
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail

@@ -11,9 +11,14 @@ name: Release
 # creates the tag at the dispatch SHA, and a tag trigger risks an accidental
 # publish from a stray tag push.
 #
-# Four GA platforms = Windows, macOS, Linux and Android (ADR-0014). Three
-# desktop host archives plus three per-ABI Android APKs form the bundle.
-# iOS is deliberately absent (nightly-only, never gating).
+# Four GA platforms = Windows, macOS, Linux and Android (ADR-0014). Six
+# per-target desktop host archives (x86_64 and aarch64 for Linux, Windows
+# and macOS), one universal macOS archive, and three per-ABI Android APKs
+# form the bundle. iOS is deliberately absent (nightly-only, never gating).
+# Runner labels verified against the official GitHub hosted-runner
+# reference (docs.github.com/en/actions/reference/runners/github-hosted-runners):
+# ubuntu-24.04-arm and windows-11-arm are arm64; macos-15 is arm64
+# (Apple Silicon) and macos-15-intel is Intel.
 
 on:
   workflow_dispatch:
@@ -119,7 +124,11 @@ jobs:
             echo "publish=false: missing signing secrets are warnings only (prepare-only run continues; affected artefacts stay unsigned as noted)."
           fi
 
-  # ADR-0016 D7: desktop archives (tar.gz / zip) for the three host targets.
+  # ADR-0016 D7: desktop archives (tar.gz / zip) for the six host targets
+  # (x86_64 and aarch64 per desktop OS, each built natively on a matching
+  # runner: ubuntu-latest/ubuntu-24.04-arm, windows-latest/windows-11-arm,
+  # macos-15-intel/macos-15). The macOS universal archive is built later by
+  # the macos-universal job from the two darwin slices below.
   # Plain `cargo build --release` output, NOT cargo-dist: dist-workspace.toml
   # is intent-only (see its header, corrected WS6 M6) and no unverified dist
   # flags are invented here. This workflow, not dist-workspace.toml, is the
@@ -138,10 +147,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
           - os: macos-15-intel
             target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -182,8 +197,12 @@ jobs:
       # Desktop code-signing stubs (ADR-0018 D1D): gated on every secret
       # being present; values are env-scoped and never printed. Absent
       # secrets = prepare-only unsigned artefacts, noted in the summary.
+      # The darwin gates match BOTH Apple targets (x86_64 and aarch64): the
+      # same Developer ID certificate signs either slice, and the universal
+      # binaries are signed again in the macos-universal job (a lipo-created
+      # fat binary needs its own seal; slice signatures do not carry over).
       - name: Detect macOS signing secrets
-        if: matrix.target == 'x86_64-apple-darwin'
+        if: contains(matrix.target, '-apple-darwin')
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -201,7 +220,7 @@ jobs:
           fi
 
       - name: Codesign macOS binary (gated, best effort)
-        if: matrix.target == 'x86_64-apple-darwin' && env.HAVE_APPLE_SIGNING == 'true'
+        if: contains(matrix.target, '-apple-darwin') && env.HAVE_APPLE_SIGNING == 'true'
         continue-on-error: true
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -221,8 +240,12 @@ jobs:
             --sign "Developer ID Application" \
             "target/${{ matrix.target }}/release/sovera-gui" || echo "WARN: codesign of sovera-gui failed (stub)" >> "$GITHUB_STEP_SUMMARY"
 
+      # Azure Artifact Signing signs PE files of either architecture with
+      # the same account, so this gate matches both Windows targets. On the
+      # windows-11-arm runner, absence of signtool.exe/dlib degrades to the
+      # same explicit warning as on x86_64 (see the sign step below).
       - name: Detect Azure signing secrets (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: contains(matrix.target, '-pc-windows-msvc')
         shell: bash
         env:
           AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
@@ -240,7 +263,7 @@ jobs:
           fi
 
       - name: Azure-sign Windows binaries (gated, best effort)
-        if: matrix.target == 'x86_64-pc-windows-msvc' && env.HAVE_AZURE_SIGNING == 'true'
+        if: contains(matrix.target, '-pc-windows-msvc') && env.HAVE_AZURE_SIGNING == 'true'
         continue-on-error: true
         shell: bash
         env:
@@ -284,7 +307,7 @@ jobs:
             "target/${{ matrix.target }}/release/sovera-gui${exe}"
 
       - name: Notarise macOS archive (gated, best effort stub)
-        if: matrix.target == 'x86_64-apple-darwin' && env.HAVE_APPLE_SIGNING == 'true'
+        if: contains(matrix.target, '-apple-darwin') && env.HAVE_APPLE_SIGNING == 'true'
         continue-on-error: true
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -304,6 +327,134 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.target }}
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # macOS universal archive: lipos the x86_64 and aarch64 slices built by
+  # desktop-archives into fat binaries, signs/notarises them with the same
+  # secret-gated stubs as the per-slice legs (a fat binary needs its own
+  # seal), and archives them as sovera-<version>-universal-apple-darwin.tar.gz
+  # via the same make_archive.sh naming path as every other desktop archive.
+  # There is no DMG/PKG in this workflow (README: macOS ships raw binaries in
+  # the tarball), so the universal tarball IS the universal deliverable.
+  # Runs on macos-15 (arm64, verified in the official runner reference at the
+  # top of this file); lipo works identically on either macOS runner arch.
+  macos-universal:
+    name: macos universal (lipo)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    needs: desktop-archives
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download x86_64 macOS desktop archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-x86_64-apple-darwin
+          path: slices-x64
+
+      - name: Download aarch64 macOS desktop archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-aarch64-apple-darwin
+          path: slices-arm64
+
+      # Fail closed unless every lipo output really contains both slices:
+      # a missing slice must break the release here, never ship silently as
+      # a single-arch binary under the universal name.
+      - name: Lipo universal binaries (fail closed on missing slice)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p slices-x64/bin slices-arm64/bin universal
+          tar -xzf slices-x64/sovera-*-x86_64-apple-darwin.tar.gz -C slices-x64/bin
+          tar -xzf slices-arm64/sovera-*-aarch64-apple-darwin.tar.gz -C slices-arm64/bin
+          for bin in sovera sovera-extwasm sovera-gui; do
+            test -x "slices-x64/bin/$bin"
+            test -x "slices-arm64/bin/$bin"
+            lipo -create "slices-x64/bin/$bin" "slices-arm64/bin/$bin" -output "universal/$bin"
+            chmod +x "universal/$bin"
+            info=$(lipo -info "universal/$bin")
+            printf '%s\n' "$info"
+            printf '%s' "$info" | grep -q 'x86_64' || { echo "ERROR: universal/$bin is missing the x86_64 slice." >&2; exit 1; }
+            printf '%s' "$info" | grep -q 'arm64' || { echo "ERROR: universal/$bin is missing the arm64 slice." >&2; exit 1; }
+          done
+
+      - name: Detect macOS signing secrets (universal)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
+             && [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_CERT_PASSWORD" ]; then
+            echo "HAVE_APPLE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "macOS signing secrets present: universal binaries will be codesigned (best effort)."
+          else
+            echo "HAVE_APPLE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "macOS signing secrets absent: skipping codesign/notarytool for the universal archive (unsigned prepare artefacts)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Signs all three universal binaries (the per-slice stub signs only
+      # sovera/sovera-gui; the universal seal covers the companion too).
+      - name: Codesign universal binaries (gated, best effort)
+        if: env.HAVE_APPLE_SIGNING == 'true'
+        continue-on-error: true
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -uo pipefail
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "$MACOS_CERT_PASSWORD" "$kc" || true
+          security default-keychain -s "$kc" || true
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -A || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$MACOS_CERT_PASSWORD" "$kc" || true
+          for bin in sovera sovera-extwasm sovera-gui; do
+            codesign --force --options runtime --timestamp \
+              --sign "Developer ID Application" \
+              "universal/$bin" || echo "WARN: codesign of universal/$bin failed (stub)." >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Archive universal binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/release/make_archive.sh \
+            "universal/sovera" \
+            "universal-apple-darwin" "${{ inputs.version }}" release-out \
+            "universal/sovera-extwasm" \
+            "universal/sovera-gui"
+
+      - name: Notarise universal binary (gated, best effort stub)
+        if: env.HAVE_APPLE_SIGNING == 'true'
+        continue-on-error: true
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -uo pipefail
+          # notarytool accepts zip/dmg/pkg (not .tar.gz): stage a zip of the
+          # signed universal binary for submission, as in desktop-archives.
+          ditto -c -k --keepParent "universal/sovera" "$RUNNER_TEMP/sovera-universal-notary.zip" || true
+          xcrun notarytool submit "$RUNNER_TEMP/sovera-universal-notary.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait \
+            || echo "WARN: notarytool submit of universal binary failed (stub)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload universal macOS archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-universal-apple-darwin
           path: release-out/
           if-no-files-found: error
           retention-days: 30
@@ -455,8 +606,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Windows per-user NSIS installer + winget manifests (ADR-0018 D1D).
-  # This job only builds the installer and renders/validates manifests.
+  # Windows per-user NSIS installers (x86_64 and aarch64 payloads) + winget
+  # manifests (ADR-0018 D1D). One job, sequentially: both installers from one
+  # dual-arch winget manifest, under the existing windows-installer artefact
+  # name (a matrix would collide on that name and on the fixed NSIS OutFile).
+  # makensis is an arch-independent compiler, so both legs build on
+  # windows-latest; the staged payload binaries carry the target arch. The
+  # NSIS stub itself remains x86 (no native ARM64 NSIS stub is produced by
+  # the pinned tooling): on Windows ARM64 the stub runs under x86 emulation
+  # and installs the arm64 payload — stated plainly, not hidden.
   # Submission to winget-pkgs moved to the post-publish `winget-submit`
   # job below (WS6 H3): the download URL under releases/download/v<version>/
   # does not exist until prepare-release creates the Release, so submitting
@@ -474,21 +632,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Windows desktop archive
+      - name: Download Windows desktop archives (x86_64 + aarch64)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: desktop-x86_64-pc-windows-msvc
-          path: desktop-win
+          path: desktop-win-x64
 
-      - name: Stage binaries from the desktop archive
+      - name: Download aarch64 Windows desktop archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-aarch64-pc-windows-msvc
+          path: desktop-win-arm64
+
+      - name: Stage binaries from both desktop archives
         shell: pwsh
         run: |
-          $zip = Get-ChildItem desktop-win -Filter *.zip | Select-Object -First 1
-          if (-not $zip) { throw "no windows zip in desktop artefact" }
-          Expand-Archive -LiteralPath $zip.FullName -DestinationPath staging -Force
-          if (-not (Test-Path staging/sovera.exe)) { throw "sovera.exe missing after extract" }
-          if (-not (Test-Path staging/sovera-extwasm.exe)) { throw "sovera-extwasm.exe missing after extract" }
-          if (-not (Test-Path staging/sovera-gui.exe)) { throw "sovera-gui.exe missing after extract" }
+          foreach ($cfg in @(
+            @{ src = "desktop-win-x64"; dst = "staging" },
+            @{ src = "desktop-win-arm64"; dst = "staging-arm64" }
+          )) {
+            $zip = Get-ChildItem $cfg.src -Filter *.zip | Select-Object -First 1
+            if (-not $zip) { throw "no windows zip in $($cfg.src)" }
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $cfg.dst -Force
+            if (-not (Test-Path "$($cfg.dst)/sovera.exe")) { throw "sovera.exe missing after extract from $($cfg.src)" }
+            if (-not (Test-Path "$($cfg.dst)/sovera-extwasm.exe")) { throw "sovera-extwasm.exe missing after extract from $($cfg.src)" }
+            if (-not (Test-Path "$($cfg.dst)/sovera-gui.exe")) { throw "sovera-gui.exe missing after extract from $($cfg.src)" }
+          }
 
       - name: Ensure NSIS (makensis)
         shell: pwsh
@@ -513,10 +682,14 @@ jobs:
           echo "NUMERIC_VERSION=$numeric" >> $env:GITHUB_ENV
           echo "VI_VERSION=$numeric.0" >> $env:GITHUB_ENV
 
-      - name: Build Sovera-Setup.exe
+      # The .nsi OutFile is fixed as Sovera-Setup.exe, so the x86_64
+      # installer keeps that canonical name (winget-submit and the published
+      # asset URL depend on it) and the aarch64 installer is renamed to
+      # Sovera-Setup-arm64.exe after makensis writes it. Stale output is
+      # cleared before each run so the two moves can never be confused.
+      - name: Build Sovera-Setup.exe and Sovera-Setup-arm64.exe
         shell: pwsh
         run: |
-          $staging = (Resolve-Path staging).Path
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           if (-not $makensis) {
             $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User") + ";C:\Program Files (x86)\NSIS;C:\ProgramData\chocolatey\bin"
@@ -529,14 +702,21 @@ jobs:
           } else {
             throw "makensis not found in PATH or standard NSIS install locations"
           }
-          & $makensisPath "-DSTAGING_DIR=$staging" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
           New-Item -ItemType Directory -Force installer-out | Out-Null
-          $setupExe = @("packaging/windows/Sovera-Setup.exe", "Sovera-Setup.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $setupExe) { throw "Sovera-Setup.exe not found where makensis wrote it (packaging/windows/ or repo root)" }
-          Move-Item -Force $setupExe installer-out/
-          Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  Sovera-Setup.exe" } |
-            Set-Content -Encoding ascii installer-out/Sovera-Setup.exe.sha256
+          foreach ($cfg in @(
+            @{ dir = (Resolve-Path staging).Path; out = "Sovera-Setup.exe" },
+            @{ dir = (Resolve-Path staging-arm64).Path; out = "Sovera-Setup-arm64.exe" }
+          )) {
+            @("packaging/windows/Sovera-Setup.exe", "Sovera-Setup.exe") |
+              Where-Object { Test-Path $_ } | ForEach-Object { Remove-Item -Force $_ }
+            & $makensisPath "-DSTAGING_DIR=$($cfg.dir)" "-DVERSION=${{ inputs.version }}" "-DVI_VERSION=$env:VI_VERSION" packaging/windows/sovera.nsi
+            $setupExe = @("packaging/windows/Sovera-Setup.exe", "Sovera-Setup.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $setupExe) { throw "Sovera-Setup.exe not found where makensis wrote it for staging $($cfg.dir) (packaging/windows/ or repo root)" }
+            Move-Item -Force $setupExe "installer-out/$($cfg.out)"
+            Get-FileHash "installer-out/$($cfg.out)" -Algorithm SHA256 |
+              ForEach-Object { "$($_.Hash.ToLower())  $($cfg.out)" } |
+              Set-Content -Encoding ascii "installer-out/$($cfg.out).sha256"
+          }
 
       - name: Detect Azure signing secrets (installer)
         shell: bash
@@ -570,17 +750,24 @@ jobs:
           meta="$RUNNER_TEMP/azure-signing.json"
           printf '{"Endpoint":"%s","CorrelationId":"%s"}\n' "$AZURE_ARTIFACT_SIGNING_ENDPOINT" "$GITHUB_RUN_ID" > "$meta"
           signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 \
-            /dlib "$AZURE_DLIB" /dmdf "$meta" installer-out/Sovera-Setup.exe \
+            /dlib "$AZURE_DLIB" /dmdf "$meta" \
+            installer-out/Sovera-Setup.exe installer-out/Sovera-Setup-arm64.exe \
             || echo "WARN: Azure signtool failed (stub)." >> "$GITHUB_STEP_SUMMARY"
 
+      # Dual-arch manifest: generate.py already supports an optional arm64
+      # installer entry alongside x64, so both published URLs and hashes go
+      # into the one manifest set winget submission consumes.
       - name: Render winget manifests and validate (best effort)
         shell: pwsh
         continue-on-error: true
         run: |
-          $hash = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
-          $url = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
+          $hashX64 = (Get-FileHash installer-out/Sovera-Setup.exe -Algorithm SHA256).Hash
+          $hashArm64 = (Get-FileHash installer-out/Sovera-Setup-arm64.exe -Algorithm SHA256).Hash
+          $urlX64 = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup.exe"
+          $urlArm64 = "https://github.com/20Youssef10/sovera/releases/download/v${{ inputs.version }}/Sovera-Setup-arm64.exe"
           python packaging/winget/generate.py --version $env:NUMERIC_VERSION `
-            --url-x64 $url --sha256-x64 $hash --out winget-out
+            --url-x64 $urlX64 --sha256-x64 $hashX64 `
+            --url-arm64 $urlArm64 --sha256-arm64 $hashArm64 --out winget-out
           if (Get-Command winget -ErrorAction SilentlyContinue) {
             winget validate --manifest winget-out
           } else {
@@ -680,6 +867,13 @@ jobs:
           $actual = (Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash.ToLower()
           if ($actual -ne $expected) { throw "wingetcreate.exe SHA256 mismatch: expected $expected, got $actual; refusing to execute." }
 
+      # Explicitly x86_64-only for now: WingetCreate is invoked with the
+      # single canonical Sovera-Setup.exe URL, so the submitted PR manifest
+      # carries x64 only. The arm64 installer IS published as a release
+      # asset and IS included in the rendered winget-manifests artefact; its
+      # inclusion in an automated winget-pkgs submission waits until
+      # multi-URL --urls behaviour in WingetCreate is verified upstream.
+      # This is a deliberate gate, not a silent skip of the x86_64 path.
       - name: Submit to winget-pkgs (post-publish, gated on WINGET_PAT)
         if: env.HAVE_WINGET_PAT == 'true'
         shell: pwsh
@@ -697,15 +891,33 @@ jobs:
           # exists or is needed.
           & .\wingetcreate.exe update SOVERA.Sovera --submit --urls $url --version $numeric
 
-  # Debian + RPM packages from the Linux desktop archive (ADR-0018 D1D).
-  # amd64 only: desktop-archives currently builds x86_64 targets only.
+  # Debian + RPM packages from the Linux desktop archives (ADR-0018 D1D).
+  # Per-arch legs, each packaged natively on a runner of the matching arch
+  # (rpmbuild must run natively for its ELF dependency generation): the
+  # x86_64 target maps to deb amd64 / rpm x86_64, the aarch64 target to deb
+  # arm64 / rpm aarch64. build_deb.sh already takes the deb arch as a
+  # parameter; build_rpm.sh gained an optional arch parameter for this
+  # (see packaging/rpm/build_rpm.sh), because sovera.spec hard-coded
+  # BuildArch: x86_64.
   linux-packages:
-    name: linux packages (deb + rpm, amd64)
-    runs-on: ubuntu-latest
+    name: linux packages (deb + rpm, ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     needs: desktop-archives
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -715,14 +927,14 @@ jobs:
       - name: Download Linux desktop archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: desktop-x86_64-unknown-linux-gnu
+          name: desktop-${{ matrix.target }}
           path: desktop-linux
 
       - name: Stage binaries and derive numeric version
         run: |
           set -euo pipefail
           mkdir -p bindir
-          tar -xzf desktop-linux/sovera-*-x86_64-unknown-linux-gnu.tar.gz -C bindir
+          tar -xzf desktop-linux/sovera-*-${{ matrix.target }}.tar.gz -C bindir
           test -x bindir/sovera && test -x bindir/sovera-extwasm
           ver="${{ inputs.version }}"
           numeric=$(printf '%s' "$ver" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
@@ -738,8 +950,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p linux-out
-          bash packaging/debian/build_deb.sh "$NUMERIC_VERSION" amd64 bindir linux-out
-          bash packaging/rpm/build_rpm.sh "$NUMERIC_VERSION" bindir linux-out
+          bash packaging/debian/build_deb.sh "$NUMERIC_VERSION" ${{ matrix.deb_arch }} bindir linux-out
+          bash packaging/rpm/build_rpm.sh "$NUMERIC_VERSION" bindir linux-out ${{ matrix.rpm_arch }}
           (cd linux-out && sha256sum *.deb *.rpm > SHA256SUMS && cat SHA256SUMS)
 
       - name: Verify package metadata (best effort)
@@ -748,10 +960,13 @@ jobs:
           dpkg-deb --info linux-out/*.deb
           rpm -qip linux-out/*.rpm || echo "WARN: rpm -qip unavailable/failed" >> "$GITHUB_STEP_SUMMARY"
 
+      # Per-target artefact names: matrix legs must not collide (upload-artifact
+      # v4 names are immutable within a run). apt-repo/rpm-repo below download
+      # both legs explicitly.
       - name: Upload Linux packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: linux-packages
+          name: linux-packages-${{ matrix.target }}
           path: linux-out/
           if-no-files-found: error
           retention-days: 30
@@ -772,11 +987,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Linux packages
+      # Both linux-packages legs (amd64 + arm64 .deb). packaging/apt/releaserc
+      # already declares `Architectures: amd64 arm64`, so no repo-config change
+      # is needed for the arm64 leg to flow into the signed tree.
+      - name: Download Linux packages (amd64 + arm64)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: linux-packages
-          path: apt-input
+          name: linux-packages-x86_64-unknown-linux-gnu
+          path: apt-input-x64
+
+      - name: Download arm64 Linux packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages-aarch64-unknown-linux-gnu
+          path: apt-input-arm64
 
       - name: Detect GPG signing secret
         env:
@@ -830,8 +1054,8 @@ jobs:
           cp packaging/apt/releaserc apt-repo/conf/distributions
           # Passphrase (if any) is consumed by gpg-agent loopback, never printed.
           reprepro -b apt-repo --gnupgoptions="--batch --pinentry-mode loopback --passphrase-fd 3" \
-            includedeb bookworm apt-input/*.deb 3<<<"$GPG_PASSPHRASE" || \
-          reprepro -b apt-repo includedeb bookworm apt-input/*.deb
+            includedeb bookworm apt-input-*/*.deb 3<<<"$GPG_PASSPHRASE" || \
+          reprepro -b apt-repo includedeb bookworm apt-input-*/*.deb
           echo "apt repository tree built (prepare-only; no Pages publish)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload apt repository tree
@@ -858,11 +1082,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Linux packages
+      # Both linux-packages legs (x86_64 + aarch64 .rpm); createrepo_c indexes
+      # each package under its own BuildArch, and rpmsign below signs both.
+      - name: Download Linux packages (x86_64 + aarch64)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: linux-packages
-          path: rpm-input
+          name: linux-packages-x86_64-unknown-linux-gnu
+          path: rpm-input-x64
+
+      - name: Download aarch64 Linux packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages-aarch64-unknown-linux-gnu
+          path: rpm-input-arm64
 
       - name: Detect GPG signing secret
         env:
@@ -909,7 +1141,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq rpm createrepo-c
           mkdir -p rpm-repo
-          cp rpm-input/*.rpm rpm-repo/
+          cp rpm-input-*/*.rpm rpm-repo/
           printf '%%_gpg_name %s\n' "1C23EA459E6BE0EDD6E862D221340396B1D04F73" > ~/.rpmsignrc
           rpmsign --addsign rpm-repo/*.rpm || \
             rpmsign --addsign --key-id "1C23EA459E6BE0EDD6E862D221340396B1D04F73" rpm-repo/*.rpm
@@ -1041,7 +1273,7 @@ jobs:
   prepare-release:
     name: prepare-release bundle (publishes only when publish input is true)
     runs-on: ubuntu-latest
-    needs: [desktop-archives, android-apks, installer, linux-packages, apt-repo, rpm-repo]
+    needs: [desktop-archives, macos-universal, android-apks, installer, linux-packages, apt-repo, rpm-repo]
     # Sole job elevated: the final publish step (gated on inputs.publish)
     # may create the GitHub Release. Every other job stays contents: read.
     permissions:
@@ -1165,9 +1397,9 @@ jobs:
             echo "## Highlights"
             echo
             echo "- First public pre-release of SOVERA (v${VERSION})."
-            echo "- Windows, macOS and Linux desktop archives with the terminal CLI/TUI (\`sovera\`), the Slint GUI (\`sovera-gui\`) and the \`sovera-extwasm\` companion."
+            echo "- Windows, macOS and Linux desktop archives for x86_64 and aarch64, with the terminal CLI/TUI (\`sovera\`), the Slint GUI (\`sovera-gui\`) and the \`sovera-extwasm\` companion; macOS additionally ships a universal (x86_64 + arm64, lipo) archive."
             echo "- Signed Android APKs (GA keystore, CN=SOVERA GA) for arm64-v8a, armeabi-v7a and x86_64."
-            echo "- .deb and .rpm packages (terminal faces) plus GPG-signed apt and RPM repositories."
+            echo "- .deb (amd64 and arm64) and .rpm (x86_64 and aarch64) packages (terminal faces), a Windows arm64 installer, plus GPG-signed apt and RPM repositories."
             echo "- SHA256SUMS with Ed25519 signatures over every artefact."
             echo
             echo "## Signing"
@@ -1191,7 +1423,8 @@ jobs:
             echo
             echo "## Platform notes"
             echo
-            echo "- macOS ships raw binaries in the tarball (no .app bundle yet); run \`sovera-gui\` or \`sovera\` directly from the extracted archive."
+            echo "- macOS ships raw binaries in the tarball (no .app bundle yet); run \`sovera-gui\` or \`sovera\` directly from the extracted archive. The universal archive runs on both Intel and Apple Silicon Macs."
+            echo "- Windows aarch64: Sovera-Setup-arm64.exe installs the arm64 payload (the NSIS stub itself is x86 and runs under emulation on Windows ARM64)."
             echo "- The .deb and .rpm packages contain the terminal faces only (\`sovera\` CLI/TUI + \`sovera-extwasm\` companion); the GUI binary ships in the desktop archives."
             echo "- Windows installs \`sovera.exe\`, \`sovera-gui.exe\` and \`sovera-extwasm.exe\` via Sovera-Setup.exe."
             echo
