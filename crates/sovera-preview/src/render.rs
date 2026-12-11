@@ -24,6 +24,7 @@ const HEX_BYTES: usize = 4 * 1024;
 /// cannot amplify into unbounded allocation on mere preview selection.
 /// The value is duplicated rather than imported: this crate deliberately
 /// does not depend on sovera-archive internals.
+#[cfg(feature = "archives")]
 const MAX_ARCHIVE_ENTRIES: usize = 200_000;
 
 /// Reads at most `limit` bytes from the head of `path`.
