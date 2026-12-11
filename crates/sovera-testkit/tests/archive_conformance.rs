@@ -33,8 +33,8 @@ const EXPECTED: &[&str] = &[
 fn seed_zip(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let mut writer = zip::ZipWriter::new(File::create(path)?);
     let add_file = |writer: &mut zip::ZipWriter<File>,
-                        name: &str,
-                        content: &[u8]|
+                    name: &str,
+                    content: &[u8]|
      -> Result<(), Box<dyn Error>> {
         writer.start_file(name, zip::write::SimpleFileOptions::default())?;
         writer.write_all(content)?;
