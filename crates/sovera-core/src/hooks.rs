@@ -112,18 +112,36 @@ impl OpHook for NoopHooks {}
 /// Returns the hook's decision, or an error string describing a timeout or a
 /// panicking hook. A timed-out blocking task cannot be killed; it keeps
 /// running to completion in the background and its late answer is discarded.
+///
+/// The budget bounds hook *execution*, not time spent queued for a
+/// blocking thread: the task signals when it starts running and the
+/// caller budgets execution from that point (waiting for the start is
+/// itself bounded by the same budget, fail-closed). Under runner load
+/// a trivial hook could otherwise time out before it ever ran.
 async fn run_hook<F>(hook: Arc<dyn OpHook>, what: &str, call: F) -> Result<HookDecision, String>
 where
     F: FnOnce(&dyn OpHook) -> HookDecision + Send + 'static,
 {
-    let joined = tokio::task::spawn_blocking(move || call(&*hook));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let joined = tokio::task::spawn_blocking(move || {
+        let _ = started_tx.send(());
+        call(&*hook)
+    });
+    let timed_out = || {
+        format!(
+            "{what} hook timed out after {}ms",
+            HOOK_BUDGET.as_millis()
+        )
+    };
+    match tokio::time::timeout(HOOK_BUDGET, started_rx).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(format!("{what} hook panicked")),
+        Err(_) => return Err(timed_out()),
+    }
     match tokio::time::timeout(HOOK_BUDGET, joined).await {
         Ok(Ok(decision)) => Ok(decision),
         Ok(Err(error)) => Err(format!("{what} hook panicked: {error}")),
-        Err(_) => Err(format!(
-            "{what} hook timed out after {}ms",
-            HOOK_BUDGET.as_millis()
-        )),
+        Err(_) => Err(timed_out()),
     }
 }
 

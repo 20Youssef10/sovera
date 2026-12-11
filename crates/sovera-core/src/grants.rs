@@ -494,6 +494,34 @@ fn strip_local_uri_prefix(input: &str) -> &str {
     }
 }
 
+/// Strips the recursive wildcard suffix: `/**` everywhere, plus
+/// `\\**` on Windows, where scopes are commonly spelled with
+/// backslash separators. On Unix a backslash is an ordinary filename
+/// byte, so the backslash spellings stay inert there.
+fn strip_recursive_suffix(scope: &str) -> Option<&str> {
+    if let Some(prefix) = scope.strip_suffix("/**") {
+        return Some(prefix);
+    }
+    #[cfg(windows)]
+    if let Some(prefix) = scope.strip_suffix("\\**") {
+        return Some(prefix);
+    }
+    None
+}
+
+/// Strips the direct-child wildcard suffix: `/*` everywhere, plus
+/// `\\*` on Windows (see [`strip_recursive_suffix`]).
+fn strip_direct_child_suffix(scope: &str) -> Option<&str> {
+    if let Some(prefix) = scope.strip_suffix("/*") {
+        return Some(prefix);
+    }
+    #[cfg(windows)]
+    if let Some(prefix) = scope.strip_suffix("\\*") {
+        return Some(prefix);
+    }
+    None
+}
+
 /// Matches a stored `scope` against a requested `path`.
 ///
 /// Both sides are lexically canonicalised first (see
@@ -535,12 +563,12 @@ pub fn scope_matches(scope: &str, path: &str) -> bool {
     }
     let scope = strip_local_uri_prefix(scope);
     let path = strip_local_uri_prefix(path);
-    if let Some(prefix) = scope.strip_suffix("/**") {
+    if let Some(prefix) = strip_recursive_suffix(scope) {
         let prefix = canonicalise_path_lexically(prefix);
         let path = canonicalise_path_lexically(path);
         return scope_prefix_contains(&prefix, &path);
     }
-    if let Some(prefix) = scope.strip_suffix("/*") {
+    if let Some(prefix) = strip_direct_child_suffix(scope) {
         let prefix = canonicalise_path_lexically(prefix);
         let path = canonicalise_path_lexically(path);
         return is_direct_child_of(&prefix, &path);
@@ -658,6 +686,9 @@ mod tests {
         assert!(scope_matches(r"\\?\C:\data\**", r"C:\data\a.txt"));
         assert!(scope_matches(r"\\?\C:\data\**", r"\\?\C:\data\a.txt"));
         assert!(!scope_matches(r"C:\data\**", r"C:\data\..\etc\passwd"));
+        assert!(scope_matches(r"C:\data\**", "C:/data/a.txt"));
+        assert!(scope_matches(r"C:\data\*", r"C:\data\a.txt"));
+        assert!(!scope_matches(r"C:\data\*", r"C:\data\sub\a.txt"));
     }
 
     #[test]
