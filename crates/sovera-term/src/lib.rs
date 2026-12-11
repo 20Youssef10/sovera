@@ -980,6 +980,9 @@ fn describe_op(op: &Op) -> String {
         Op::Remove { path, mode } => {
             format!("remove {} [{}]", path.as_str(), remove_mode_label(*mode))
         }
+        Op::RestoreTrash { path } => {
+            format!("restore {} [trash]", path.as_str())
+        }
     }
 }
 
