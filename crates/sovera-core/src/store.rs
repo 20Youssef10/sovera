@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS audit (
     action     TEXT NOT NULL,
     detail     TEXT NOT NULL,
     created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS root_pins (
+    root_id   TEXT PRIMARY KEY,
+    pinned_at INTEGER
 );";
 
 /// A saved location shown in the sidebar and the bookmark picker.
@@ -277,6 +281,68 @@ impl Store {
             bookmarks.push(row.map_err(sql)?);
         }
         Ok(bookmarks)
+    }
+
+    /// Pins a storage root by its storage key (see
+    /// `RootId::as_storage_key`), recording the pin time in Unix
+    /// seconds.
+    ///
+    /// Pinning an already pinned root is a no-op: the original
+    /// `pinned_at` is preserved, so a re-pin never reorders the
+    /// pinned set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the insert fails and
+    /// [`StoreError::Io`] when the system clock cannot be read.
+    pub fn pin_root(&self, root_id: &str) -> Result<(), StoreError> {
+        let pinned_at = unix_now()?;
+        self.lock()
+            .execute(
+                "INSERT INTO root_pins (root_id, pinned_at) VALUES (?1, ?2) \
+                 ON CONFLICT(root_id) DO NOTHING",
+                params![root_id, pinned_at],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Removes the pin for `root_id`, returning `true` when a pin was
+    /// present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the delete fails.
+    pub fn unpin_root(&self, root_id: &str) -> Result<bool, StoreError> {
+        let removed = self
+            .lock()
+            .execute("DELETE FROM root_pins WHERE root_id = ?1", params![root_id])
+            .map_err(sql)?;
+        Ok(removed > 0)
+    }
+
+    /// Returns every pinned root storage key, oldest pin first.
+    ///
+    /// Pins recorded in the same second are tie-broken by storage
+    /// key, so the order is always deterministic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the query fails.
+    pub fn pinned_roots(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT root_id FROM root_pins ORDER BY pinned_at ASC, root_id ASC")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+
+        let mut pinned = Vec::new();
+        for row in rows {
+            pinned.push(row.map_err(sql)?);
+        }
+        Ok(pinned)
     }
 
     /// Appends an audit row and returns its identifier.
@@ -637,6 +703,32 @@ mod tests {
         assert_eq!(bookmarks[1].id, second);
         assert_eq!(bookmarks[1].label, "Downloads");
         assert!(bookmarks[0].created_at > 0);
+    }
+
+    #[test]
+    fn root_pins_round_trip_and_unpin() {
+        let store = Store::open_in_memory().expect("open store");
+
+        assert!(store.pinned_roots().expect("list empty pins").is_empty());
+
+        store.pin_root("home").expect("pin home");
+        store.pin_root("volume:/mnt/data").expect("pin volume");
+        // Re-pinning is idempotent: one row per root, never a duplicate.
+        store.pin_root("home").expect("re-pin home");
+
+        let mut pinned = store.pinned_roots().expect("list pins");
+        pinned.sort();
+        assert_eq!(pinned, vec!["home", "volume:/mnt/data"]);
+
+        assert!(store.unpin_root("home").expect("unpin home"));
+        assert!(
+            !store.unpin_root("home").expect("second unpin is a no-op"),
+            "unpinning an absent root reports false"
+        );
+        assert_eq!(
+            store.pinned_roots().expect("list remaining pins"),
+            vec!["volume:/mnt/data"]
+        );
     }
 
     #[test]

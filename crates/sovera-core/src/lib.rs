@@ -22,7 +22,9 @@
 //! operation hooks ([`hooks`], registered via `OpsEngine::set_hooks` /
 //! `TransferManager::set_hooks`, empty by default) and the
 //! scheme/archive [`MountTable`] ([`mount`]) behind
-//! [`Session::with_mounts`].
+//! [`Session::with_mounts`]. The Explorer slice adds the
+//! storage-roots catalogue ([`roots`]): the named places faces offer,
+//! with stable ids and honest availability states.
 //!
 //! # Backend injection and the M4 SAF limit
 //!
@@ -47,6 +49,7 @@ pub mod grants;
 pub mod hooks;
 pub mod mount;
 pub mod ops;
+pub mod roots;
 pub mod store;
 pub mod transfer;
 
@@ -62,6 +65,7 @@ pub use grants::{
 pub use hooks::{HOOK_BUDGET, HookDecision, NoopHooks, OpContext, OpHook};
 pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
+pub use roots::{RootAvailability, RootEntry, RootId, annotate_bookmarks, discover_roots};
 pub use sovera_vfs::{
     BackendRegistry, ConflictPolicy, Entry, EntryKind, RemoveMode, VfsError, VfsPath,
 };

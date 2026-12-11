@@ -27,6 +27,13 @@ pub const DEFAULT_THEME: &str = "sovera.auto";
 /// Language tag used when the file does not name one.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
+/// Default age window, in days, for the library "recent files" view.
+///
+/// Seven days is the single definition of recent files used by the
+/// faces: regular files whose modified time falls inside the window,
+/// newest first.
+pub const DEFAULT_LIBRARY_RECENT_WINDOW_DAYS: u32 = 7;
+
 /// The complete user configuration document.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,8 +65,9 @@ impl Default for UiConfig {
 
 /// Toggles that change what file operations do.
 ///
-/// Both defaults are the conservative choice: deletions go to the trash, and
-/// an operation that cannot use the trash asks before it becomes permanent.
+/// The deletion defaults are the conservative choice: deletions go to the
+/// trash, and an operation that cannot use the trash asks before it becomes
+/// permanent. The recent-files window defaults to seven days.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviourConfig {
@@ -67,6 +75,13 @@ pub struct BehaviourConfig {
     pub trash_by_default: bool,
     /// Ask the user before an irreversible deletion.
     pub confirm_permanent_delete: bool,
+    /// Age window, in days, for the library "recent files" view.
+    #[serde(default = "default_library_recent_window_days")]
+    pub library_recent_window_days: u32,
+}
+
+fn default_library_recent_window_days() -> u32 {
+    DEFAULT_LIBRARY_RECENT_WINDOW_DAYS
 }
 
 impl Default for BehaviourConfig {
@@ -74,6 +89,7 @@ impl Default for BehaviourConfig {
         Self {
             trash_by_default: true,
             confirm_permanent_delete: true,
+            library_recent_window_days: DEFAULT_LIBRARY_RECENT_WINDOW_DAYS,
         }
     }
 }
@@ -168,6 +184,7 @@ mod tests {
         assert_eq!(config.ui.language, DEFAULT_LANGUAGE);
         assert!(config.behaviour.trash_by_default);
         assert!(config.behaviour.confirm_permanent_delete);
+        assert_eq!(config.behaviour.library_recent_window_days, 7);
     }
 
     #[test]
@@ -183,6 +200,7 @@ mod tests {
             behaviour: BehaviourConfig {
                 trash_by_default: false,
                 confirm_permanent_delete: false,
+                library_recent_window_days: 30,
             },
         };
 
@@ -203,6 +221,21 @@ mod tests {
         assert_eq!(config.ui.theme, "sovera.light");
         assert_eq!(config.ui.language, DEFAULT_LANGUAGE);
         assert_eq!(config.behaviour, BehaviourConfig::default());
+    }
+
+    #[test]
+    fn old_behaviour_file_without_recent_window_uses_default() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
+        // A file written before `library_recent_window_days` existed:
+        // the missing field must fill from the default, not fail.
+        std::fs::write(&path, "[behaviour]\ntrash_by_default = false\n").expect("write config");
+
+        let config = super::load_or_default(&path).expect("load old config");
+
+        assert!(!config.behaviour.trash_by_default);
+        assert!(config.behaviour.confirm_permanent_delete);
+        assert_eq!(config.behaviour.library_recent_window_days, 7);
     }
 
     #[test]
