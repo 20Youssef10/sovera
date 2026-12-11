@@ -21,15 +21,15 @@
 
 #![allow(unsafe_code)]
 
-use super::contract::{A11yAction, A11yHost, JniBridgeError, facade};
+use super::contract::{facade, A11yAction, A11yHost, JniBridgeError};
 use super::jni::env_from_raw;
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_android::{InjectingAdapter, QueuedEvents};
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject};
 use jni::sys::jclass;
+use jni::JavaVM;
 use sovera_a11y::A11yIntent;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Produces a full or incremental `TreeUpdate` from the current GUI snapshot.
@@ -189,13 +189,46 @@ impl A11yHost for AndroidA11yHost {
     }
 }
 
+/// Minimum SDK level for the injected adapter. AccessKit's installation
+/// calls `View.getAccessibilityDelegate()`/`setAccessibilityDelegate()`
+/// (both API 29+) from a posted UI-thread callback and `unwrap()`s the
+/// results, so on API 26–28 injection must decline here, in the guarded
+/// entry, rather than report success and panic inside that callback.
+const MIN_SDK_FOR_INJECTING_ADAPTER: i32 = 29;
+
+/// Reads `android/os/Build$VERSION.SDK_INT` for this process.
+///
+/// Read per injection attempt (injection is one-shot, so there is no
+/// cache to invalidate across Activity recreation). Every failure path
+/// clears the pending JNI exception before returning, mirroring the
+/// discipline in `super::jni`: the decline must never return to Java
+/// with an exception still pending.
+fn sdk_int(env: &mut jni::JNIEnv<'_>) -> Result<i32, JniBridgeError> {
+    let version_class = env
+        .find_class("android/os/Build$VERSION")
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            JniBridgeError::Jni(format!("Build$VERSION class lookup: {error}"))
+        })?;
+    let sdk = env
+        .get_static_field(&version_class, "SDK_INT", "I")
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            JniBridgeError::Jni(format!("SDK_INT field lookup: {error}"))
+        })?;
+    sdk.i()
+        .map_err(|error| JniBridgeError::Jni(format!("SDK_INT value: {error}")))
+}
+
 /// Unsafe site (adapter construction): construct the injected adapter.
 ///
 /// # Safety / invariant
 ///
 /// `env` must be the `JNIEnv` of the **current UI-thread** JNI frame, and
 /// `view` must be a live `android.view.View` with no pre-existing
-/// accessibility delegate — verified in `A11yBridge.attach`. The adapter
+/// accessibility delegate — verified in `A11yBridge.attach` — on API
+/// 29+, which `inject_impl` has already enforced via
+/// [`MIN_SDK_FOR_INJECTING_ADAPTER`] before this runs. The adapter
 /// retains only a `JavaVM`, a global class ref and a weak view ref; no local
 /// JNI reference outlives this call.
 unsafe fn construct_injecting_adapter<'local>(
@@ -214,6 +247,16 @@ unsafe fn construct_injecting_adapter<'local>(
 /// Work for `nativeInjectA11y`, kept fallible so nothing unwinds into Java.
 fn inject_impl(env: *mut jni::sys::JNIEnv, view: JObject<'static>) -> Result<(), JniBridgeError> {
     let mut env = env_from_raw(env)?;
+    // Mirror the Java side's API guard: below API 29 the delegate
+    // methods the adapter calls do not exist, so decline through the
+    // ordinary error path (logged data-free, `false` to Java, facade
+    // notified) instead of constructing an adapter whose posted
+    // UI-thread callback would fail on them.
+    if sdk_int(&mut env)? < MIN_SDK_FOR_INJECTING_ADAPTER {
+        return Err(JniBridgeError::Jni(
+            "accessibility injection requires API 29 or newer".into(),
+        ));
+    }
     let vm = env
         .get_java_vm()
         .map_err(|error| JniBridgeError::Jni(format!("getJavaVM: {error}")))?;
