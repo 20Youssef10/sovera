@@ -1958,9 +1958,43 @@ async fn is_directory_via_mounts(mounts: &MountTable, path: &VfsPath) -> bool {
     false
 }
 
-/// Resolves a relative symlink target against the link's parent path.
-fn resolve_link_target(link: &VfsPath, target: &str) -> Option<VfsPath> {
+/// Whether a symlink `target` is absolute for parent-joining purposes
+/// in [`resolve_link_target`] below.
+///
+/// Mirrors `sovera-ext`'s gateway rule (SG-L1(a); duplicated here
+/// because this face does not depend on gateway internals):
+/// `/`-leading targets are absolute everywhere. On Windows a
+/// backslash-leading (`\foo`), drive (`C:...`, rooted or
+/// drive-relative) or UNC (`\\server\share`) target is likewise
+/// resolved by the OS against the drive/root, never against the
+/// link's parent directory — parent-joining it would resolve to a
+/// nonsense path inside the link's directory. Unix behaviour is
+/// unchanged (backslashes are ordinary filename characters there).
+fn symlink_target_is_absolute(target: &str) -> bool {
     if target.starts_with('/') {
+        return true;
+    }
+    #[cfg(windows)]
+    return is_windows_absolute_target(target);
+    #[cfg(not(windows))]
+    return false;
+}
+
+/// Windows spellings that must not be parent-joined: root-relative
+/// (`\foo`, which also covers UNC `\\server\share`) and
+/// drive-prefixed (`C:...`).
+#[cfg(windows)]
+fn is_windows_absolute_target(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    target.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Resolves a symlink target against the link's parent path, unless
+/// the target is absolute (see [`symlink_target_is_absolute`]), in
+/// which case it stands as written.
+fn resolve_link_target(link: &VfsPath, target: &str) -> Option<VfsPath> {
+    if symlink_target_is_absolute(target) {
         return VfsPath::parse(target).ok();
     }
     match link.as_str().rsplit_once('/') {
@@ -2071,7 +2105,7 @@ fn run_app(mut app: TuiApp) -> Result<TuiOutcome, TuiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEYMAP_PRESETS, is_valid_new_name};
+    use super::{KEYMAP_PRESETS, is_valid_new_name, symlink_target_is_absolute};
 
     #[test]
     fn preset_names_are_stable() {
@@ -2088,6 +2122,34 @@ mod tests {
         assert!(!is_valid_new_name("a/b"));
         assert!(!is_valid_new_name("a\\b"));
         assert!(!is_valid_new_name("a\0b"));
+    }
+
+    #[test]
+    fn picker_symlink_target_absoluteness_matches_platform_rules() {
+        // Mirrors the gateway test (SG-L1(a)): `/`-leading targets are
+        // absolute on every platform.
+        assert!(symlink_target_is_absolute("/etc/passwd"));
+        assert!(symlink_target_is_absolute("/"));
+
+        #[cfg(windows)]
+        {
+            // Root-relative, UNC and drive spellings must never be
+            // parent-joined on Windows.
+            assert!(symlink_target_is_absolute("\\foo"));
+            assert!(symlink_target_is_absolute("\\\\server\\share\\file"));
+            assert!(symlink_target_is_absolute("C:\\foo"));
+            assert!(symlink_target_is_absolute("C:foo"));
+            assert!(!symlink_target_is_absolute("relative\\path"));
+            assert!(!symlink_target_is_absolute("..\\up"));
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix: backslashes are ordinary filename characters, so
+            // only `/`-leading targets are absolute.
+            assert!(!symlink_target_is_absolute("\\foo"));
+            assert!(!symlink_target_is_absolute("C:\\foo"));
+            assert!(!symlink_target_is_absolute("relative/path"));
+        }
     }
 
     #[test]
