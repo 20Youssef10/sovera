@@ -633,12 +633,21 @@ mod tests {
         // `VfsPath` stores), including the scheme root itself.
         assert!(scope_matches("sovera://local/**", "/"));
         assert!(scope_matches("sovera://local/**", "/alpha.txt"));
-        assert!(scope_matches("sovera://local/**", "sovera://local/alpha.txt"));
+        assert!(scope_matches(
+            "sovera://local/**",
+            "sovera://local/alpha.txt"
+        ));
         assert!(scope_matches("sovera://local", "/"));
         assert!(scope_matches("sovera://local/docs/**", "/docs/a.txt"));
         assert!(!scope_matches("sovera://local/docs/**", "/etc/passwd"));
-        assert!(!scope_matches("sovera://local/docs/**", "/docs/../etc/passwd"));
-        assert!(!scope_matches("sovera://local/**", "sovera://archive/abc123"));
+        assert!(!scope_matches(
+            "sovera://local/docs/**",
+            "/docs/../etc/passwd"
+        ));
+        assert!(!scope_matches(
+            "sovera://local/**",
+            "sovera://archive/abc123"
+        ));
         assert!(!scope_matches("sovera://localdocs/**", "/docs/a.txt"));
     }
 
