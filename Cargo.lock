@@ -7085,6 +7085,7 @@ dependencies = [
 name = "sovera-search"
 version = "0.1.0-alpha.5"
 dependencies = [
+ "async-trait",
  "regex",
  "sovera-vfs",
  "tempfile",

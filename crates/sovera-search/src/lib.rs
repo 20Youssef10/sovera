@@ -806,6 +806,7 @@ mod search_tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl VfsBackend for GuardedBackend {
         fn scheme(&self) -> &'static str {
             self.inner.scheme()
