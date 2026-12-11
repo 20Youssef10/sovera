@@ -371,8 +371,8 @@ impl Store {
         queue
             .tx
             .send(AuditMsg::Flush(ack_tx))
-            .map_err(unavailable_writer)?;
-        ack_rx.recv().map_err(|_| unavailable_writer::<()>())?;
+            .map_err(|_| unavailable_writer())?;
+        ack_rx.recv().map_err(|_| unavailable_writer())?;
         let mut slot = queue
             .error
             .lock()
@@ -516,8 +516,8 @@ fn record_audit_error(slot: &Mutex<Option<String>>, message: String) {
 
 /// Builds the writer-unavailable error returned by
 /// [`Store::flush_audit_queue`] when the writer thread is gone.
-fn unavailable_writer<T>() -> Result<T, StoreError> {
-    Err(StoreError::Io("audit writer unavailable".to_owned()))
+fn unavailable_writer() -> StoreError {
+    StoreError::Io("audit writer unavailable".to_owned())
 }
 
 /// Returns the current audit tail hash on an already-locked connection,

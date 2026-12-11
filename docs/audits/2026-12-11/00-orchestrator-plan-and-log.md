@@ -543,4 +543,15 @@ implemented and green on CI")
   device evidence still OPEN under waiver M6-A11Y-01.
 - Verification gates dispatched: `quality/qa-lead` + `security/security-lead`
   static re-review against the green tree; audit reports committed.
+- 2026-12-11: security/QA gate residual fixes committed: preview cap
+  `766acc3`, ext-update consent + SG-L1(a) `e32c5ff`, tool pinning
+  `49d6077`, archive/audit `28fd055`, TUI picker parity `4ab309f`,
+  fmt `4376175`; gate reports `57d1f17`/`fc10d3c` both PASS-WITH-ISSUES
+  (0 Critical/High). Pushed `025b3d9..4376175`; CI run 48761011981
+  under watch as the definitive post-gate run.
+- 2026-12-11: CI run 48761011981 completed FAILURE at core clippy:
+  2 compile errors in store.rs SG-L5 flush code (map_err fn-item
+  arity E0593 :374, Result-as-error E0277 :375) — static-only edits
+  never compiled. Resolver dispatched (helper returns StoreError).
+  Note: intermediate run 48757553046 was superseded/cancelled.
 - (fix log entries appended below as waves land)
