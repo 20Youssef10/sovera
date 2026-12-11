@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn queued_append_falls_back_synchronously_without_writer() {
-        let store = Store::open_in_memory().expect("open store");
+        let mut store = Store::open_in_memory().expect("open store");
 
         // Simulate a store whose writer thread never spawned (or died
         // and was removed): queued appends take the synchronous path.
