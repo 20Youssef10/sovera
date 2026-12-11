@@ -76,6 +76,30 @@ label values are unchanged.
     externalisation of the Rust faces remains M7 work (ADR-0018 D1C) — until
     then `cargo`-side user-visible strings stay English-only by design and
     must not be described as translated.
+- **2026-12-11 — break-glass addendum (gate-fix slices): Rust-face ceilings
+  raised again — `crates/sovera-term/src` 1187 → 1211,
+  `crates/sovera-tui/src` 272 → 283, `gui/app/src` 341 unchanged
+  (CI run 48764930591).**
+  - File(s): security-gate fix slices committed after the recount above —
+    SG-L2 (`crates/sovera-term/src`: ext update consent strings and output),
+    SG-L1(a) (`crates/sovera-tui/src`: Windows absoluteness helper and its
+    tests; the companion gateway half of SG-L1(a) lives in `sovera-ext`,
+    which check (c) does not count).
+  - String(s): the new hardcoded literals in those slices (production
+    strings, help/output text and test literals counted alike — see the
+    counting note in the previous entry). **No `@tr("…")` msgid was added
+    or changed**: the inventory stays at 74 msgids, all six catalogues
+    still cover them, and `gui/app/src` needed no raise (checks (a)/(b)
+    and gui (c) pass unchanged).
+  - Justification: as before, check (c) is a literal tripwire over whole
+    `.rs` files (tests and comments included), not a translation
+    inventory. The SG-L1(a)/SG-L2 gate fixes added safety-critical strings
+    (consent prompts, absoluteness checks and their tests) that cannot be
+    externalised in place without blocking the fixes; the honest remedy
+    is this recorded ceiling raise (+24 term, +11 tui), counted with
+    `check_string_freeze.py --print-counts`.
+  - Follow-up: ceilings above are the new frozen maxima (appendix updated
+    to match); full Rust-face externalisation remains M7 work (ADR-0018 D1C).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -184,6 +208,6 @@ fails if a count *increases* without a break-glass entry above.
 
 | directory | frozen literal count |
 |---|---|
-| crates/sovera-term/src | 1187 |
-| crates/sovera-tui/src | 272 |
+| crates/sovera-term/src | 1211 |
+| crates/sovera-tui/src | 283 |
 | gui/app/src | 341 |
