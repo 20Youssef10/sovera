@@ -1608,7 +1608,12 @@ mod command_tests {
         assert_eq!(document["schema_version"], SCHEMA_VERSION);
         assert_eq!(document["command"], "tree");
         assert_eq!(document["dry_run"], false);
-        assert_eq!(document["result"]["root"], root);
+        // Product JSON carries the canonical `VfsPath` inner form
+        // (`/`-joined on every platform), not the raw OS display path.
+        assert_eq!(
+            document["result"]["root"],
+            sovera_vfs::VfsPath::local(directory.path()).as_str()
+        );
         let nodes = document["result"]["nodes"].as_array().expect("nodes array");
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0]["name"], "sub");
@@ -1630,7 +1635,10 @@ mod command_tests {
         assert_eq!(document["schema_version"], SCHEMA_VERSION);
         assert_eq!(document["command"], "stat");
         assert_eq!(document["dry_run"], false);
-        assert_eq!(document["result"]["path"], file);
+        assert_eq!(
+            document["result"]["path"],
+            sovera_vfs::VfsPath::local(directory.path().join("alpha.txt")).as_str()
+        );
         assert_eq!(document["result"]["kind"], "file");
         assert_eq!(document["result"]["size"], 3);
         assert_eq!(document["result"]["extension"], "txt");
@@ -1643,18 +1651,19 @@ mod command_tests {
         std::fs::write(directory.path().join("sub/big.txt"), b"1234567890").expect("write big");
         std::fs::write(directory.path().join("small.txt"), b"xy").expect("write small");
         let root = as_string(&directory);
+        let expected_root = sovera_vfs::VfsPath::local(directory.path());
 
         let output = run_du(&root, 2, 1, true).await.expect("du succeeds");
         let document: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
         assert_eq!(document["schema_version"], SCHEMA_VERSION);
         assert_eq!(document["command"], "du");
-        assert_eq!(document["result"]["root"], root);
+        assert_eq!(document["result"]["root"], expected_root.as_str());
         assert_eq!(document["result"]["total"], 12);
         let entries = document["result"]["entries"]
             .as_array()
             .expect("entries array");
         assert_eq!(entries.len(), 1, "top limits the rows");
-        assert_eq!(entries[0]["path"], root);
+        assert_eq!(entries[0]["path"], expected_root.as_str());
         assert_eq!(entries[0]["size"], 12);
     }
 
