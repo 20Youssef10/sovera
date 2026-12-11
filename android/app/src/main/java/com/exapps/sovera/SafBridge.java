@@ -16,6 +16,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.DocumentsContract;
 import android.util.Log;
 
@@ -772,8 +773,40 @@ public final class SafBridge {
      */
     public static void release(String uriString) {
         Uri uri = parse(uriString);
+        if (activity == null) {
+            throw failure(ERR_PERMISSION_DENIED, "no live URI permission");
+        }
+        ContentResolver resolver = activity.getContentResolver();
+        // ContentResolver.releasePersistableUriPermission(Uri, int) takes
+        // the mode flags the grant was persisted with (official reference:
+        // READ and/or WRITE). UriPermission exposes those bits only as
+        // isReadPermission()/isWritePermission() — there is no getMode()
+        // on the class — so derive the mask from the persisted entry.
+        // This file persists with the actually-held bits (deliver() and
+        // persist() both pass grantedFlags(uri)), so the persisted entry
+        // is the source of truth for what to hand back.
+        int modeFlags = 0;
+        for (UriPermission permission : resolver.getPersistedUriPermissions()) {
+            if (permission.getUri().equals(uri)) {
+                if (permission.isReadPermission()) {
+                    modeFlags |= Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                }
+                if (permission.isWritePermission()) {
+                    modeFlags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                }
+                break;
+            }
+        }
+        if (modeFlags == 0) {
+            // No persisted entry for this URI (already released or never
+            // taken): the system will refuse the release, which the
+            // catch below maps to the typed failure. Attempt with both
+            // bits rather than guessing a narrower mode here.
+            modeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        }
         try {
-            activity.getContentResolver().releasePersistableUriPermission(uri);
+            resolver.releasePersistableUriPermission(uri, modeFlags);
         } catch (SecurityException denied) {
             throw failure(ERR_PERMISSION_DENIED, "grant cannot be released");
         }
@@ -942,7 +975,30 @@ public final class SafBridge {
 
     /**
      * SAF-1/SAF-6: re-check the exact grant on every operation. READ and
-     * WRITE are checked separately so a read-only grant still works.
+     * WRITE are derived separately so a read-only grant still works, and
+     * the returned mask uses the {@code FLAG_GRANT_*} values Rust mirrors
+     * as {@code SAF_GRANT_READ} (1) / {@code SAF_GRANT_WRITE} (2).
+     *
+     * <p>Mechanism (union of two documented probes; neither alone covers
+     * every caller):
+     * <ol>
+     *   <li>Persisted lookup: bits from the matching
+     *       {@link UriPermission} in {@code getPersistedUriPermissions()}
+     *       (read/write via {@code isReadPermission()}/
+     *       {@code isWritePermission()} — the class has no combined-mode
+     *       getter), for the exact URI and for its tree ancestor. This is
+     *       the authoritative source for restored grants, e.g.
+     *       {@link #reconcilePermissions()}.</li>
+     *   <li>Live explicit-grant check:
+     *       {@code Context.checkUriPermission(Uri, pid, uid, modeFlags)}
+     *       (official reference: checks explicitly granted permissions;
+     *       {@code modeFlags} is READ and/or WRITE, probed one mode at a
+     *       time here). This covers transient grants that have not been
+     *       persisted yet — notably a fresh picker result in
+     *       {@link #deliver(int, Uri)}, which probes <em>before</em>
+     *       {@code takePersistableUriPermission} runs, where a
+     *       persisted-only lookup would always miss.</li>
+     * </ol>
      *
      * <p>WS8 LOW-9: a null Activity (pre-init/post-dispose) yields no
      * flags, so {@link #requirePermission} raises the typed
@@ -954,28 +1010,50 @@ public final class SafBridge {
         if (host == null) {
             return 0;
         }
+        Uri ancestor = treeAncestor(uri);
+        int flags = persistedFlags(host, uri);
+        if (ancestor != null && !ancestor.equals(uri)) {
+            flags |= persistedFlags(host, ancestor);
+        }
         int pid = Process.myPid();
         int uid = Process.myUid();
-        Uri ancestor = treeAncestor(uri);
-        int flags = 0;
-        if (hasPermission(host, uri, ancestor, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
+        if (hasPermission(host, pid, uid, uri, ancestor, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
             flags |= Intent.FLAG_GRANT_READ_URI_PERMISSION;
         }
-        if (hasPermission(host, uri, ancestor, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) {
+        if (hasPermission(host, pid, uid, uri, ancestor, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) {
             flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         }
         return flags;
     }
 
-    private static boolean hasPermission(Activity host, Uri uri, Uri ancestor, int mode) {
-        if (host.checkUriPermission(uri, mode) == PackageManager.PERMISSION_GRANTED) {
+    /** Persisted READ/WRITE bits for exactly {@code uri}, or 0 if none. */
+    private static int persistedFlags(Activity host, Uri uri) {
+        int flags = 0;
+        for (UriPermission permission : host.getContentResolver().getPersistedUriPermissions()) {
+            if (permission.getUri().equals(uri)) {
+                if (permission.isReadPermission()) {
+                    flags |= Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                }
+                if (permission.isWritePermission()) {
+                    flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                }
+                break;
+            }
+        }
+        return flags;
+    }
+
+    private static boolean hasPermission(Activity host, int pid, int uid,
+                                         Uri uri, Uri ancestor, int mode) {
+        if (host.checkUriPermission(uri, pid, uid, mode) == PackageManager.PERMISSION_GRANTED) {
             return true;
         }
-        // Modern checkUriPermission(Uri, int) honours tree-grant coverage
-        // on most providers, but explicitly probing the tree ancestor
-        // covers providers that only report the grant at the tree URI.
+        // The live check honours tree-grant coverage on most providers,
+        // but explicitly probing the tree ancestor covers providers that
+        // only report the grant at the tree URI.
         return ancestor != null && !ancestor.equals(uri)
-                && host.checkUriPermission(ancestor, mode) == PackageManager.PERMISSION_GRANTED;
+                && host.checkUriPermission(ancestor, pid, uid, mode)
+                        == PackageManager.PERMISSION_GRANTED;
     }
 
     private static void requirePermission(Uri uri, int required) {
