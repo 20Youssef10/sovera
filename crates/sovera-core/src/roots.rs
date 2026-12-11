@@ -391,13 +391,30 @@ fn volume_entry(mount_point: String) -> RootEntry {
 /// Derives a short volume label from its mount point: the last path
 /// component (`/mnt/data` → `data`, `C:/` → `C:`, `/Volumes/USB` →
 /// `USB`), or the mount point itself for the filesystem root `/`.
+///
+/// On Unix the only separator is `/`: a backslash is a perfectly
+/// ordinary filename byte there, and `/proc/self/mounts` encodes a
+/// literal backslash in a mount point as `\134`, which
+/// `unescape_mount_field` faithfully decodes back to `\` (for
+/// example `/mnt/back\slash` must label as `back\slash`, not
+/// `slash`). Splitting on `\` as well would mangle such labels and
+/// also truncate a verbatim truncated escape such as
+/// `incomplete\04` to `04`. Windows keeps treating both `/` and `\`
+/// as separators, since drive mount points there may use either.
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
 fn volume_label(mount_point: &str) -> String {
+    #[cfg(windows)]
     let trimmed = mount_point.trim_end_matches(['/', '\\']);
+    #[cfg(not(windows))]
+    let trimmed = mount_point.trim_end_matches('/');
     if trimmed.is_empty() {
         return mount_point.to_owned();
     }
-    match trimmed.rsplit(['/', '\\']).next() {
+    #[cfg(windows)]
+    let last = trimmed.rsplit(['/', '\\']).next();
+    #[cfg(not(windows))]
+    let last = trimmed.rsplit('/').next();
+    match last {
         Some(label) if !label.is_empty() => label.to_owned(),
         _ => trimmed.to_owned(),
     }
@@ -529,7 +546,7 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootAvailability, RootEntry, RootId, annotate_bookmarks, discover_roots, parse_mounts,
+        annotate_bookmarks, discover_roots, parse_mounts, RootAvailability, RootEntry, RootId,
     };
     use crate::store::Bookmark;
 
@@ -657,11 +674,9 @@ garbage-line
 
         let labels: Vec<&str> = roots.iter().map(|entry| entry.label.as_str()).collect();
         assert_eq!(labels, vec!["/", "My USB", "back\\slash", "incomplete\\04"]);
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.availability == RootAvailability::Ready)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.availability == RootAvailability::Ready));
     }
 
     #[test]
@@ -787,11 +802,9 @@ garbage-line
             assert_eq!(entry.availability, RootAvailability::NeedsGrant);
         }
 
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop));
     }
 
     #[cfg(target_os = "linux")]
