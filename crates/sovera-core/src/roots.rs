@@ -546,7 +546,7 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootAvailability, RootEntry, RootId, annotate_bookmarks, discover_roots, parse_mounts,
+        annotate_bookmarks, discover_roots, parse_mounts, RootAvailability, RootEntry, RootId,
     };
     use crate::store::Bookmark;
 
@@ -638,6 +638,11 @@ mod tests {
         assert!(!roots[0].bookmarked, "stale flags must be cleared");
     }
 
+    // Linux only: `parse_mounts` runs in production solely on Linux
+    // (it is compiled elsewhere only under `cfg(test)`), and the
+    // label expectations below are the Unix `/`-only ones — Windows
+    // drive labels legitimately split on `\` as well.
+    #[cfg(target_os = "linux")]
     #[test]
     fn parse_mounts_skips_pseudo_filesystems_and_dedupes() {
         let content = "\
@@ -674,11 +679,9 @@ garbage-line
 
         let labels: Vec<&str> = roots.iter().map(|entry| entry.label.as_str()).collect();
         assert_eq!(labels, vec!["/", "My USB", "back\\slash", "incomplete\\04"]);
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.availability == RootAvailability::Ready)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.availability == RootAvailability::Ready));
     }
 
     #[test]
@@ -804,11 +807,9 @@ garbage-line
             assert_eq!(entry.availability, RootAvailability::NeedsGrant);
         }
 
-        assert!(
-            roots
-                .iter()
-                .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop)
-        );
+        assert!(roots
+            .iter()
+            .all(|entry| entry.id != RootId::Home && entry.id != RootId::Desktop));
     }
 
     #[cfg(target_os = "linux")]
