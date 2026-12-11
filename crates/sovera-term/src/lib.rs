@@ -799,24 +799,24 @@ pub async fn run_find(
     for root in roots {
         let found = match VfsPath::parse(root).map_err(CliError::from) {
             Ok(path) => match resolve_backend(&path) {
-                Ok(backend) => match find_names_report(&*backend, &path, pattern, glob, max_depth)
-                    .await
-                {
-                    Ok(report) => {
-                        if first_error.is_none()
-                            && let Some(diagnostic) = report.diagnostics.first()
-                        {
-                            first_error = Some(CliError::from(diagnostic.error.clone()));
+                Ok(backend) => {
+                    match find_names_report(&*backend, &path, pattern, glob, max_depth).await {
+                        Ok(report) => {
+                            if first_error.is_none()
+                                && let Some(diagnostic) = report.diagnostics.first()
+                            {
+                                first_error = Some(CliError::from(diagnostic.error.clone()));
+                            }
+                            report.matches
                         }
-                        report.matches
-                    }
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(CliError::from(error));
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(CliError::from(error));
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                },
+                }
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -2013,9 +2013,14 @@ mod command_tests {
             format!("{}\n", render_checksum_line(&wrong)),
         )
         .expect("write checksum file");
-        let error = run_hash(std::slice::from_ref(&file), "sha256", Some(&checksum_file), true)
-            .await
-            .expect_err("mismatched hash must fail");
+        let error = run_hash(
+            std::slice::from_ref(&file),
+            "sha256",
+            Some(&checksum_file),
+            true,
+        )
+        .await
+        .expect_err("mismatched hash must fail");
         assert_eq!(error.exit_code(), 3);
         let CliError::Partial { output, .. } = error else {
             panic!("expected partial output, got {error:?}");

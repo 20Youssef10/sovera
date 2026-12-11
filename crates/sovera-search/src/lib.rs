@@ -447,8 +447,10 @@ impl<'a> WalkIter<'a> {
                     if is_root_listing {
                         return Some(Err(error));
                     }
-                    self.diagnostics
-                        .push(SearchDiagnostic { path: directory, error });
+                    self.diagnostics.push(SearchDiagnostic {
+                        path: directory,
+                        error,
+                    });
                     continue;
                 }
             };
@@ -485,8 +487,10 @@ impl<'a> WalkIter<'a> {
                 let child = match directory.join(&entry.name) {
                     Ok(child) => child,
                     Err(error) => {
-                        self.diagnostics
-                            .push(SearchDiagnostic { path: directory.clone(), error });
+                        self.diagnostics.push(SearchDiagnostic {
+                            path: directory.clone(),
+                            error,
+                        });
                         continue;
                     }
                 };
@@ -607,8 +611,7 @@ mod search_tests {
     use std::time::Instant;
 
     use sovera_vfs::{
-        BackendCaps, ConflictPolicy, Entry, LocalBackend, RemoveMode, VfsBackend, VfsError,
-        VfsPath,
+        BackendCaps, ConflictPolicy, Entry, LocalBackend, RemoveMode, VfsBackend, VfsError, VfsPath,
     };
     use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -902,11 +905,13 @@ mod search_tests {
     async fn grep_report_keeps_matches_around_unreadable_file_and_subtree() {
         let directory = tempfile::tempdir().expect("temp directory");
         std::fs::write(directory.path().join("good.txt"), b"needle\n").expect("write good");
-        std::fs::write(directory.path().join("blocked.txt"), b"needle\n")
-            .expect("write blocked");
+        std::fs::write(directory.path().join("blocked.txt"), b"needle\n").expect("write blocked");
         std::fs::create_dir(directory.path().join("secret")).expect("create secret dir");
-        std::fs::write(directory.path().join("secret").join("inner.txt"), b"needle\n")
-            .expect("write inner");
+        std::fs::write(
+            directory.path().join("secret").join("inner.txt"),
+            b"needle\n",
+        )
+        .expect("write inner");
         std::fs::create_dir(directory.path().join("sub")).expect("create sub dir");
         std::fs::write(directory.path().join("sub").join("also.txt"), b"needle\n")
             .expect("write also");
@@ -919,7 +924,10 @@ mod search_tests {
 
         let paths: Vec<&str> = report.matches.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths.len(), 2, "{paths:?}");
-        assert!(paths.iter().any(|path| path.ends_with("good.txt")), "{paths:?}");
+        assert!(
+            paths.iter().any(|path| path.ends_with("good.txt")),
+            "{paths:?}"
+        );
         assert!(
             paths.iter().any(|path| path.ends_with("also.txt")),
             "{paths:?}"

@@ -17,15 +17,15 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::SyncSender;
 
+use zip::CompressionMethod;
 use zip::read::ZipArchive;
 use zip::write::{SimpleFileOptions, ZipWriter};
-use zip::CompressionMethod;
 
-use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
+use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
 use crate::{
-    civil_to_unix, read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver,
+    ArchiveError, ArchiveFormat, ChannelReader, FormatDriver, civil_to_unix, read_capped_limited,
 };
 
 /// ZIP container driver.
@@ -323,10 +323,10 @@ impl FormatDriver for ZipDriver {
 #[cfg(test)]
 mod tests {
     use super::ZipDriver;
+    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::index::ArchiveEntryKind;
     use crate::write::WriteEntry;
-    use crate::FormatDriver;
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
 

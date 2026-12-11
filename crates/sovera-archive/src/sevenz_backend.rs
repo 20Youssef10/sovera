@@ -26,7 +26,7 @@ use std::path::Path;
 
 use sevenz_rust2::{ArchiveReader, ArchiveWriter, Password};
 
-use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
+use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
 use crate::{ArchiveError, ArchiveFormat, FormatDriver};
@@ -264,9 +264,9 @@ impl FormatDriver for SevenZDriver {
 #[cfg(test)]
 mod tests {
     use super::SevenZDriver;
+    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::write::WriteEntry;
-    use crate::FormatDriver;
 
     #[test]
     fn sevenz_round_trip_preserves_content() {

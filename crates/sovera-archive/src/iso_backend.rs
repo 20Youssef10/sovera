@@ -23,9 +23,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::guard::{normalize_entry_name, validate_entry_name, Limits, VerifiedReader};
+use crate::guard::{Limits, VerifiedReader, normalize_entry_name, validate_entry_name};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
-use crate::{civil_to_unix, read_capped_limited, ArchiveError, ArchiveFormat, FormatDriver};
+use crate::{ArchiveError, ArchiveFormat, FormatDriver, civil_to_unix, read_capped_limited};
 
 /// Bytes per ISO9660 sector.
 const SECTOR: u64 = 2048;
@@ -375,9 +375,9 @@ impl FormatDriver for IsoDriver {
 #[cfg(test)]
 mod tests {
     use super::IsoDriver;
+    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::index::ArchiveEntryKind;
-    use crate::FormatDriver;
 
     #[test]
     fn iso_reader_indexes_and_reads_testkit_image() {
