@@ -23,16 +23,38 @@ const BINARY: &str = "./target/debug/sovera";
 const FIXTURE: &str = "pty-fixture.txt";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Finds the `sovera` binary from the workspace root or from this crate's
-/// directory (Cargo runs integration tests with the package root as cwd).
+/// Finds the `sovera` binary as an *absolute* path.
+///
+/// The absolute form matters: portable-pty resolves a relative program
+/// path against the child cwd it computes (the builder cwd, or `$HOME`
+/// when unset) — never against this test process's cwd — so a relative
+/// candidate that passes `is_file()` here can still fail to spawn with
+/// "doesn't exist on the filesystem". Cargo sets `CARGO_BIN_EXE_sovera`
+/// only for binaries defined in the package under test (this package has
+/// none; the binary belongs to `sovera-term`), so it is a bonus source,
+/// not the mechanism: the test binary's own location
+/// (`<target>/<profile>/deps/pty-<hash>`, with `sovera` beside `deps/`)
+/// and the manifest directory are the reliable anchors, and the winner
+/// is canonicalised before spawning.
 fn binary_path() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(BINARY),
-        PathBuf::from("../target/debug/sovera"),
-        PathBuf::from("../../target/debug/sovera"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/sovera"),
-    ];
-    candidates.into_iter().find(|path| path.is_file())
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::var("CARGO_BIN_EXE_sovera") {
+        candidates.push(PathBuf::from(exe));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(profile_dir) = exe.parent().and_then(|deps| deps.parent())
+    {
+        candidates.push(profile_dir.join("sovera"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/sovera"));
+    candidates.push(PathBuf::from(BINARY));
+    candidates.push(PathBuf::from("../target/debug/sovera"));
+    candidates.push(PathBuf::from("../../target/debug/sovera"));
+    let found = candidates.into_iter().find(|path| path.is_file())?;
+    Some(match std::fs::canonicalize(&found) {
+        Ok(absolute) => absolute,
+        Err(_) => found,
+    })
 }
 
 /// Reads at most [`MAX_OUTPUT_BYTES`] from a PTY master.
