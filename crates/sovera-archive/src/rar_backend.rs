@@ -24,6 +24,11 @@ mod imp {
     pub(crate) struct RarDriver;
 
     fn map_error(error: impl std::fmt::Display) -> ArchiveError {
+        // Encrypted detection proper is typed at index time via
+        // `FileHeader::is_encrypted` (see `index`); this conversion only
+        // covers open/header/read failures, where the unrar error surface
+        // used here exposes no typed encrypted signal to match on, so the
+        // substring test is a documented last-resort fallback (audit L-11).
         let detail = error.to_string();
         let lower = detail.to_lowercase();
         if lower.contains("password") || lower.contains("encrypt") {
@@ -88,6 +93,11 @@ mod imp {
                     codec: "rar".to_owned(),
                     offset: i as u64,
                     read_only: true,
+                    // RAR is read-only here and the driver does not
+                    // surface POSIX modes or link targets.
+                    mode: None,
+                    link_target: None,
+                    link_is_hard: false,
                 });
             }
             Ok(index)
@@ -283,9 +293,9 @@ mod tests {
     #[cfg(feature = "rar")]
     #[test]
     fn rar_driver_lists_and_reads_hand_built_store_archive() {
-        use crate::FormatDriver;
         use crate::guard::Limits;
         use crate::rar_backend::RarDriver;
+        use crate::FormatDriver;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sample.rar");
@@ -311,9 +321,9 @@ mod tests {
     #[cfg(feature = "rar")]
     #[test]
     fn rar_duplicate_names_read_the_last_occurrence() {
-        use crate::FormatDriver;
         use crate::guard::Limits;
         use crate::rar_backend::RarDriver;
+        use crate::FormatDriver;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dup.rar");
@@ -339,9 +349,9 @@ mod tests {
     fn rar_stub_refuses_without_the_feature() {
         #[cfg(not(feature = "rar"))]
         {
-            use crate::FormatDriver;
             use crate::guard::Limits;
             use crate::rar_backend::RarDriver;
+            use crate::FormatDriver;
 
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("sample.rar");

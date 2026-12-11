@@ -20,8 +20,9 @@
 //! archive is fsynced (file and parent directory) and rename-swapped over
 //! the source, and the index is rebuilt. A crash therefore leaves either the
 //! old archive intact or an orphan temp file that the next mount cleans up.
-//! Rewriting needs free space at least the size of the source
-//! ([`ArchiveError::NoSpace`]).
+//! Rewriting needs free space at least the size of the source beside it;
+//! short space surfaces as [`ArchiveError::NoSpace`] during the rewrite
+//! (available bytes are not pre-verified — see [`crate::write`]).
 //!
 //! Every entry read is counted through [`guard::CountingReader`] and must
 //! produce exactly the indexed size. Mounts refuse unsafe entry names

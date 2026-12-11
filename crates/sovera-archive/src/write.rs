@@ -10,17 +10,36 @@
 //! directory, and rename-swaps it over the source before the index is
 //! rebuilt. Crash safety: at every instant the source path holds either the
 //! complete old archive or the complete new one; a crash mid-repack leaves
-//! an orphan `*.sovera-tmp-*` file that the next mount deletes. Free space
-//! of at least the source size is probed up front ([`ArchiveError::NoSpace`]
-//! is checked before any copying).
+//! an orphan `*.sovera-tmp-*` file that the next mount deletes. The repack
+//! temp probe only proves the temp file can be created beside the source:
+//! the standard library offers no portable free-space query
+//! (`std::fs::metadata` reports file metadata, not filesystem capacity)
+//! and no platform dependency is taken for one, so available bytes are
+//! *not* verified against the source size up front (audit M-4). A short
+//! filesystem surfaces as [`ArchiveError::NoSpace`] while the replacement
+//! archive is being written, before the swap, leaving the source intact.
 //!
 //! `RemoveMode::Trash` and `Permanent` both repack-exclude the entry: an
 //! archive has no recycle bin. Renames and copies are repacks too.
-//! Symlink entries do not survive a repack as links (their recorded bytes
-//! are copied as regular file content where the container had any);
-//! read-only formats never reach this module.
+//! Untouched entries keep their recorded modification time and POSIX mode
+//! where the driver reports them, and link entries are rewritten as links
+//! where the format can represent them: tar writes symlink/hardlink
+//! records (targets already recorded at index time), zip writes symlink
+//! entries (target converted from recorded bytes; hard links have no zip
+//! representation and become regular files). 7z rewrites entries with
+//! driver defaults (no mtime/mode/link metadata is surfaced there);
+//! read-only formats never reach this module (audit M-23).
+//!
+//! Repack residual (audits H-7/M-7, deliberately not fixed here): a repack
+//! still materialises every untouched entry into a `Vec<WriteEntry>`
+//! before writing (peak memory ≈ total uncompressed size, now bounded by
+//! the mount per-entry/total caps rather than unbounded), and tar repacks
+//! re-scan the source per entry, which is quadratic CPU on compressed
+//! tars. A single-pass streaming repack needs a new per-driver streaming
+//! write API, which is a larger redesign than this hardening slice.
 
 use std::collections::HashSet;
+use std::future::Future as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -35,7 +54,7 @@ use crate::mount::{ArchiveMount, index_archive};
 use crate::{ArchiveError, driver_for};
 
 /// One entry of a rewritten archive: `data` is the full uncompressed content
-/// (empty for directories).
+/// (empty for directories and links).
 #[derive(Debug, Clone)]
 pub(crate) struct WriteEntry {
     /// Normalised inner path.
@@ -44,6 +63,26 @@ pub(crate) struct WriteEntry {
     pub data: Vec<u8>,
     /// Whether this is a directory entry.
     pub is_dir: bool,
+    /// Original modification time (Unix seconds) to restore on rewrite,
+    /// when the source entry reported one; `None` asks the driver for
+    /// its default (audit M-23).
+    pub modified: Option<i64>,
+    /// POSIX mode bits to restore on rewrite, when known; `None` keeps
+    /// the driver's default permissions.
+    pub mode: Option<u32>,
+    /// Link target for symlink/hardlink entries to be written as links;
+    /// `None` writes a regular file (or directory) with `data`.
+    pub link_target: Option<String>,
+    /// Whether a link entry is a hard link rather than a symbolic link.
+    pub link_is_hard: bool,
+}
+
+/// Interprets recorded entry bytes as a link target (zip stores symlink
+/// targets as entry content): the bytes must be non-empty valid UTF-8.
+pub(crate) fn link_target_from_bytes(data: &[u8]) -> Option<String> {
+    String::from_utf8(data.to_vec())
+        .ok()
+        .filter(|target| !target.is_empty())
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -222,11 +261,16 @@ pub(crate) fn repack(
     let source = mount.source_path().to_path_buf();
     let dest = temp_archive_path(&source, mount.oid());
 
-    // Free-space probe first (ADR-0017 risks): creating the journal file
-    // fails fast with NoSpace instead of after copying everything.
-    // create_new refuses a pre-planted symlink at the predictable temp
-    // name; the probe is then removed so the driver's own create_new
-    // output create is the exclusive one (audit M-4).
+    // Temp-create probe first: creating the file fails fast if the
+    // directory is unwritable (and with NoSpace on a metadata-full
+    // filesystem) instead of after copying everything. This does *not*
+    // verify available bytes against the source size — std has no
+    // portable free-space query and no platform dependency is taken for
+    // one (audit M-4); a short filesystem fails as NoSpace during
+    // write_archive below, before any swap. create_new refuses a
+    // pre-planted symlink at the predictable temp name; the probe is
+    // then removed so the driver's own create_new output create is the
+    // exclusive one.
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -252,8 +296,12 @@ pub(crate) fn repack(
                 name: entry.inner,
                 data: Vec::new(),
                 is_dir: true,
+                modified: entry.modified,
+                mode: entry.mode,
+                link_target: None,
+                link_is_hard: false,
             }),
-            ArchiveEntryKind::File | ArchiveEntryKind::Symlink => {
+            ArchiveEntryKind::File => {
                 // Each read_entry opens and drops its own source handle(s)
                 // before returning, so no source reader is alive when the
                 // swap runs below.
@@ -270,7 +318,52 @@ pub(crate) fn repack(
                     name: entry.inner,
                     data,
                     is_dir: false,
+                    modified: entry.modified,
+                    mode: entry.mode,
+                    link_target: None,
+                    link_is_hard: false,
                 });
+            }
+            ArchiveEntryKind::Symlink => {
+                // Preserve the link where the indexed entry recorded its
+                // target (tar); where it did not (zip stores targets as
+                // entry bytes), convert the recorded bytes when they are
+                // a usable target, else keep the previous behaviour of
+                // copying the recorded bytes as a regular file (audit M-23).
+                if let Some(target) = entry.link_target.clone() {
+                    entries.push(WriteEntry {
+                        name: entry.inner,
+                        data: Vec::new(),
+                        is_dir: false,
+                        modified: entry.modified,
+                        mode: entry.mode,
+                        link_target: Some(target),
+                        link_is_hard: entry.link_is_hard,
+                    });
+                } else {
+                    let data = driver
+                        .read_entry(&source, &entry, mount.limits().max_entry_bytes)
+                        .map_err(|error| {
+                            with_context(
+                                &format!("read entry `{}` from", entry.inner),
+                                &source,
+                                error,
+                            )
+                        })?;
+                    let (data, link_target) = match link_target_from_bytes(&data) {
+                        Some(target) => (Vec::new(), Some(target)),
+                        None => (data, None),
+                    };
+                    entries.push(WriteEntry {
+                        name: entry.inner,
+                        data,
+                        is_dir: false,
+                        modified: entry.modified,
+                        mode: entry.mode,
+                        link_target,
+                        link_is_hard: false,
+                    });
+                }
             }
         }
     }
@@ -317,27 +410,41 @@ pub(crate) fn repack(
 
 /// The async writer behind `VfsBackend::open_write` for archive mounts.
 ///
-/// Bytes land in a journal temp file beside the source; `shutdown` flushes,
-/// closes the journal writer, and then commits the repack. The commit runs
-/// synchronously inside the shutdown poll (bounded by the archive's size)
-/// rather than through a detached task, so a closed writer always implies a
-/// visible result. Closing the writer before the repack matters on Windows:
-/// an open handle in the directory can block the rename-swap (and removing
-/// the journal file afterwards).
+/// Bytes land in a journal temp file beside the source; `shutdown` flushes
+/// and then commits the repack on the blocking pool: the first shutdown
+/// poll spawns the commit with `spawn_blocking` and later polls drive its
+/// join handle, returning `Pending` in between, so no async executor
+/// thread ever runs the repack (audit H-8 — `VfsBackend::open_write`
+/// offers no other commit hook; `AsyncWrite::poll_shutdown` driving the
+/// handle is that path). The commit task syncs and closes the journal
+/// writer before reading it back and repacking: closing before the repack
+/// matters on Windows, where an open handle in the directory can block
+/// the rename-swap (and removing the journal file afterwards). Dropping
+/// the writer while a commit is in flight detaches the task, which runs
+/// the repack to completion; dropping it after a *failed* commit renames
+/// the retained journal to a `.sovera-recovery-` sibling (see
+/// `recovery_path`) instead of deleting it, and retrying `shutdown`
+/// re-attempts the commit from the same journal.
 ///
 /// The journal is held as a plain `std::fs::File`, not `tokio::fs::File`:
 /// dropping a tokio fs handle only *enqueues* the close on the blocking
 /// pool, which raced the subsequent read/rename steps on Windows. A std
-/// handle writes synchronously in `poll_write` (same bounded-poll tradeoff
-/// as the commit itself) and closes synchronously on drop, so by the time
-/// the repack runs no journal handle exists. Dropping without shutdown
-/// abandons the journal file, which the next mount's orphan cleanup removes.
+/// handle writes synchronously in `poll_write` (a bounded-poll tradeoff
+/// for individual writes; the commit itself no longer runs in a poll, and
+/// the handle is moved into the commit task and closed there). Dropping
+/// without any shutdown attempt abandons the journal file, which the next
+/// mount's orphan cleanup removes.
 pub(crate) struct PendingWrite {
     file: Option<std::fs::File>,
     temp_path: PathBuf,
     mount: Arc<ArchiveMount>,
     inner_name: String,
     committed: bool,
+    /// In-flight commit task, driven by `poll_shutdown`.
+    commit_handle: Option<tokio::task::JoinHandle<Result<(), ArchiveError>>>,
+    /// Whether a commit attempt has failed (journal retained; `Drop`
+    /// renames it for recovery instead of deleting it).
+    commit_failed: bool,
 }
 
 /// Reads a journal temp file, refusing to accumulate more than
@@ -367,6 +474,73 @@ fn read_journal_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ArchiveEr
     Ok(data)
 }
 
+/// Path a failed commit's journal is renamed to on drop: the
+/// `.sovera-tmp-` marker becomes `.sovera-recovery-`, so the next mount's
+/// orphan cleanup (which matches the tmp prefix for that source) leaves
+/// the recoverable journal beside the archive instead of deleting it.
+fn recovery_path(temp_path: &Path) -> PathBuf {
+    let file_name = temp_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".to_owned());
+    let renamed = file_name.replace(".sovera-tmp-", ".sovera-recovery-");
+    match temp_path.parent() {
+        Some(parent) => parent.join(renamed),
+        None => PathBuf::from(renamed),
+    }
+}
+
+/// The blocking half of a [`PendingWrite`] commit: sync and close the
+/// journal writer, budget-read the journal, repack, and remove the
+/// journal on success. On failure the journal temp is left in place so a
+/// retried shutdown can re-attempt the commit from the same bytes.
+fn commit_journal(
+    mount: Arc<ArchiveMount>,
+    journal: Option<std::fs::File>,
+    temp_path: &Path,
+    inner_name: &str,
+) -> Result<(), ArchiveError> {
+    // Sync and *really* close the journal writer before reading it back
+    // and repacking: std File drop closes the handle synchronously, so
+    // no journal handle survives into the rename-swap.
+    if let Some(file) = journal {
+        file.sync_all()
+            .map_err(|error| io_context("sync journal temp", temp_path, error))?;
+        drop(file);
+    }
+    // Budget the journal read from the mount caps before reading: the
+    // new entry must fit the per-entry cap and keep the archive total
+    // under its cap (net of any entry it replaces).
+    let limits = mount.limits().clone();
+    let snapshot = mount.snapshot();
+    let replaced = snapshot
+        .lookup(inner_name)
+        .map(|entry| entry.size)
+        .unwrap_or(0);
+    let budget = limits
+        .max_total_uncompressed_bytes
+        .saturating_sub(snapshot.total_uncompressed().saturating_sub(replaced))
+        .min(limits.max_entry_bytes);
+    let data = read_journal_capped(temp_path, budget)?;
+    // repack installs the rebuilt index under the write lock. A brand-new
+    // entry carries no recorded mtime/mode, so the driver defaults apply.
+    repack(
+        &mount,
+        vec![WriteEntry {
+            name: inner_name.to_owned(),
+            data,
+            is_dir: false,
+            modified: None,
+            mode: None,
+            link_target: None,
+            link_is_hard: false,
+        }],
+        &HashSet::new(),
+    )?;
+    let _ = std::fs::remove_file(temp_path);
+    Ok(())
+}
+
 impl PendingWrite {
     /// Creates the journal temp file for a new entry write.
     ///
@@ -388,44 +562,9 @@ impl PendingWrite {
             mount,
             inner_name,
             committed: false,
+            commit_handle: None,
+            commit_failed: false,
         })
-    }
-
-    fn commit(&mut self) -> Result<(), ArchiveError> {
-        // Sync and *really* close the journal writer before reading it back
-        // and repacking: std File drop closes the handle synchronously, so
-        // no journal handle survives into the rename-swap.
-        if let Some(file) = self.file.take() {
-            file.sync_all()
-                .map_err(|error| io_context("sync journal temp", &self.temp_path, error))?;
-            drop(file);
-        }
-        // Budget the journal read from the mount caps before reading:
-        // the new entry must fit the per-entry cap and keep the archive
-        // total under its cap (net of any entry it replaces).
-        let limits = self.mount.limits().clone();
-        let snapshot = self.mount.snapshot();
-        let replaced = snapshot
-            .lookup(&self.inner_name)
-            .map(|entry| entry.size)
-            .unwrap_or(0);
-        let budget = limits
-            .max_total_uncompressed_bytes
-            .saturating_sub(snapshot.total_uncompressed().saturating_sub(replaced))
-            .min(limits.max_entry_bytes);
-        let data = read_journal_capped(&self.temp_path, budget)?;
-        // repack installs the rebuilt index under the write lock.
-        repack(
-            &self.mount,
-            vec![WriteEntry {
-                name: self.inner_name.clone(),
-                data,
-                is_dir: false,
-            }],
-            &HashSet::new(),
-        )?;
-        let _ = std::fs::remove_file(&self.temp_path);
-        Ok(())
     }
 }
 
@@ -454,7 +593,7 @@ impl AsyncWrite for PendingWrite {
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.committed {
             return Poll::Ready(Ok(()));
@@ -464,29 +603,108 @@ impl AsyncWrite for PendingWrite {
         {
             return Poll::Ready(Err(error));
         }
-        // commit() syncs and synchronously closes the journal writer before
-        // reading it back and running the repack (see commit()). Only a
-        // successful commit marks the writer committed: a failed commit
-        // must stay retryable rather than report success on the next
-        // shutdown poll (audit M-6).
-        match this.commit() {
-            Ok(()) => {
+        // First shutdown poll spawns the commit on the blocking pool
+        // (moving the journal handle with it); later polls drive the
+        // join handle. The repack itself never runs in this poll
+        // (audit H-8). Only a successful commit marks the writer
+        // committed: a failed commit surfaces its error, retains the
+        // journal, and a retried shutdown re-attempts from it (audit M-6).
+        if this.commit_handle.is_none() {
+            let mount = Arc::clone(&this.mount);
+            let journal = this.file.take();
+            let temp_path = this.temp_path.clone();
+            let inner_name = this.inner_name.clone();
+            this.commit_handle = Some(tokio::task::spawn_blocking(move || {
+                commit_journal(mount, journal, &temp_path, &inner_name)
+            }));
+        }
+        let outcome = {
+            let Some(handle) = this.commit_handle.as_mut() else {
+                return Poll::Pending;
+            };
+            Pin::new(handle).poll(cx)
+        };
+        match outcome {
+            Poll::Ready(Ok(Ok(()))) => {
+                this.commit_handle = None;
                 this.committed = true;
                 Poll::Ready(Ok(()))
             }
-            Err(error) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                error.to_string(),
-            ))),
+            Poll::Ready(Ok(Err(error))) => {
+                this.commit_handle = None;
+                this.commit_failed = true;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{error}; journal retained at {} for retry",
+                        this.temp_path.display()
+                    ),
+                )))
+            }
+            Poll::Ready(Err(join_error)) => {
+                this.commit_handle = None;
+                this.commit_failed = true;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "commit task failed: {join_error}; journal retained at {} for retry",
+                        this.temp_path.display()
+                    ),
+                )))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = self.file.take();
-            let _ = std::fs::remove_file(&self.temp_path);
+        if self.committed {
+            return;
         }
+        let _ = self.file.take();
+        if self.commit_handle.is_some() {
+            // Commit still running on the blocking pool (detached by
+            // dropping the handle): it owns the journal now — removes
+            // it on success, leaves it in place on failure.
+            return;
+        }
+        if self.commit_failed {
+            // Failed commit: keep the journal recoverable beside the
+            // source under a name the orphan cleanup does not match.
+            let _ = std::fs::rename(&self.temp_path, recovery_path(&self.temp_path));
+            return;
+        }
+        // Never shut down: abandon the partial journal write.
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recovery_path;
+    use std::path::Path;
+
+    #[test]
+    fn recovery_path_escapes_the_orphan_cleanup_prefix() {
+        let temp = Path::new("/tmp/pack.zip.sovera-tmp-deadbeef-42-0");
+        let recovery = recovery_path(temp);
+        assert_eq!(
+            recovery.file_name().expect("file name").to_string_lossy(),
+            "pack.zip.sovera-recovery-deadbeef-42-0"
+        );
+        assert_eq!(
+            recovery.parent().expect("parent"),
+            temp.parent().expect("parent")
+        );
+        // The renamed journal no longer carries the tmp marker prefix a
+        // mount's orphan cleanup matches for this source.
+        assert!(
+            !recovery
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .starts_with("pack.zip.sovera-tmp-")
+        );
     }
 }

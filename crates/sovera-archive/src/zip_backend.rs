@@ -7,21 +7,25 @@
 //! Encrypted entries refuse the whole mount ([`ArchiveError::Encrypted`]).
 //! Repacking recompresses untouched entries with deflate rather than copying
 //! their compressed bytes; byte-for-byte compressed identity is not promised.
+//! Repacks preserve per-entry modification times (DOS 2-second resolution)
+//! and Unix modes where recorded, and symlink entries are rewritten as
+//! symlinks (target taken from the recorded entry bytes). Hard links have
+//! no zip representation and are rewritten as regular files (audit M-23).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::SyncSender;
 
-use zip::CompressionMethod;
 use zip::read::ZipArchive;
 use zip::write::{SimpleFileOptions, ZipWriter};
+use zip::CompressionMethod;
 
-use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
+use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
 use crate::{
-    ArchiveError, ArchiveFormat, ChannelReader, FormatDriver, civil_to_unix, read_capped_limited,
+    civil_to_unix, read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver,
 };
 
 /// ZIP container driver.
@@ -29,13 +33,86 @@ pub(crate) struct ZipDriver;
 
 impl From<zip::result::ZipError> for ArchiveError {
     fn from(error: zip::result::ZipError) -> Self {
-        let detail = error.to_string();
-        let lower = detail.to_lowercase();
-        if lower.contains("password") || lower.contains("encrypt") {
-            ArchiveError::Encrypted
-        } else {
-            ArchiveError::Io(detail)
+        // Typed first: genuine I/O failures pass through as Io carrying
+        // the io error text. Encrypted detection proper is typed via
+        // `ZipFile::encrypted()` at index and read time; the substring
+        // test below is only a last-resort fallback for archive-level
+        // errors raised before any entry handle exists, where the zip
+        // crate exposes no typed encrypted signal to match on (audit L-11).
+        match error {
+            zip::result::ZipError::Io(io_error) => ArchiveError::Io(io_error.to_string()),
+            other => {
+                let detail = other.to_string();
+                let lower = detail.to_lowercase();
+                if lower.contains("password") || lower.contains("encrypt") {
+                    ArchiveError::Encrypted
+                } else {
+                    ArchiveError::Io(detail)
+                }
+            }
         }
+    }
+}
+
+/// Converts Unix seconds to civil `(year, month, day, hour, minute,
+/// second)` fields, restricted to the DOS date range zip can store
+/// (1980–2107); `None` outside it. Inverse of [`crate::civil_to_unix`]
+/// (Howard Hinnant's algorithms, euclid form for negative inputs).
+fn civil_from_unix(unix_seconds: i64) -> Option<(i32, u8, u8, u8, u8, u8)> {
+    let days = unix_seconds.div_euclid(86_400);
+    let seconds_of_day = unix_seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    if !(1980..=2107).contains(&year) {
+        return None;
+    }
+    Some((
+        year as i32,
+        month as u8,
+        day as u8,
+        (seconds_of_day / 3_600) as u8,
+        ((seconds_of_day % 3_600) / 60) as u8,
+        (seconds_of_day % 60) as u8,
+    ))
+}
+
+/// Zip DOS timestamp for `unix_seconds`, when in range.
+fn zip_date_time(unix_seconds: i64) -> Option<zip::DateTime> {
+    let (year, month, day, hour, minute, second) = civil_from_unix(unix_seconds)?;
+    zip::DateTime::from_date_and_time(year, month, day, hour, minute, second).ok()
+}
+
+/// Full Unix mode (with file-type bits) for a regular-file entry whose
+/// recorded mode may be permission bits only (e.g. carried from tar).
+fn zip_regular_mode(mode: u32) -> u32 {
+    if mode & 0o170000 == 0 {
+        0o100000 | mode
+    } else {
+        mode
+    }
+}
+
+/// Full Unix mode for a directory entry.
+fn zip_dir_mode(mode: u32) -> u32 {
+    0o040000 | (mode & 0o7777)
+}
+
+/// Full Unix symlink mode for a link entry.
+fn zip_link_mode(mode: Option<u32>) -> u32 {
+    match mode {
+        Some(mode) if mode & 0o170000 == 0o120000 => mode,
+        Some(mode) => 0o120000 | (mode & 0o7777),
+        None => 0o120777,
     }
 }
 
@@ -142,6 +219,11 @@ impl FormatDriver for ZipDriver {
                     codec: codec_label(file.compression()),
                     offset: i as u64,
                     read_only: false,
+                    mode: file.unix_mode(),
+                    // Zip symlink targets are the entry bytes; converted
+                    // to a link target at repack time.
+                    link_target: None,
+                    link_is_hard: false,
                 }
             };
             limits.check_entry_size(entry.size)?;
@@ -205,11 +287,31 @@ impl FormatDriver for ZipDriver {
             .compression_method(CompressionMethod::Deflated)
             .large_file(true);
         for entry in entries {
+            // Restore recorded mtime/mode where known; unknown entries
+            // keep the previous defaults (audit M-23).
+            let mut options = file_options;
+            if let Some(modified) = entry.modified
+                && let Some(date_time) = zip_date_time(modified)
+            {
+                options = options.last_modified_time(date_time);
+            }
             if entry.is_dir {
+                if let Some(mode) = entry.mode {
+                    options = options.unix_permissions(zip_dir_mode(mode));
+                }
                 let name = entry.name.trim_end_matches('/');
-                writer.add_directory(name, file_options)?;
+                writer.add_directory(name, options)?;
+            } else if let Some(target) = &entry.link_target
+                && !entry.link_is_hard
+            {
+                options = options.unix_permissions(zip_link_mode(entry.mode));
+                writer.start_file(entry.name.clone(), options)?;
+                writer.write_all(target.as_bytes())?;
             } else {
-                writer.start_file(entry.name.clone(), file_options)?;
+                if let Some(mode) = entry.mode {
+                    options = options.unix_permissions(zip_regular_mode(mode));
+                }
+                writer.start_file(entry.name.clone(), options)?;
                 writer.write_all(&entry.data)?;
             }
         }
@@ -221,10 +323,10 @@ impl FormatDriver for ZipDriver {
 #[cfg(test)]
 mod tests {
     use super::ZipDriver;
-    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::index::ArchiveEntryKind;
     use crate::write::WriteEntry;
+    use crate::FormatDriver;
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
 
@@ -242,16 +344,28 @@ mod tests {
                 name: "top.txt".into(),
                 data: b"top".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "dir/blob.bin".into(),
                 data: payload.clone(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "dir".into(),
                 data: Vec::new(),
                 is_dir: true,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         ZipDriver.write_archive(&path, &entries).expect("write zip");
@@ -320,11 +434,19 @@ mod tests {
                 name: "a.txt".into(),
                 data: b"first".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "a.txt".into(),
                 data: b"second-longer".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         ZipDriver
@@ -354,5 +476,62 @@ mod tests {
             ZipDriver.index(&path, &tight),
             Err(crate::ArchiveError::BombLimit(_))
         ));
+    }
+
+    #[test]
+    fn civil_from_unix_matches_known_datetimes() {
+        use super::civil_from_unix;
+        // DOS epoch and a known even-second timestamp (DOS stores
+        // seconds / 2, so round-trip assertions use even seconds).
+        assert_eq!(civil_from_unix(315_532_800), Some((1980, 1, 1, 0, 0, 0)));
+        assert_eq!(
+            civil_from_unix(1_700_000_000),
+            Some((2023, 11, 14, 22, 13, 20))
+        );
+        assert_eq!(
+            civil_from_unix(1_704_112_214),
+            Some((2024, 1, 1, 12, 30, 14))
+        );
+        // Before the DOS range there is no zip timestamp to restore.
+        assert_eq!(civil_from_unix(0), None);
+    }
+
+    #[test]
+    fn zip_round_trip_preserves_mode_mtime_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("meta.zip");
+        let entries = vec![
+            WriteEntry {
+                name: "run.sh".into(),
+                data: b"#!/bin/sh\n".to_vec(),
+                is_dir: false,
+                modified: Some(1_700_000_000),
+                mode: Some(0o100755),
+                link_target: None,
+                link_is_hard: false,
+            },
+            WriteEntry {
+                name: "link".into(),
+                data: Vec::new(),
+                is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: Some("run.sh".to_owned()),
+                link_is_hard: false,
+            },
+        ];
+        ZipDriver.write_archive(&path, &entries).expect("write zip");
+        let index = ZipDriver.index(&path, &Limits::default()).expect("index");
+        let run = index.lookup("run.sh").expect("run entry");
+        assert_eq!(run.modified, Some(1_700_000_000));
+        assert_eq!(run.mode.map(|mode| mode & 0o7777), Some(0o755));
+        let link = index.lookup("link").expect("link entry");
+        assert_eq!(link.kind, ArchiveEntryKind::Symlink);
+        assert_eq!(
+            ZipDriver
+                .read_entry(&path, link, Limits::default().max_entry_bytes)
+                .expect("read link target bytes"),
+            b"run.sh"
+        );
     }
 }

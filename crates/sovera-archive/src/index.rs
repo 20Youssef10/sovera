@@ -49,6 +49,20 @@ pub struct ArchiveEntry {
     /// Whether writes to this entry are refused (always true in read-only
     /// formats).
     pub read_only: bool,
+    /// POSIX permission/type bits when the driver reports them (zip unix
+    /// mode, tar header mode); `None` where the container has no such
+    /// field or the driver does not surface it (7z/rar/iso). Internal:
+    /// carried so a repack can preserve modes without widening the
+    /// public entry shape further (audit M-23).
+    pub(crate) mode: Option<u32>,
+    /// Link target for symlink/hardlink entries when the container
+    /// records one as text (tar); `None` for regular files and for
+    /// containers that store the target as entry bytes (zip — converted
+    /// at repack time) or do not surface it.
+    pub(crate) link_target: Option<String>,
+    /// Whether a link entry is a hard link rather than a symbolic link
+    /// (tar records both; the public kind collapses them to `Symlink`).
+    pub(crate) link_is_hard: bool,
 }
 
 /// A direct child of an indexed directory.
@@ -224,6 +238,9 @@ mod tests {
             codec: "test".to_owned(),
             offset: 0,
             read_only: false,
+            mode: None,
+            link_target: None,
+            link_is_hard: false,
         }
     }
 

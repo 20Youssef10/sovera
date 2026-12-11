@@ -12,6 +12,12 @@
 //! semantics identical. Entry names must be valid UTF-8: lossy decoding
 //! can collapse distinct names onto one index entry, so non-UTF-8 names
 //! refuse the mount with [`ArchiveError::UnsafeEntry`].
+//!
+//! Repacks preserve per-entry mtime and POSIX mode from the indexed
+//! headers, and symlink/hardlink entries are rewritten as link records
+//! when their target was recorded as UTF-8 at index time; a link whose
+//! target was not valid UTF-8 falls back to a regular file carrying its
+//! recorded (empty) bytes, as before (audit M-23).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,10 +26,10 @@ use std::sync::mpsc::SyncSender;
 
 use tar::{Archive, Builder, EntryType, Header};
 
-use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
+use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
-use crate::{ArchiveError, ArchiveFormat, ChannelReader, FormatDriver, read_capped_limited};
+use crate::{read_capped_limited, ArchiveError, ArchiveFormat, ChannelReader, FormatDriver};
 
 /// Outer compression of a tar stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,17 +106,36 @@ fn write_tar<W: Write>(writer: W, entries: &[WriteEntry]) -> Result<(), ArchiveE
     let mut builder = Builder::new(writer);
     for entry in entries {
         let mut header = Header::new_gnu();
-        header.set_size(entry.data.len() as u64);
-        header.set_mtime(0);
-        if entry.is_dir {
-            header.set_entry_type(EntryType::Directory);
+        // Restore the recorded mtime/mode where the source entry carried
+        // them; unknown entries keep the previous defaults (mtime 0,
+        // header-default mode) rather than inventing values (audit M-23).
+        header.set_mtime(
+            entry
+                .modified
+                .filter(|mtime| *mtime > 0)
+                .map_or(0, |mtime| mtime as u64),
+        );
+        if let Some(mode) = entry.mode {
+            header.set_mode(mode & 0o7777);
         }
-        let path = if entry.is_dir {
-            format!("{}/", entry.name.trim_end_matches('/'))
+        if entry.is_dir {
+            header.set_size(0);
+            header.set_entry_type(EntryType::Directory);
+            let path = format!("{}/", entry.name.trim_end_matches('/'));
+            builder.append_data(&mut header, path, io::empty())?;
+        } else if let Some(target) = &entry.link_target {
+            header.set_size(0);
+            header.set_entry_type(if entry.link_is_hard {
+                EntryType::Link
+            } else {
+                EntryType::Symlink
+            });
+            header.set_link_name(target.as_str())?;
+            builder.append_data(&mut header, entry.name.clone(), io::empty())?;
         } else {
-            entry.name.clone()
-        };
-        builder.append_data(&mut header, path, entry.data.as_slice())?;
+            header.set_size(entry.data.len() as u64);
+            builder.append_data(&mut header, entry.name.clone(), entry.data.as_slice())?;
+        }
     }
     builder.finish()?;
     builder.into_inner()?;
@@ -211,6 +236,12 @@ impl FormatDriver for TarDriver {
                 .ok()
                 .filter(|mtime| *mtime > 0)
                 .map(|mtime| mtime as i64);
+            let mode = entry.header().mode().ok();
+            let link_is_hard = entry.header().entry_type() == EntryType::Link;
+            let link_target = entry
+                .header()
+                .link_name_bytes()
+                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
             index.insert(ArchiveEntry {
                 inner,
                 kind,
@@ -219,6 +250,9 @@ impl FormatDriver for TarDriver {
                 codec: self.codec.label().to_owned(),
                 offset: entry.raw_header_position(),
                 read_only: false,
+                mode,
+                link_target,
+                link_is_hard,
             });
         }
         Ok(index)
@@ -324,16 +358,28 @@ mod tests {
                 name: "a.txt".into(),
                 data: b"alpha".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "x/y.bin".into(),
                 data: vec![7u8; 5000],
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "x".into(),
                 data: Vec::new(),
                 is_dir: true,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         driver.write_archive(&path, &entries).expect("write tar");
@@ -448,11 +494,19 @@ mod tests {
                 name: "a.txt".into(),
                 data: b"first".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "a.txt".into(),
                 data: b"second-longer".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         driver
@@ -512,6 +566,10 @@ mod tests {
                     name: "a.txt".into(),
                     data: b"multi-member".to_vec(),
                     is_dir: false,
+                    modified: None,
+                    mode: None,
+                    link_target: None,
+                    link_is_hard: false,
                 }],
             )
             .expect("write plain tar");
@@ -539,5 +597,57 @@ mod tests {
                 .expect("read a"),
             b"multi-member"
         );
+    }
+
+    #[test]
+    fn tar_round_trip_preserves_mode_mtime_and_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("meta.tar");
+        let driver = TarDriver {
+            codec: TarCodec::Plain,
+        };
+        let entries = vec![
+            WriteEntry {
+                name: "run.sh".into(),
+                data: b"#!/bin/sh\n".to_vec(),
+                is_dir: false,
+                modified: Some(1_700_000_000),
+                mode: Some(0o755),
+                link_target: None,
+                link_is_hard: false,
+            },
+            WriteEntry {
+                name: "sym".into(),
+                data: Vec::new(),
+                is_dir: false,
+                modified: Some(1_700_000_000),
+                mode: Some(0o777),
+                link_target: Some("run.sh".to_owned()),
+                link_is_hard: false,
+            },
+            WriteEntry {
+                name: "hard".into(),
+                data: Vec::new(),
+                is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: Some("run.sh".to_owned()),
+                link_is_hard: true,
+            },
+        ];
+        driver.write_archive(&path, &entries).expect("write tar");
+        let index = driver.index(&path, &Limits::default()).expect("index tar");
+        let run = index.lookup("run.sh").expect("run entry");
+        assert_eq!(run.kind, ArchiveEntryKind::File);
+        assert_eq!(run.modified, Some(1_700_000_000));
+        assert_eq!(run.mode, Some(0o755));
+        let sym = index.lookup("sym").expect("symlink entry");
+        assert_eq!(sym.kind, ArchiveEntryKind::Symlink);
+        assert_eq!(sym.link_target.as_deref(), Some("run.sh"));
+        assert!(!sym.link_is_hard);
+        let hard = index.lookup("hard").expect("hardlink entry");
+        assert_eq!(hard.kind, ArchiveEntryKind::Symlink);
+        assert_eq!(hard.link_target.as_deref(), Some("run.sh"));
+        assert!(hard.link_is_hard);
     }
 }

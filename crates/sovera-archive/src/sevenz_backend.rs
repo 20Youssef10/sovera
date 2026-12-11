@@ -13,7 +13,11 @@
 //! order to the requested entry — for solid archives the bytes before the
 //! target must be decompressed to reach it, which the driver does and
 //! discards (counted, capped). Writing pushes one archive entry per file
-//! (LZMA2, the crate default) with names stored verbatim.
+//! (LZMA2, the crate default) with names stored verbatim. This driver does
+//! not preserve per-entry mtime/mode/link metadata on repack: sevenz
+//! timestamps are not converted at index time and no POSIX mode or link
+//! kind is surfaced, so rewritten entries take driver defaults (audit
+//! M-23; zip/tar preserve theirs).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -22,7 +26,7 @@ use std::path::Path;
 
 use sevenz_rust2::{ArchiveReader, ArchiveWriter, Password};
 
-use crate::guard::{CountingReader, Limits, normalize_entry_name, validate_entry_name};
+use crate::guard::{normalize_entry_name, validate_entry_name, CountingReader, Limits};
 use crate::index::{ArchiveEntry, ArchiveEntryKind, ArchiveIndex};
 use crate::write::WriteEntry;
 use crate::{ArchiveError, ArchiveFormat, FormatDriver};
@@ -31,6 +35,13 @@ use crate::{ArchiveError, ArchiveFormat, FormatDriver};
 pub(crate) struct SevenZDriver;
 
 fn map_error(error: sevenz_rust2::Error) -> ArchiveError {
+    // Encrypted detection proper is typed at index time via
+    // `Archive::is_file_encrypted` (see `index`); this conversion only
+    // covers header/open/stream failures, where sevenz-rust2 surfaces no
+    // typed encrypted signal this driver can match on, so the substring
+    // test is a documented last-resort fallback (audit L-11). The bzip2
+    // substring likewise only labels the known unsupported-codec failure
+    // from the `compress`-only feature set.
     let detail = error.to_string();
     let lower = detail.to_lowercase();
     if lower.contains("password") || lower.contains("encrypt") {
@@ -87,11 +98,16 @@ impl FormatDriver for SevenZDriver {
                 kind,
                 size: file.size(),
                 // sevenz-rust2 timestamps (NtTime) are not converted here;
-                // they stay unknown rather than guessed.
+                // they stay unknown rather than guessed. The driver does
+                // not surface POSIX modes or link targets either, so a
+                // repack rewrites 7z entries with driver defaults (M-23).
                 modified: None,
                 codec: "7z".to_owned(),
                 offset: i as u64,
                 read_only: false,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             });
         }
         Ok(index)
@@ -248,9 +264,9 @@ impl FormatDriver for SevenZDriver {
 #[cfg(test)]
 mod tests {
     use super::SevenZDriver;
-    use crate::FormatDriver;
     use crate::guard::Limits;
     use crate::write::WriteEntry;
+    use crate::FormatDriver;
 
     #[test]
     fn sevenz_round_trip_preserves_content() {
@@ -261,11 +277,19 @@ mod tests {
                 name: "a.txt".into(),
                 data: b"alpha sevenz".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "d/b.bin".into(),
                 data: vec![42u8; 4096],
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         SevenZDriver
@@ -300,11 +324,19 @@ mod tests {
                 name: "a.txt".into(),
                 data: b"first".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
             WriteEntry {
                 name: "a.txt".into(),
                 data: b"second-longer".to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             },
         ];
         SevenZDriver

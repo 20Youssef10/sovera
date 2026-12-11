@@ -43,7 +43,14 @@ static NESTED_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `(length, modified)` of a mount's source file when its index was
 /// built; compared on later reads/repacks so an externally replaced
 /// archive fails loudly instead of serving wrong-entry reads from a
-/// stale index (audit M-29).
+/// stale index (audit M-29). This is deliberately the whole stamp: std
+/// exposes no portable inode-change time (`Metadata::modified` is
+/// portable; ctime exists only behind `std::os::unix` extensions and
+/// `Metadata::created` is a birth time some filesystems cannot report),
+/// so a stronger stamp would need platform-specific code for marginal
+/// gain. A same-length replacement landing within the filesystem's
+/// mtime resolution can still evade it — revalidation is fail-loud for
+/// ordinary external repacks, not a content hash.
 type SourceStamp = (u64, Option<SystemTime>);
 
 /// Snapshot stamp for `path`, if it can be stat'ed.
@@ -562,6 +569,10 @@ mod tests {
                 name: (*name).to_owned(),
                 data: (*data).to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             })
             .collect();
         ZipDriver
@@ -631,6 +642,10 @@ mod tests {
                     name: n,
                     data,
                     is_dir: false,
+                    modified: None,
+                    mode: None,
+                    link_target: None,
+                    link_is_hard: false,
                 })
                 .collect();
             ZipDriver
@@ -681,6 +696,9 @@ mod tests {
             codec: "test".to_owned(),
             offset: 0,
             read_only: false,
+            mode: None,
+            link_target: None,
+            link_is_hard: false,
         });
         // Ratio is 100x over a 1-byte file — over the ratio threshold —
         // and the tightened total cap refuses it independently anyway.

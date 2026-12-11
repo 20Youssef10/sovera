@@ -345,6 +345,10 @@ impl VfsBackend for ArchiveBackend {
                     name: dir.clone(),
                     data: Vec::new(),
                     is_dir: true,
+                    modified: None,
+                    mode: None,
+                    link_target: None,
+                    link_is_hard: false,
                 });
             }
         }
@@ -352,6 +356,10 @@ impl VfsBackend for ArchiveBackend {
             name: inner,
             data: Vec::new(),
             is_dir: true,
+            modified: None,
+            mode: None,
+            link_target: None,
+            link_is_hard: false,
         });
         self.apply_repack(upserts, &HashSet::new()).await
     }
@@ -431,15 +439,46 @@ impl VfsBackend for ArchiveBackend {
                     name: new_name,
                     data: Vec::new(),
                     is_dir: true,
+                    modified: entry.modified,
+                    mode: entry.mode,
+                    link_target: None,
+                    link_is_hard: false,
                 }),
+                ArchiveEntryKind::Symlink if entry.link_target.is_some() => {
+                    upserts.push(WriteEntry {
+                        name: new_name,
+                        data: Vec::new(),
+                        is_dir: false,
+                        modified: entry.modified,
+                        mode: entry.mode,
+                        link_target: entry.link_target.clone(),
+                        link_is_hard: entry.link_is_hard,
+                    });
+                }
                 _ => {
                     let data = self
                         .read_entry_bytes(entry, self.mount.limits().max_buffered_entry_bytes)
                         .await?;
+                    // Zip symlinks record their target as entry bytes:
+                    // preserve the link when the bytes convert (audit
+                    // M-23); other entries move as regular files carrying
+                    // their recorded mtime/mode.
+                    let (data, link_target) = if entry.kind == ArchiveEntryKind::Symlink {
+                        match crate::write::link_target_from_bytes(&data) {
+                            Some(target) => (Vec::new(), Some(target)),
+                            None => (data, None),
+                        }
+                    } else {
+                        (data, None)
+                    };
                     upserts.push(WriteEntry {
                         name: new_name,
                         data,
                         is_dir: false,
+                        modified: entry.modified,
+                        mode: entry.mode,
+                        link_target,
+                        link_is_hard: false,
                     });
                 }
             }
@@ -523,6 +562,11 @@ impl VfsBackend for ArchiveBackend {
                 name: target_inner,
                 data,
                 is_dir: false,
+                // A copy carries the source entry's mtime/mode (audit M-23).
+                modified: source.modified,
+                mode: source.mode,
+                link_target: None,
+                link_is_hard: false,
             }],
             &removals,
         )
@@ -702,6 +746,10 @@ mod tests {
                 name: (*name).to_owned(),
                 data: (*data).to_vec(),
                 is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
             })
             .collect();
         ZipDriver
@@ -869,6 +917,117 @@ mod tests {
                 .create_dir(&VfsPath::archive(&oid, "newdir"), false)
                 .await,
             Err(VfsError::Unsupported(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tar_repack_preserves_mode_mtime_and_links() {
+        use crate::index::ArchiveEntryKind;
+        use crate::tar_backend::TarDriver;
+        use crate::{ArchiveFormat, guard::Limits};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pack.tar");
+        let entries = vec![
+            WriteEntry {
+                name: "run.sh".into(),
+                data: b"#!/bin/sh\n".to_vec(),
+                is_dir: false,
+                modified: Some(1_700_000_000),
+                mode: Some(0o755),
+                link_target: None,
+                link_is_hard: false,
+            },
+            WriteEntry {
+                name: "sym".into(),
+                data: Vec::new(),
+                is_dir: false,
+                modified: Some(1_700_000_000),
+                mode: Some(0o777),
+                link_target: Some("run.sh".to_owned()),
+                link_is_hard: false,
+            },
+            WriteEntry {
+                name: "other.txt".into(),
+                data: b"other".to_vec(),
+                is_dir: false,
+                modified: None,
+                mode: None,
+                link_target: None,
+                link_is_hard: false,
+            },
+        ];
+        TarDriver::for_format(ArchiveFormat::Tar)
+            .write_archive(&path, &entries)
+            .expect("write tar fixture");
+
+        let registry = ArchiveRegistry::new();
+        let mount = registry
+            .mount(&path.to_string_lossy())
+            .await
+            .expect("mount tar");
+        let oid = mount.oid().to_owned();
+        let backend = mount.backend();
+
+        // Renaming one file repacks the whole archive; untouched entries
+        // (and the renamed entry) must keep recorded metadata (audit M-23).
+        backend
+            .rename(
+                &VfsPath::archive(&oid, "run.sh"),
+                &VfsPath::archive(&oid, "moved.sh"),
+            )
+            .await
+            .expect("rename triggers repack");
+
+        let meta = backend
+            .metadata(&VfsPath::archive(&oid, "moved.sh"))
+            .await
+            .expect("moved metadata");
+        assert_eq!(meta.modified, Some(1_700_000_000));
+
+        let snapshot = mount.snapshot();
+        let sym = snapshot.lookup("sym").expect("symlink survives repack");
+        assert_eq!(sym.kind, ArchiveEntryKind::Symlink);
+        assert_eq!(sym.link_target.as_deref(), Some("run.sh"));
+        assert_eq!(sym.mode, Some(0o777));
+
+        let driver = TarDriver::for_format(ArchiveFormat::Tar);
+        let index = driver
+            .index(&path, &Limits::default())
+            .expect("reindex rewritten tar");
+        let moved = index.lookup("moved.sh").expect("moved entry");
+        assert_eq!(moved.mode, Some(0o755));
+        assert_eq!(moved.modified, Some(1_700_000_000));
+    }
+
+    #[tokio::test]
+    async fn failed_commit_surfaces_error_and_creates_nothing() {
+        // The journal is removed externally before shutdown, so the
+        // commit on the blocking pool fails: shutdown must surface the
+        // error (not report success) and no entry may appear (audit H-8).
+        let (dir, registry, oid) = mounted_zip().await;
+        let backend = registry.backend_for(&oid).expect("backend");
+        let new_file = VfsPath::archive(&oid, "dir/new.txt");
+        let mut writer = backend.open_write(&new_file).await.expect("open_write");
+        writer.write_all(b"fresh").await.expect("write");
+        writer.flush().await.expect("flush");
+
+        let journals: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".sovera-tmp-"))
+            })
+            .collect();
+        assert_eq!(journals.len(), 1, "exactly one journal temp expected");
+        std::fs::remove_file(&journals[0]).expect("remove journal");
+
+        assert!(writer.shutdown().await.is_err(), "commit must fail");
+        assert!(matches!(
+            backend.metadata(&new_file).await,
+            Err(VfsError::NotFound(_))
         ));
     }
 }
