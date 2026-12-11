@@ -372,9 +372,7 @@ impl Store {
             .tx
             .send(AuditMsg::Flush(ack_tx))
             .map_err(unavailable_writer)?;
-        ack_rx
-            .recv()
-            .map_err(|_| unavailable_writer::<()>() )?;
+        ack_rx.recv().map_err(|_| unavailable_writer::<()>())?;
         let mut slot = queue
             .error
             .lock()
@@ -439,25 +437,25 @@ fn spawn_audit_writer(conn: Arc<Mutex<Connection>>) -> Option<AuditQueue> {
         .spawn({
             let error = Arc::clone(&error);
             move || {
-            while let Ok(message) = rx.recv() {
-                match message {
-                    AuditMsg::Row {
-                        action,
-                        detail,
-                        created_at,
-                    } => {
-                        let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Err(write_error) =
-                            append_audit_conn(&conn, &action, &detail, created_at)
-                        {
-                            record_audit_error(&error, write_error.to_string());
+                while let Ok(message) = rx.recv() {
+                    match message {
+                        AuditMsg::Row {
+                            action,
+                            detail,
+                            created_at,
+                        } => {
+                            let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Err(write_error) =
+                                append_audit_conn(&conn, &action, &detail, created_at)
+                            {
+                                record_audit_error(&error, write_error.to_string());
+                            }
+                        }
+                        AuditMsg::Flush(ack) => {
+                            let _ = ack.send(());
                         }
                     }
-                    AuditMsg::Flush(ack) => {
-                        let _ = ack.send(());
-                    }
                 }
-            }
             }
         })
         .ok()?;
