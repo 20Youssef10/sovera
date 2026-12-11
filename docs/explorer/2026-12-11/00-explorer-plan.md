@@ -52,6 +52,16 @@ release jobs requires it — report first if so); no local builds/tests
 facts (Slint responsive APIs, MediaStore trash API levels, SAF scoped
 storage rules, GitHub runner labels) from official docs, cite sources.
 
+## Implementation log
+
+- 2026-12-11: brainstorm closed (01–06 committed; CI archs implemented
+  and proven on runs 48844247932/48844345101). Owner said "continue" —
+  proceeding on adopted defaults (synthesis D1–D10; overrides still
+  welcome). Batch 1 launched: S0 trash trait (vfs), StorageRoots
+  registry (core), Desktop Home + sidebar RootId (gui) under a fixed
+  roots API contract. Android Local/Library slices follow once the
+  roots/router API lands.
+
 Defaults adopted where spec is ambiguous (flagged in 01 for owner override):
 "Desks" = Desktop folders; "dual-app storage" = per-app storage browsing
 (`Android/data/<pkg>`) plus secondary-volume app storage; "System" =
