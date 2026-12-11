@@ -829,7 +829,12 @@ async fn run_js_entry(
 /// the audit chain through the gateway (`ext.op.before` /
 /// `ext.op.after` with the operation kind and primary path), so face
 /// operations driven while extensions are installed leave the same
-/// hash-chained record as extension host calls. The decision itself
+/// hash-chained record as extension host calls. The appends are
+/// queued on the store's FIFO audit writer and flushed before chain
+/// verification and on shutdown: the decision path itself performs
+/// no audit IO, so a slow commit can never consume the hook budget
+/// (a process death before the flush may lose queued rows — these
+/// rows are observability only; no veto policy exists yet). The decision itself
 /// remains `Allow` by construction: `OpContext` carries no
 /// invoking-extension identity, so there is no per-extension veto
 /// policy to enforce yet — registering the hook is observability,
@@ -852,14 +857,14 @@ impl OpHook for ExtensionHooks {
     fn before_op(&self, ctx: &OpContext) -> HookDecision {
         self.0
             .gateway()
-            .audit("ext.op.before", &format!("{} {} allow", ctx.op, ctx.path));
+            .audit_queued("ext.op.before", &format!("{} {} allow", ctx.op, ctx.path));
         HookDecision::Allow
     }
 
     fn after_op(&self, ctx: &OpContext) -> HookDecision {
         self.0
             .gateway()
-            .audit("ext.op.after", &format!("{} {} allow", ctx.op, ctx.path));
+            .audit_queued("ext.op.after", &format!("{} {} allow", ctx.op, ctx.path));
         HookDecision::Allow
     }
 }

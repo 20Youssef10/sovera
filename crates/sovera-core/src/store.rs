@@ -27,7 +27,7 @@
 //! chain, which verification then reports as broken.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -100,7 +100,27 @@ pub enum StoreError {
 /// single-writing-*process* assumption for the audit chain still
 /// applies across processes (see the module docs).
 pub struct Store {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    audit_queue: Option<AuditQueue>,
+}
+
+/// FIFO queue feeding the background audit writer (see
+/// [`Store::append_audit_queued`]). The writer thread owns a clone of
+/// the connection arc and appends queued rows in enqueue order, so the
+/// hash chain stays single-writer and internally ordered even though
+/// the rows are written off the caller's path.
+struct AuditQueue {
+    tx: mpsc::Sender<AuditMsg>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+enum AuditMsg {
+    Row {
+        action: String,
+        detail: String,
+        created_at: i64,
+    },
+    Flush(mpsc::Sender<()>),
 }
 
 impl Store {
@@ -134,11 +154,13 @@ impl Store {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        let store = Self {
-            conn: Mutex::new(conn),
-        };
-        store.lock().execute_batch(SCHEMA).map_err(sql)?;
-        Ok(store)
+        let conn = Arc::new(Mutex::new(conn));
+        conn.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .execute_batch(SCHEMA)
+            .map_err(sql)?;
+        let audit_queue = spawn_audit_writer(Arc::clone(&conn));
+        Ok(Self { conn, audit_queue })
     }
 
     /// Locks the connection for one operation, recovering the inner
@@ -266,17 +288,60 @@ impl Store {
     /// fails, and [`StoreError::Io`] when the system clock cannot be read.
     pub fn append_audit(&self, action: &str, detail: &str) -> Result<i64, StoreError> {
         let created_at = unix_now()?;
-        let conn = self.lock();
-        let prev_hash = last_audit_hash(&conn)?;
-        let hash = audit_hash(&prev_hash, action, detail, created_at);
+        self.append_audit_at(action, detail, created_at)
+    }
 
-        conn.execute(
-            "INSERT INTO audit (prev_hash, hash, action, detail, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![prev_hash, hash, action, detail, created_at],
-        )
-        .map_err(sql)?;
-        Ok(conn.last_insert_rowid())
+    fn append_audit_at(
+        &self,
+        action: &str,
+        detail: &str,
+        created_at: i64,
+    ) -> Result<i64, StoreError> {
+        let conn = self.lock();
+        append_audit_conn(&conn, action, detail, created_at)
+    }
+
+    /// Queues an audit row on the FIFO audit writer instead of
+    /// appending synchronously, returning immediately. Rows land in
+    /// enqueue order (single writer thread, same connection lock and
+    /// hash chain as [`Store::append_audit`]) and are flushed
+    /// deterministically before [`Store::verify_audit_chain`], on
+    /// [`Store::flush_audit_queue`], and as the store is dropped.
+    ///
+    /// This is for observability rows whose writers must not stall on
+    /// the commit (extension-hook decisions): a process death before
+    /// the flush loses queued rows. Synchronous callers that need a
+    /// row durable before proceeding keep using
+    /// [`Store::append_audit`]; grant/revoke writes never take this
+    /// path. Falls back to a synchronous append when no writer thread
+    /// could be spawned.
+    pub fn append_audit_queued(&self, action: &str, detail: &str) {
+        let Ok(created_at) = unix_now() else {
+            return;
+        };
+        match &self.audit_queue {
+            Some(queue) => {
+                let _ = queue.tx.send(AuditMsg::Row {
+                    action: action.to_owned(),
+                    detail: detail.to_owned(),
+                    created_at,
+                });
+            }
+            None => {
+                let _ = self.append_audit_at(action, detail, created_at);
+            }
+        }
+    }
+
+    /// Blocks until every audit row queued so far has been appended
+    /// (FIFO barrier). No-op when no writer thread is running.
+    pub fn flush_audit_queue(&self) {
+        if let Some(queue) = &self.audit_queue {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if queue.tx.send(AuditMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
     }
 
     /// Recomputes the audit chain and reports whether it is intact.
@@ -285,6 +350,9 @@ impl Store {
     /// `false`: verification fails closed, so a database that cannot be read is
     /// never reported as trustworthy.
     pub fn verify_audit_chain(&self) -> bool {
+        // Queued rows are part of the chain once flushed; verify only
+        // ever reports over committed rows, never a partial queue.
+        self.flush_audit_queue();
         self.verify_audit_chain_inner().unwrap_or(false)
     }
 
@@ -319,6 +387,71 @@ impl Store {
 /// or the genesis hash when the chain is empty. Split out as a free
 /// helper so [`Store::append_audit`] can read the tail and insert under
 /// a single lock acquisition (the store mutex is not re-entrant).
+/// Spawns the FIFO audit writer for `conn`. Returns `None` when the
+/// thread cannot be spawned; queued appends then fall back to the
+/// synchronous path in [`Store::append_audit_queued`].
+fn spawn_audit_writer(conn: Arc<Mutex<Connection>>) -> Option<AuditQueue> {
+    let (tx, rx) = mpsc::channel::<AuditMsg>();
+    let handle = std::thread::Builder::new()
+        .name("sovera-audit-writer".to_owned())
+        .spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    AuditMsg::Row {
+                        action,
+                        detail,
+                        created_at,
+                    } => {
+                        let conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let _ = append_audit_conn(&conn, &action, &detail, created_at);
+                    }
+                    AuditMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(AuditQueue {
+        tx,
+        handle: Some(handle),
+    })
+}
+
+/// Appends one audit row on an already-locked connection, chaining to
+/// the current head hash read under the same lock.
+fn append_audit_conn(
+    conn: &Connection,
+    action: &str,
+    detail: &str,
+    created_at: i64,
+) -> Result<i64, StoreError> {
+    let prev_hash = last_audit_hash(conn)?;
+    let hash = audit_hash(&prev_hash, action, detail, created_at);
+    conn.execute(
+        "INSERT INTO audit (prev_hash, hash, action, detail, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![prev_hash, hash, action, detail, created_at],
+    )
+    .map_err(sql)?;
+    Ok(conn.last_insert_rowid())
+}
+
+impl Drop for Store {
+    /// Drains queued audit rows through the writer thread (channel
+    /// close still delivers already-queued rows in order) and joins
+    /// it, so a clean shutdown loses nothing that was queued.
+    fn drop(&mut self) {
+        if let Some(queue) = self.audit_queue.take() {
+            let AuditQueue { tx, handle } = queue;
+            drop(tx);
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 fn last_audit_hash(conn: &Connection) -> Result<String, StoreError> {
     let found: Option<String> = conn
         .query_row(

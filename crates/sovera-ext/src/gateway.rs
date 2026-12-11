@@ -723,6 +723,17 @@ impl CapabilityGateway {
         let _ = self.store.append_audit(action, detail);
     }
 
+    /// Queues an observability audit row on the store's FIFO audit
+    /// writer and returns immediately (see
+    /// `Store::append_audit_queued`): rows flush in order before
+    /// chain verification and on store shutdown. Reserved for
+    /// hook-decision records, whose writers must not stall on the
+    /// commit inside a budgeted hook call; invoke/deny records above
+    /// stay synchronous.
+    pub fn audit_queued(&self, action: &str, detail: &str) {
+        self.store.append_audit_queued(action, detail);
+    }
+
     /// Checks whether extension `ext_id` may exercise `capability` on
     /// `scope` (a path, a URL, or a literal such as `palette`).
     ///
