@@ -581,7 +581,7 @@ pub(crate) fn sql(err: rusqlite::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GENESIS_PREV_HASH, Store};
+    use super::{AuditQueue, GENESIS_PREV_HASH, Store};
 
     #[test]
     fn genesis_hash_is_sixty_four_zeros() {
