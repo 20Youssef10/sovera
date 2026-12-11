@@ -283,9 +283,13 @@ impl FormatDriver for ZipDriver {
         // create_new: never write through a pre-planted symlink at dest.
         let file = OpenOptions::new().write(true).create_new(true).open(dest)?;
         let mut writer = ZipWriter::new(file);
+        // Stamp Unix system on every entry: zip defaults to Dos on
+        // Windows hosts, whose readers then ignore the stored Unix
+        // mode (synthesising 0o664), losing recorded permissions.
         let file_options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
-            .large_file(true);
+            .large_file(true)
+            .system(zip::System::Unix);
         for entry in entries {
             // Restore recorded mtime/mode where known; unknown entries
             // keep the previous defaults (audit M-23).

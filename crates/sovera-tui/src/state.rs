@@ -296,12 +296,17 @@ impl PaneState {
         // position: a mark whose entry is merely filtered out survives (but
         // does not resolve while invisible); a mark whose entry is gone is
         // dropped so a later file of the same name cannot inherit it.
-        let live: BTreeSet<VfsPath> = self
-            .all_entries
-            .iter()
-            .map(|entry| entry_path(&self.root, &entry.name))
-            .collect();
-        self.marked.retain(|path| live.contains(path));
+        // Building the live identity set costs a path join + BTree
+        // insert per entry; with nothing marked there is nothing to
+        // prune (always the case for a fresh pane), so skip it.
+        if !self.marked.is_empty() {
+            let live: BTreeSet<VfsPath> = self
+                .all_entries
+                .iter()
+                .map(|entry| entry_path(&self.root, &entry.name))
+                .collect();
+            self.marked.retain(|path| live.contains(path));
+        }
     }
 
     /// Moves the cursor by `delta` entries, saturating at both ends.
