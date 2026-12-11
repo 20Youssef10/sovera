@@ -127,12 +127,7 @@ where
         let _ = started_tx.send(());
         call(&*hook)
     });
-    let timed_out = || {
-        format!(
-            "{what} hook timed out after {}ms",
-            HOOK_BUDGET.as_millis()
-        )
-    };
+    let timed_out = || format!("{what} hook timed out after {}ms", HOOK_BUDGET.as_millis());
     match tokio::time::timeout(HOOK_BUDGET, started_rx).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return Err(format!("{what} hook panicked")),
