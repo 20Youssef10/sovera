@@ -230,3 +230,39 @@ msgstr "Esta carpeta está vacía"
 
 msgid "Choose a folder"
 msgstr "Elegir una carpeta"
+
+msgid "Home"
+msgstr "Inicio"
+
+msgid "Home view"
+msgstr "Vista de inicio"
+
+msgid "Pictures"
+msgstr "Imágenes"
+
+msgid "Music"
+msgstr "Música"
+
+msgid "Videos"
+msgstr "Vídeos"
+
+msgid "PARTITIONS"
+msgstr "PARTICIONES"
+
+msgid "PRIMARY FOLDERS"
+msgstr "CARPETAS PRINCIPALES"
+
+msgid "NETWORK"
+msgstr "RED"
+
+msgid "Network"
+msgstr "Red"
+
+msgid "TRASH"
+msgstr "PAPELERA"
+
+msgid "Recycle Bin"
+msgstr "Papelera de reciclaje"
+
+msgid "Open {}"
+msgstr "Abrir {}"

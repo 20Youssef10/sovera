@@ -230,3 +230,39 @@ msgstr "Dieser Ordner ist leer"
 
 msgid "Choose a folder"
 msgstr "Ordner auswählen"
+
+msgid "Home"
+msgstr "Startseite"
+
+msgid "Home view"
+msgstr "Startansicht"
+
+msgid "Pictures"
+msgstr "Bilder"
+
+msgid "Music"
+msgstr "Musik"
+
+msgid "Videos"
+msgstr "Videos"
+
+msgid "PARTITIONS"
+msgstr "PARTITIONEN"
+
+msgid "PRIMARY FOLDERS"
+msgstr "HAUPTORDNER"
+
+msgid "NETWORK"
+msgstr "NETZWERK"
+
+msgid "Network"
+msgstr "Netzwerk"
+
+msgid "TRASH"
+msgstr "PAPIERKORB"
+
+msgid "Recycle Bin"
+msgstr "Papierkorb"
+
+msgid "Open {}"
+msgstr "Öffnen {}"

@@ -10,7 +10,78 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use sovera_core::roots::{RootAvailability, RootEntry, RootId};
+
 use crate::{GuiAction, GuiError, GuiSnapshot};
+
+/// Back/forward stack sentinel for the Home view.
+///
+/// Home is a view, not a directory, so it cannot be represented by a root
+/// path string without colliding with a real `/` listing (partitions may
+/// legitimately root at `/`). Navigation pushes this sentinel when leaving
+/// Home; popping it restores the Home view and never becomes `root` or a
+/// tab entry.
+const HOME_STACK_ENTRY: &str = "sovera://home";
+
+/// The Home landing sections, in visual order (Explorer desktop slice 1).
+///
+/// One flattened enumeration of [`GuiApp::home_section_entries`] drives both
+/// the section models and Home keyboard navigation, so the highlighted row,
+/// the `j`/`k` clamp and `l`/Enter activation can never disagree about
+/// which entry a selection index names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeSection {
+    QuickAccess,
+    Partitions,
+    PrimaryFolders,
+    Network,
+    Trash,
+}
+
+/// Fixed order of the primary user folders wherever they are listed
+/// (sidebar Quick Access mirrors are Slint-side; the Home catalogue
+/// projection uses this order rather than catalogue order).
+fn primary_folder_order(id: &RootId) -> Option<usize> {
+    match id {
+        RootId::Home => Some(0),
+        RootId::Desktop => Some(1),
+        RootId::Documents => Some(2),
+        RootId::Downloads => Some(3),
+        RootId::Pictures => Some(4),
+        RootId::Music => Some(5),
+        RootId::Videos => Some(6),
+        RootId::Trash
+        | RootId::Network
+        | RootId::Volume { .. }
+        | RootId::AndroidPrimary
+        | RootId::AndroidAppStorage
+        | RootId::AndroidData
+        | RootId::AndroidObb => None,
+    }
+}
+
+/// Display label for a root id that has no catalogue entry (status text
+/// only; the label comes from the entry itself whenever one exists).
+fn root_label(id: &RootId) -> String {
+    match id {
+        RootId::Home => String::from("Home"),
+        RootId::Desktop => String::from("Desktop"),
+        RootId::Documents => String::from("Documents"),
+        RootId::Downloads => String::from("Downloads"),
+        RootId::Pictures => String::from("Pictures"),
+        RootId::Music => String::from("Music"),
+        RootId::Videos => String::from("Videos"),
+        RootId::Trash => String::from("Recycle Bin"),
+        RootId::Network => String::from("Network"),
+        RootId::Volume { mount_point } => mount_point.clone(),
+        // Android entries never appear in the desktop catalogue; these
+        // labels only keep the match exhaustive for the Android slice.
+        RootId::AndroidPrimary => String::from("Main storage"),
+        RootId::AndroidAppStorage => String::from("App storage"),
+        RootId::AndroidData => String::from("Android/data"),
+        RootId::AndroidObb => String::from("Android/obb"),
+    }
+}
 
 /// The centre-column views cycled by `NextView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +161,19 @@ pub struct GuiApp {
     pub(crate) extensions: Vec<ExtView>,
     pub(crate) ext_commands: Vec<ExtCommand>,
     pub(crate) quitting: bool,
+    /// Mirror of the core storage-roots catalogue (`discover_roots`),
+    /// seeded by the desktop face wiring. Empty until seeded (headless
+    /// tests and Android seed only what their face needs); `OpenRoot`
+    /// against an empty catalogue reports not-found instead of joining a
+    /// display label onto the current root.
+    pub(crate) roots: Vec<RootEntry>,
+    /// Whether the centre pane shows the Home landing instead of the
+    /// directory listing for `root`. Starts `true` on desktop; any
+    /// successful directory navigation clears it, `OpenHome`/Back to the
+    /// Home sentinel set it. Android never reads it (its face has no
+    /// Home view in this slice), and its seeded default root clears it
+    /// through the ordinary `Open` path.
+    pub(crate) home_open: bool,
 }
 
 impl GuiApp {
@@ -118,6 +202,12 @@ impl GuiApp {
             extensions: Vec::new(),
             ext_commands: Vec::new(),
             quitting: false,
+            roots: Vec::new(),
+            // Desktop launches on the Home landing (FR-DSK-01). `root`
+            // stays "/" so snapshots and the canonical a11y tree keep
+            // their existing shape; the listing for it is simply not
+            // requested while the Home view is showing.
+            home_open: true,
         })
     }
 
@@ -130,6 +220,8 @@ impl GuiApp {
         let target = parsed.as_str().to_owned();
         self.back.clear();
         self.forward.clear();
+        // An explicit root is a directory view, never the Home landing.
+        self.home_open = false;
         self.set_current_root(target, "Root");
         Ok(())
     }
@@ -187,6 +279,88 @@ impl GuiApp {
     /// directly: no manager exists in this state machine.
     pub fn set_extensions(&mut self, extensions: Vec<ExtView>) {
         self.extensions = extensions;
+    }
+
+    /// Replaces the storage-roots mirror with the core catalogue.
+    ///
+    /// The desktop face feeds this from `sovera_core::roots::discover_roots`
+    /// before the first frame (the same mirror pattern as extensions).
+    /// Navigation by root goes through [`GuiAction::OpenRoot`] against
+    /// this catalogue, never through display-label joins.
+    pub fn set_roots(&mut self, roots: Vec<RootEntry>) {
+        self.roots = roots;
+    }
+
+    /// Whether the Home landing (rather than a directory listing) is the
+    /// current centre-pane view.
+    pub fn home_open(&self) -> bool {
+        self.home_open
+    }
+
+    /// Catalogue entries flagged as bookmarks that are neither primary
+    /// folders nor volumes (those have their own sidebar sections), in
+    /// catalogue order. The sidebar renders them under Quick Access after
+    /// the localised primary-folder buttons.
+    pub(crate) fn sidebar_bookmarked_entries(&self) -> Vec<&RootEntry> {
+        self.roots
+            .iter()
+            .filter(|entry| {
+                entry.bookmarked
+                    && primary_folder_order(&entry.id).is_none()
+                    && !matches!(entry.id, RootId::Volume { .. })
+            })
+            .collect()
+    }
+
+    /// Home sections in visual order: Quick Access (bookmarked roots),
+    /// Partitions (volumes), Primary folders (fixed order), Network,
+    /// Trash. This single enumeration backs the Home section models, the
+    /// keyboard clamp and Enter activation, so they cannot drift apart.
+    pub(crate) fn home_section_entries(&self) -> Vec<(HomeSection, &RootEntry)> {
+        let mut entries: Vec<(HomeSection, &RootEntry)> = Vec::new();
+        for entry in &self.roots {
+            if entry.bookmarked {
+                entries.push((HomeSection::QuickAccess, entry));
+            }
+        }
+        for entry in &self.roots {
+            if matches!(entry.id, RootId::Volume { .. }) {
+                entries.push((HomeSection::Partitions, entry));
+            }
+        }
+        let mut primaries: Vec<(usize, &RootEntry)> = self
+            .roots
+            .iter()
+            .filter_map(|entry| primary_folder_order(&entry.id).map(|order| (order, entry)))
+            .collect();
+        primaries.sort_by_key(|(order, _)| *order);
+        let mut seen: Vec<usize> = Vec::new();
+        for (order, entry) in primaries {
+            if !seen.contains(&order) {
+                seen.push(order);
+                entries.push((HomeSection::PrimaryFolders, entry));
+            }
+        }
+        for entry in &self.roots {
+            if matches!(entry.id, RootId::Network) {
+                entries.push((HomeSection::Network, entry));
+            }
+        }
+        for entry in &self.roots {
+            if matches!(entry.id, RootId::Trash) {
+                entries.push((HomeSection::Trash, entry));
+            }
+        }
+        entries
+    }
+
+    /// Root ids in Home visual order, for keyboard navigation (`j`/`k`
+    /// clamp and `l`/Enter activation on the Home view).
+    pub fn home_root_ids(&self) -> Vec<RootId> {
+        self.home_section_entries()
+            .into_iter()
+            .map(|(_, entry)| entry.id.clone())
+            .collect()
     }
 
     /// Row indices marked on this face (long-press on mobile).
@@ -256,7 +430,26 @@ impl GuiApp {
                     self.status = format!("Cannot open '{path}': {error}");
                 }
             },
+            GuiAction::OpenRoot(id) => self.open_root(&id),
+            GuiAction::OpenHome => {
+                if self.home_open {
+                    self.status = String::from("Home: already showing");
+                } else {
+                    self.back.push(self.location_entry());
+                    self.forward.clear();
+                    self.home_open = true;
+                    self.selected = 0;
+                    self.marks.clear();
+                    self.status = String::from("Home");
+                }
+            }
             GuiAction::Up => {
+                if self.home_open {
+                    // Home has no parent directory; say so instead of
+                    // silently listing the startup root.
+                    self.status = String::from("Already at the top level");
+                    return;
+                }
                 let parent = Path::new(self.root.as_str())
                     .parent()
                     .and_then(|value| value.to_str())
@@ -271,16 +464,26 @@ impl GuiApp {
             }
             GuiAction::Back => {
                 if let Some(previous) = self.back.pop() {
-                    self.forward.push(self.root.clone());
-                    self.set_current_root(previous, "Back");
+                    self.forward.push(self.location_entry());
+                    if previous == HOME_STACK_ENTRY {
+                        self.show_home("Back");
+                    } else {
+                        self.home_open = false;
+                        self.set_current_root(previous, "Back");
+                    }
                 } else {
                     self.status = String::from("Nothing to go back to");
                 }
             }
             GuiAction::Forward => {
                 if let Some(next) = self.forward.pop() {
-                    self.back.push(self.root.clone());
-                    self.set_current_root(next, "Forward");
+                    self.back.push(self.location_entry());
+                    if next == HOME_STACK_ENTRY {
+                        self.show_home("Forward");
+                    } else {
+                        self.home_open = false;
+                        self.set_current_root(next, "Forward");
+                    }
                 } else {
                     self.status = String::from("Nothing to go forward to");
                 }
@@ -395,14 +598,117 @@ impl GuiApp {
         }
     }
 
+    /// The stack entry naming the current location: the Home sentinel
+    /// while the Home view shows, otherwise the current root.
+    fn location_entry(&self) -> String {
+        if self.home_open {
+            String::from(HOME_STACK_ENTRY)
+        } else {
+            self.root.clone()
+        }
+    }
+
+    /// Shows the Home view after a Back/Forward pop landed on the Home
+    /// sentinel. `root` keeps its last directory value (the snapshot and
+    /// a11y shapes are unchanged); the face renders Home from
+    /// `home_open`, and the breadcrumb follows it.
+    fn show_home(&mut self, verb: &str) {
+        self.home_open = true;
+        self.selected = 0;
+        self.marks.clear();
+        self.status = format!("{verb}: Home");
+    }
+
     fn navigate_to(&mut self, target: String, verb: &str) {
-        if target == self.root {
+        // From Home, opening the startup root itself is still a real
+        // navigation (a volume may root at "/"), so the already-there
+        // short-circuit only applies inside the directory view.
+        if target == self.root && !self.home_open {
             self.status = format!("{verb}: already at {target}");
             return;
         }
-        self.back.push(self.root.clone());
+        self.back.push(self.location_entry());
         self.forward.clear();
+        self.home_open = false;
         self.set_current_root(target, verb);
+    }
+
+    /// Resolves one catalogue root for activation.
+    ///
+    /// Ready (and read-only) entries with a path navigate straight to the
+    /// resolved path — never a display label joined onto the current
+    /// root. Every other state explains itself in the status line and
+    /// leaves the current location (Home or directory) unchanged:
+    /// grant-needed and revoked name the missing access, missing and
+    /// unmounted say so plainly, and the virtual Trash/Network roots
+    /// report their slice-1 placeholder destinations. The desktop has
+    /// no recycle-bin listing in this slice (the VFS trait has no bin
+    /// operation yet), so Trash must not pretend to open one.
+    fn open_root(&mut self, id: &RootId) {
+        let Some(entry) = self.roots.iter().find(|entry| &entry.id == id) else {
+            self.status = format!("{}: not found", root_label(id));
+            return;
+        };
+        let label = entry.label.clone();
+        let path = entry.path.clone();
+        let needs_grant = matches!(
+            entry.availability,
+            RootAvailability::NeedsGrant | RootAvailability::Revoked
+        );
+        let missing = matches!(entry.availability, RootAvailability::Missing);
+        let unmounted = matches!(entry.availability, RootAvailability::Unmounted);
+        let ready = matches!(
+            entry.availability,
+            RootAvailability::Ready | RootAvailability::ReadOnly
+        );
+        let is_trash = matches!(entry.id, RootId::Trash);
+        let is_network = matches!(entry.id, RootId::Network);
+        if needs_grant {
+            self.status = format!("{label} needs access granted");
+            return;
+        }
+        if missing {
+            self.status = format!("{label}: not found");
+            return;
+        }
+        if unmounted {
+            self.status = format!("{label}: not mounted");
+            return;
+        }
+        if !ready {
+            self.status = format!("{label}: not available");
+            return;
+        }
+        match path {
+            Some(path) => self.navigate_to(path, "Open"),
+            None if is_trash => {
+                self.status = String::from("Recycle Bin is not available yet");
+            }
+            None if is_network => {
+                self.status = String::from("Network is not available yet");
+            }
+            None => {
+                self.status = format!("{label}: not available");
+            }
+        }
+    }
+
+    /// Resolves a face-supplied root key (see `crate::root_id_key`, the
+    /// encoding the Slint models carry) onto [`GuiAction::OpenRoot`]
+    /// semantics. An unknown key — an unseeded catalogue, say — explains
+    /// itself instead of navigating anywhere.
+    pub fn open_root_by_key(&mut self, key: &str) {
+        let id = self
+            .roots
+            .iter()
+            .find(|entry| crate::root_id_key(&entry.id) == key)
+            .map(|entry| entry.id.clone());
+        match id {
+            Some(id) => self.open_root(&id),
+            None => {
+                self.status = String::from("That place is not available");
+            }
+        }
     }
 
     fn set_current_root(&mut self, target: String, verb: &str) {
@@ -438,5 +744,176 @@ mod tests {
         app.set_status(String::from("Ready"));
         assert_eq!(app.snapshot_state().status, "Ready");
         assert_eq!(app.a11y_snapshot().status, "Ready");
+    }
+
+    fn root_entry(
+        id: RootId,
+        label: &str,
+        path: Option<&str>,
+        availability: RootAvailability,
+    ) -> RootEntry {
+        RootEntry {
+            id,
+            label: String::from(label),
+            path: path.map(|path| path.to_owned()),
+            availability,
+            capacity_bytes: None,
+            free_bytes: None,
+            bookmarked: false,
+        }
+    }
+
+    fn app_with_roots(roots: Vec<RootEntry>) -> GuiApp {
+        let mut app = GuiApp::new().unwrap();
+        app.set_roots(roots);
+        app
+    }
+
+    #[test]
+    fn app_starts_on_the_home_view_not_a_root_listing() {
+        let app = GuiApp::new().unwrap();
+
+        assert!(app.home_open(), "launch must land on Home (FR-DSK-01)");
+        // The snapshot root keeps its existing startup value: Home is a
+        // view over it, not a fabricated directory.
+        assert_eq!(app.snapshot_state().root, "/");
+    }
+
+    #[test]
+    fn open_root_ready_navigates_to_the_resolved_path() {
+        let mut app = app_with_roots(vec![root_entry(
+            RootId::Desktop,
+            "Desktop",
+            Some("/home/test/Desktop"),
+            RootAvailability::Ready,
+        )]);
+
+        app.handle_action(GuiAction::OpenRoot(RootId::Desktop));
+
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.root, "/home/test/Desktop");
+        assert!(!app.home_open(), "opening a root leaves the Home view");
+        // Regression guard for the old bare-label defect: the target is
+        // the resolved path, never "/Desktop" joined onto the old root.
+        assert_ne!(snapshot.root, "/Desktop");
+
+        // Back returns to the Home view, not to a "/" listing.
+        app.handle_action(GuiAction::Back);
+        assert!(app.home_open(), "Back from a root must return to Home");
+    }
+
+    #[test]
+    fn open_root_needs_grant_explains_and_stays_put() {
+        let mut app = app_with_roots(vec![root_entry(
+            RootId::Downloads,
+            "Downloads",
+            Some("/home/test/Downloads"),
+            RootAvailability::NeedsGrant,
+        )]);
+
+        app.handle_action(GuiAction::OpenRoot(RootId::Downloads));
+
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.root, "/", "a denied root must not navigate");
+        assert!(app.home_open(), "still on the landing the user came from");
+        assert!(
+            snapshot.status.contains("Downloads")
+                && snapshot.status.contains("needs access granted"),
+            "status must name the missing grant: {}",
+            snapshot.status
+        );
+    }
+
+    #[test]
+    fn open_root_missing_reports_not_found_without_navigating() {
+        let mut app = app_with_roots(vec![root_entry(
+            RootId::Pictures,
+            "Pictures",
+            Some("/home/test/Pictures"),
+            RootAvailability::Missing,
+        )]);
+
+        app.handle_action(GuiAction::OpenRoot(RootId::Pictures));
+
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.root, "/");
+        assert!(
+            snapshot.status.contains("Pictures") && snapshot.status.contains("not found"),
+            "status must distinguish missing from empty: {}",
+            snapshot.status
+        );
+    }
+
+    #[test]
+    fn open_root_volume_id_round_trips_by_key_and_by_id() {
+        let volume = RootId::Volume {
+            mount_point: String::from("/mnt/data"),
+        };
+        let mut app = app_with_roots(vec![root_entry(
+            volume.clone(),
+            "/mnt/data",
+            Some("/mnt/data"),
+            RootAvailability::Ready,
+        )]);
+
+        // The Slint-facing key encoding must round-trip a volume id.
+        let key = crate::root_id_key(&volume);
+        assert_eq!(key, "volume:/mnt/data");
+        app.open_root_by_key(&key);
+        assert_eq!(app.snapshot_state().root, "/mnt/data");
+
+        // And the typed action resolves the same entry directly.
+        app.handle_action(GuiAction::Back);
+        assert!(app.home_open());
+        app.handle_action(GuiAction::OpenRoot(volume));
+        assert_eq!(app.snapshot_state().root, "/mnt/data");
+    }
+
+    #[test]
+    fn open_root_trash_without_a_path_reports_its_placeholder() {
+        let mut app = app_with_roots(vec![root_entry(
+            RootId::Trash,
+            "Recycle Bin",
+            None,
+            RootAvailability::Ready,
+        )]);
+
+        app.handle_action(GuiAction::OpenRoot(RootId::Trash));
+
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.root, "/", "the placeholder must not navigate");
+        assert_eq!(snapshot.status, "Recycle Bin is not available yet");
+    }
+
+    #[test]
+    fn open_home_from_a_directory_then_back_restores_it() {
+        let mut app = GuiApp::new().unwrap();
+        app.set_root("/home/test").unwrap();
+        assert!(!app.home_open());
+
+        app.handle_action(GuiAction::OpenHome);
+        assert!(app.home_open(), "OpenHome shows the landing");
+        // Home has no parent: Up explains instead of listing "/".
+        app.handle_action(GuiAction::Up);
+        assert_eq!(app.snapshot_state().status, "Already at the top level");
+
+        app.handle_action(GuiAction::Back);
+        assert!(!app.home_open(), "Back leaves Home for the directory");
+        assert_eq!(app.snapshot_state().root, "/home/test");
+    }
+
+    #[test]
+    fn open_root_unknown_id_reports_not_found() {
+        let mut app = GuiApp::new().unwrap();
+
+        app.handle_action(GuiAction::OpenRoot(RootId::Videos));
+
+        let snapshot = app.snapshot_state();
+        assert_eq!(snapshot.root, "/");
+        assert!(
+            snapshot.status.contains("Videos") && snapshot.status.contains("not found"),
+            "an unseeded catalogue must explain itself: {}",
+            snapshot.status
+        );
     }
 }

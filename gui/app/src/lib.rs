@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel};
 use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_ID_BASE};
+use sovera_core::roots::{RootEntry, RootId};
+
+use state::HomeSection;
 use sovera_theme::ThemeTokens;
 use thiserror::Error;
 
@@ -143,6 +146,13 @@ impl GuiApp {
 #[derive(Debug)]
 pub enum GuiAction {
     Open(String),
+    /// Opens one storage-root catalogue entry by its stable id (sidebar
+    /// and Home entry points). Resolution lives in the state machine
+    /// against the seeded catalogue; see `GuiApp::open_root_by_key` for
+    /// the string-keyed form the Slint models carry.
+    OpenRoot(RootId),
+    /// Shows the Home landing view (sidebar Home entry / wordmark).
+    OpenHome,
     Up,
     Back,
     Forward,
@@ -259,6 +269,121 @@ pub fn resolve_open_target(root: &str, path: &str) -> String {
     Path::new(root).join(path).to_string_lossy().into_owned()
 }
 
+/// Stable string key for a catalogue root id, carried by the Slint
+/// `RootRow` models so a click can be mapped back to the typed
+/// [`GuiAction::OpenRoot`] without joining a display label onto the
+/// current root. This is exactly core's storage key
+/// ([`RootId::as_storage_key`]): built-ins use their slug, volumes
+/// embed the mount point verbatim (`volume:<mount>`), and the Android
+/// entries use their kebab-case slugs — one encoding, owned by core,
+/// round-tripping through [`GuiApp::open_root_by_key`].
+pub fn root_id_key(id: &RootId) -> String {
+    id.as_storage_key()
+}
+
+/// Decorative glyph per root kind (the caption/label carries the
+/// meaning; see the UX entry-iconography table in
+/// `docs/explorer/2026-12-11/03-ux-responsive-design.md` §4.1).
+fn glyph_for(id: &RootId) -> &'static str {
+    match id {
+        RootId::Home => "⌂",
+        RootId::Desktop => "▣",
+        RootId::Documents => "▤",
+        RootId::Downloads => "↓",
+        RootId::Pictures => "◧",
+        RootId::Music => "♪",
+        RootId::Videos => "▶",
+        RootId::Trash => "♺",
+        RootId::Network => "◎",
+        RootId::Volume { .. } => "▦",
+        // Android entries never appear in the desktop catalogue; these
+        // glyphs only keep the match exhaustive for the Android slice.
+        RootId::AndroidPrimary => "▦",
+        RootId::AndroidAppStorage => "▥",
+        RootId::AndroidData => "⊞",
+        RootId::AndroidObb => "▩",
+    }
+}
+
+/// Human byte size for capacity text (host-formatted, like the existing
+/// status-bar sizes; the bar itself only ever appears with real data).
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Projects one catalogue entry onto its Slint row. Capacity is honest:
+/// `has_capacity` (and therefore the bar) is set only when both total
+/// and free bytes are known and the total is non-zero — never a
+/// fabricated percentage. `selected` is the Home keyboard highlight.
+fn root_row(entry: &RootEntry, selected: bool) -> RootRow {
+    let path_text = entry.path.clone().unwrap_or_default();
+    let (has_capacity, used_fraction, detail_text) = match (entry.capacity_bytes, entry.free_bytes)
+    {
+        (Some(total), Some(free)) if total > 0 => {
+            let free = free.min(total);
+            let used = 1.0 - (free as f32 / total as f32);
+            (
+                true,
+                used,
+                format!("{} free of {}", format_bytes(free), format_bytes(total)),
+            )
+        }
+        _ => (false, 0.0, String::new()),
+    };
+    RootRow {
+        id_key: SharedString::from(root_id_key(&entry.id).as_str()),
+        label: SharedString::from(entry.label.as_str()),
+        glyph: SharedString::from(glyph_for(&entry.id)),
+        path_text: SharedString::from(path_text.as_str()),
+        detail_text: SharedString::from(detail_text.as_str()),
+        has_capacity,
+        used_fraction,
+        selected,
+    }
+}
+
+/// The five Home section models plus the flattened entry count, built
+/// from the one state-machine enumeration so section order, keyboard
+/// clamp and Enter activation agree.
+fn home_models(app: &GuiApp) -> ([Vec<RootRow>; 5], usize) {
+    let mut quick_access = Vec::new();
+    let mut partitions = Vec::new();
+    let mut primary_folders = Vec::new();
+    let mut network = Vec::new();
+    let mut trash = Vec::new();
+    let entries = app.home_section_entries();
+    let total = entries.len();
+    for (index, (section, entry)) in entries.into_iter().enumerate() {
+        let row = root_row(entry, index == app.selected);
+        match section {
+            HomeSection::QuickAccess => quick_access.push(row),
+            HomeSection::Partitions => partitions.push(row),
+            HomeSection::PrimaryFolders => primary_folders.push(row),
+            HomeSection::Network => network.push(row),
+            HomeSection::Trash => trash.push(row),
+        }
+    }
+    (
+        [quick_access, partitions, primary_folders, network, trash],
+        total,
+    )
+}
+
+fn roots_model(rows: Vec<RootRow>) -> ModelRc<RootRow> {
+    ModelRc::new(VecModel::from(rows))
+}
+
 /// Original `PALETTE_COMMANDS` indices matching `query`, in display order.
 fn palette_result_ids(query: &str) -> Vec<usize> {
     PALETTE_COMMANDS
@@ -329,7 +454,15 @@ pub fn run_gui() -> Result<(), GuiError> {
     if let Err(error) = i18n::apply_locale(&i18n::resolve_locale()) {
         eprintln!("sovera-gui: locale selection failed ({error}); continuing in English");
     }
-    let controller = Arc::new(Mutex::new(GuiApp::new()?));
+    let mut initial = GuiApp::new()?;
+    // Explorer slice 1: seed the roots catalogue once, before the first
+    // frame. `discover_roots` is metadata-only enumeration (user dirs
+    // plus the OS mount list); directory listings themselves still run
+    // on the worker below, never on the UI thread.
+    let mut discovered = sovera_core::roots::discover_roots();
+    annotate_roots_with_bookmarks(&mut discovered);
+    initial.set_roots(discovered);
+    let controller = Arc::new(Mutex::new(initial));
     // Shared with every callback/hotkey: listing and preview work happens
     // on worker threads into this cache, never synchronously on the UI
     // thread (see `refresh_ui`).
@@ -424,6 +557,25 @@ fn extension_manager() -> Option<ExtensionManagerHandle> {
     gateway.set_mounts(sovera_core::MountTable::with_local_backend());
     let manager = sovera_ext::ExtensionManager::new(config_dir.join("extensions"), gateway, store);
     Some(Arc::new(manager))
+}
+
+/// Flags catalogue entries that stored bookmarks point at, so Quick
+/// Access can show them (FR-DSK-14). Best-effort like the extensions
+/// mirror above: a store that cannot be opened simply leaves every
+/// flag clear, and the primary folders still list without bookmarks.
+fn annotate_roots_with_bookmarks(roots: &mut [RootEntry]) {
+    let config_dir = sovera_core::config::default_path()
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from(".sovera"));
+    let state_db = config_dir.join("state.db");
+    let Ok(store) = sovera_core::Store::open(&state_db) else {
+        return;
+    };
+    let Ok(bookmarks) = store.list_bookmarks() else {
+        return;
+    };
+    sovera_core::roots::annotate_bookmarks(roots, &bookmarks);
 }
 
 /// Maps one manager status onto the value-free mirror view: capability
@@ -538,6 +690,43 @@ fn wire_callbacks(
             // Bare names join the current root; absolute paths pass through.
             let target = resolve_open_target(&app.root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+        }
+    });
+
+    // Sidebar and Home entry points carry stable root keys, resolved
+    // against the catalogue in the state machine — never joined onto
+    // the current root as a bare label.
+    ui.on_request_open_root({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
+        move |key| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; root open dropped");
+                return;
+            };
+            app.open_root_by_key(key.as_ref());
+            refresh_ui(&ui, &mut app, &controller, &directory_cache);
+        }
+    });
+
+    ui.on_request_open_home({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
+        move |()| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; home open dropped");
+                return;
+            };
+            app.handle_action(GuiAction::OpenHome);
             refresh_ui(&ui, &mut app, &controller, &directory_cache);
         }
     });
@@ -708,7 +897,13 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             app.status = format!("Pane {}", app.active_tab + 1);
         }
         "down" => {
-            let count = ui.get_rows().row_count();
+            // On Home the selection walks the flattened landing entries,
+            // not file rows (which the Home view does not show).
+            let count = if app.home_open {
+                app.home_root_ids().len()
+            } else {
+                ui.get_rows().row_count()
+            };
             let next = if count == 0 {
                 0
             } else {
@@ -721,8 +916,17 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "back" | "Back" => app.handle_action(GuiAction::Back),
         "forward" | "Forward" => app.handle_action(GuiAction::Forward),
         "open" | "Open" => {
-            let action = open_action(ui, app);
-            app.handle_action(action);
+            if app.home_open {
+                // `l`/Enter on Home activates the highlighted landing
+                // entry through the same catalogue resolution as a click.
+                let ids = app.home_root_ids();
+                if let Some(id) = ids.get(app.selected).cloned() {
+                    app.handle_action(GuiAction::OpenRoot(id));
+                }
+            } else {
+                let action = open_action(ui, app);
+                app.handle_action(action);
+            }
         }
         "new-tab" | "New tab" => app.handle_action(GuiAction::NewTab),
         "close-tab" | "Close tab" => app.handle_action(GuiAction::CloseTab),
@@ -858,7 +1062,9 @@ fn refresh_ui(
         let guard = lock_cache(cache);
         directory_needs_listing(&guard, &request)
     };
-    if needs {
+    // The Home landing is catalogue data, not a directory listing: while
+    // it shows, no listing work is queued for the startup root.
+    if needs && !app.home_open {
         maybe_spawn_listing(cache, controller, &ui.as_weak(), request);
     }
 }
@@ -899,8 +1105,10 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
         )
     };
     // The face knows the row count; clamp the selection to it so the
-    // snapshot never reports a phantom row-head.
-    if app.selected >= rows.len() {
+    // snapshot never reports a phantom row-head. On Home the selection
+    // indexes landing entries instead, so the file-row clamp must not
+    // reset it after every Home keypress.
+    if !app.home_open && app.selected >= rows.len() {
         app.selected = rows.len().saturating_sub(1);
     }
     // A listing that just recovered clears its stale error status (errors
@@ -922,11 +1130,45 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     ui.set_palette_open(app.palette_open);
     ui.set_help_open(app.help_open);
     ui.set_extensions_open(app.extensions_open);
-    ui.set_item_count(SharedString::from(format!("{} items", rows.len())));
+    // Home landing and sidebar root models (Explorer slice 1). Built
+    // from the seeded catalogue on every refresh — a handful of rows —
+    // so selection highlight and capacity text always match the state.
+    let (sections, home_total) = home_models(app);
+    let [quick_access, partitions, primary_folders, network, trash] = sections;
+    ui.set_home_open(app.home_open);
+    ui.set_home_quick_access(roots_model(quick_access));
+    ui.set_home_partitions(roots_model(partitions.clone()));
+    ui.set_home_primary_folders(roots_model(primary_folders));
+    ui.set_home_network(roots_model(network));
+    ui.set_home_trash(roots_model(trash));
+    ui.set_sidebar_partitions(roots_model(partitions));
+    ui.set_sidebar_bookmarked(roots_model(
+        app.sidebar_bookmarked_entries()
+            .into_iter()
+            .map(|entry| root_row(entry, false))
+            .collect(),
+    ));
+    if app.home_open {
+        // The breadcrumb names the landing itself; typing a path there
+        // still opens it through the ordinary request-open channel.
+        ui.set_breadcrumb_text(SharedString::from("Home"));
+    }
+    let item_total = if app.home_open {
+        home_total
+    } else {
+        rows.len()
+    };
+    ui.set_item_count(SharedString::from(format!("{item_total} items")));
     ui.set_view_name(SharedString::from(app.view.label()));
     ui.set_active_pane(SharedString::from(format!("Pane {}", app.active_tab + 1)));
 
-    let selection = rows.get(app.selected);
+    // On Home there is no file selection to preview, whatever a stale
+    // directory cache still holds for the startup root.
+    let selection = if app.home_open {
+        None
+    } else {
+        rows.get(app.selected)
+    };
     let size = selection.map_or(String::from("0 B"), |row| row.size.to_string());
     ui.set_selection_size(SharedString::from(format!("Selected: {size}")));
 

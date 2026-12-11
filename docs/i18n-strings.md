@@ -100,6 +100,39 @@ label values are unchanged.
     `check_string_freeze.py --print-counts`.
   - Follow-up: ceilings above are the new frozen maxima (appendix updated
     to match); full Rust-face externalisation remains M7 work (ADR-0018 D1C).
+- **2026-12-11 — break-glass: Explorer desktop slice 1 (Home + data-driven
+  sidebar) — 12 new msgids (catalogues 74 → 86) and `gui/app/src`
+  341 → 444.**
+  - File(s): `gui/app/ui/app.slint` (Sidebar/HomeView/Home sections),
+    `gui/app/src/state.rs`, `gui/app/src/lib.rs` (catalogue resolution,
+    status sentences, root keys/glyphs, capacity formatting, in-file
+    tests), `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Home`, `Home view`, `Pictures`, `Music`,
+    `Videos`, `PARTITIONS`, `PRIMARY FOLDERS`, `NETWORK`, `Network`,
+    `TRASH`, `Recycle Bin`, `Open {}` — en msgid == msgstr; de/fr/es/zh-CN
+    authored for all twelve. The same slice removed the eleven decorative
+    sidebar strings (`Recent`, `BOOKMARKS`, `Projects`, `Archive`,
+    `MOUNTS`, `Local disk · connected`, `TAGS`, `work`, `important`,
+    `DEVICES`, `Camera · connected`) from the Slint tree (they opened
+    root-joined literals — no dead entry points, FR-GEN-01); they remain
+    in the catalogues unused, so the Slint tree now carries 75 distinct
+    `@tr` msgids against 86 catalogue entries. Rust-face literals added:
+    root-resolution status sentences ("… needs access granted",
+    "…: not found", "Recycle Bin is not available yet", … — the existing
+    host-literal status pattern, counted separately per 03 §8.4), root
+    glyphs/keys, capacity formatting, and state-machine test fixtures,
+    all counted alike (see counting note above).
+  - Justification: Explorer slice 1 (01 slice 1 + 03 desktop + 02 S1)
+    replaces bare-label sidebar joins with catalogue `RootId` dispatch
+    and adds the Home landing; its labels, section headings and
+    qualified accessible names are new user-visible strings that must be
+    `@tr` msgids in all catalogues, and its status explanations ride the
+    existing host-status channel. Counted with
+    `check_string_freeze.py --print-counts`; appendix updated to match.
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); the Trash/Network
+    placeholder sentences are replaced by real surfaces in their slices.
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -188,6 +221,18 @@ label values are unchanged.
 | 72 | `Open inspector` | accessible-label, mobile inspector button | 1343 |
 | 73 | `This folder is empty` | file-list empty state, desktop FilePane + mobile (added 2026-12-10 break-glass, current locations) | 521, 1414 |
 | 74 | `Choose a folder` | mobile empty-state picker button label + text (added 2026-12-11 break-glass, current locations) | 1454, 1456 |
+| 75 | `Home` | sidebar Home-view NavButton caption (added 2026-12-11 break-glass, Explorer desktop slice 1) | 280 |
+| 76 | `Home view` | accessible-label, Home landing container | 801 |
+| 77 | `Pictures` | sidebar Quick Access NavButton caption | 291 |
+| 78 | `Music` | sidebar Quick Access NavButton caption | 292 |
+| 79 | `Videos` | sidebar Quick Access NavButton caption | 293 |
+| 80 | `PARTITIONS` | sidebar + Home section heading | 302, 820 |
+| 81 | `PRIMARY FOLDERS` | Home section heading | 831 |
+| 82 | `NETWORK` | sidebar + Home section heading | 315, 842 |
+| 83 | `Network` | sidebar Network NavButton caption | 320 |
+| 84 | `TRASH` | sidebar + Home section heading | 323, 853 |
+| 85 | `Recycle Bin` | sidebar trash NavButton caption | 328 |
+| 86 | `Open {}` | accessible-label concatenation, Home entry rows | 722 |
 
 ## Excluded (not msgids, with reasons)
 
@@ -210,4 +255,4 @@ fails if a count *increases* without a break-glass entry above.
 |---|---|
 | crates/sovera-term/src | 1211 |
 | crates/sovera-tui/src | 283 |
-| gui/app/src | 341 |
+| gui/app/src | 444 |

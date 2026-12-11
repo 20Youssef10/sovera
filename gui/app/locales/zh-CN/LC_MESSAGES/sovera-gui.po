@@ -230,3 +230,39 @@ msgstr "此文件夹为空"
 
 msgid "Choose a folder"
 msgstr "选择文件夹"
+
+msgid "Home"
+msgstr "主页"
+
+msgid "Home view"
+msgstr "主页视图"
+
+msgid "Pictures"
+msgstr "图片"
+
+msgid "Music"
+msgstr "音乐"
+
+msgid "Videos"
+msgstr "视频"
+
+msgid "PARTITIONS"
+msgstr "分区"
+
+msgid "PRIMARY FOLDERS"
+msgstr "主要文件夹"
+
+msgid "NETWORK"
+msgstr "网络"
+
+msgid "Network"
+msgstr "网络"
+
+msgid "TRASH"
+msgstr "回收站"
+
+msgid "Recycle Bin"
+msgstr "回收站"
+
+msgid "Open {}"
+msgstr "打开{}"

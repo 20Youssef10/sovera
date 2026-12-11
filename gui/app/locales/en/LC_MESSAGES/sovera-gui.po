@@ -230,3 +230,39 @@ msgstr "This folder is empty"
 
 msgid "Choose a folder"
 msgstr "Choose a folder"
+
+msgid "Home"
+msgstr "Home"
+
+msgid "Home view"
+msgstr "Home view"
+
+msgid "Pictures"
+msgstr "Pictures"
+
+msgid "Music"
+msgstr "Music"
+
+msgid "Videos"
+msgstr "Videos"
+
+msgid "PARTITIONS"
+msgstr "PARTITIONS"
+
+msgid "PRIMARY FOLDERS"
+msgstr "PRIMARY FOLDERS"
+
+msgid "NETWORK"
+msgstr "NETWORK"
+
+msgid "Network"
+msgstr "Network"
+
+msgid "TRASH"
+msgstr "TRASH"
+
+msgid "Recycle Bin"
+msgstr "Recycle Bin"
+
+msgid "Open {}"
+msgstr "Open {}"

@@ -230,3 +230,39 @@ msgstr "Ce dossier est vide"
 
 msgid "Choose a folder"
 msgstr "Choisir un dossier"
+
+msgid "Home"
+msgstr "Accueil"
+
+msgid "Home view"
+msgstr "Vue d'accueil"
+
+msgid "Pictures"
+msgstr "Images"
+
+msgid "Music"
+msgstr "Musique"
+
+msgid "Videos"
+msgstr "Vidéos"
+
+msgid "PARTITIONS"
+msgstr "PARTITIONS"
+
+msgid "PRIMARY FOLDERS"
+msgstr "DOSSIERS PRINCIPAUX"
+
+msgid "NETWORK"
+msgstr "RÉSEAU"
+
+msgid "Network"
+msgstr "Réseau"
+
+msgid "TRASH"
+msgstr "CORBEILLE"
+
+msgid "Recycle Bin"
+msgstr "Corbeille"
+
+msgid "Open {}"
+msgstr "Ouvrir {}"

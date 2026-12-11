@@ -17,6 +17,23 @@ export struct FileRow {
     marked: bool,
 }
 
+// One storage-root catalogue entry projected for the sidebar and the
+// Home landing (Explorer slice 1). `id-key` is the stable dispatch key
+// the host maps back to its typed root id; `has-capacity` gates the
+// capacity bar so a volume with unknown totals shows none, never a
+// fabricated fraction. `used-fraction` is only meaningful when
+// `has-capacity` is true.
+export struct RootRow {
+    id-key: string,
+    label: string,
+    glyph: string,
+    path-text: string,
+    detail-text: string,
+    has-capacity: bool,
+    used-fraction: float,
+    selected: bool,
+}
+
 // Value-free mirror of one extension (ADR-0017 D5): ids and display strings
 // only — capability scopes never reach the UI, just their count.
 export struct ExtensionRow {
@@ -81,15 +98,22 @@ export global SoveraTheme {
 component NavButton inherits Rectangle {
     in property <string> caption;
     in property <string> glyph;
+    // Rail (tablet) variant: glyph-only, taller touch target. The
+    // caption still carries the accessible label.
+    in property <bool> rail: false;
+    // Optional qualified accessible label (duplicate destinations such
+    // as sidebar vs Home rows); empty falls back to the caption.
+    in property <string> a11y-label: "";
+
     callback clicked();
 
-    height: 34px;
+    height: root.rail ? 48px : 34px;
     border-radius: SoveraTheme.radius;
     background: area.has-hover ? SoveraTheme.bg-selected : transparent;
-    accessible-role: button;
-    accessible-label: caption;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.a11y-label == "" ? root.caption : root.a11y-label;
 
-    HorizontalLayout {
+    if !root.rail : HorizontalLayout {
         spacing: 10px;
         padding-left: 8px;
         Text {
@@ -104,6 +128,16 @@ component NavButton inherits Rectangle {
             font-size: SoveraTheme.body-size;
             overflow: elide;
         }
+    }
+    if root.rail : Text {
+        text: root.glyph;
+        color: SoveraTheme.accent;
+        font-size: SoveraTheme.body-size;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
     }
 
     area := TouchArea {
@@ -209,11 +243,23 @@ component PaletteButton inherits Rectangle {
     }
 }
 
+// Data-driven navigation (Explorer slice 1): primary folders are the
+// localised buttons below dispatching stable root keys, volumes and
+// non-primary bookmarks come from the host catalogue models, and every
+// activation reaches the catalogue resolver — no bare label is ever
+// joined onto the current root. The rail variant (600–1023px windows)
+// is glyph-only with headings dropped. The old decorative BOOKMARKS/
+// MOUNTS/TAGS/DEVICES literals are gone: every row opens its intended
+// destination or explains itself in the status line.
 component Sidebar inherits Rectangle {
     in property <bool> mirrored: false;
-    callback section(string);
+    in property <bool> rail: false;
+    in property <[RootRow]> sidebar-bookmarked: [];
+    in property <[RootRow]> sidebar-partitions: [];
+    callback open-root(string);
+    callback open-home();
 
-    width: 212px;
+    width: root.rail ? 72px : 212px;
     background: SoveraTheme.bg-pane;
     border-color: SoveraTheme.border-subtle;
     border-width: 1px;
@@ -222,59 +268,64 @@ component Sidebar inherits Rectangle {
 
     VerticalLayout {
         spacing: 6px;
-        padding: 14px;
+        padding: root.rail ? 6px : 14px;
 
-        Text {
+        if !root.rail : Text {
             text: @tr("SOVERA");
             color: SoveraTheme.accent;
             font-size: SoveraTheme.body-size * 1.4;
             font-weight: 700;
             overflow: elide;
         }
-        Text {
+        NavButton { rail: root.rail; caption: @tr("Home"); glyph: "⌂"; clicked => { root.open-home(); } }
+
+        if !root.rail : Text {
             text: @tr("QUICK ACCESS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             overflow: elide;
         }
-        NavButton { caption: @tr("Desktop"); glyph: "▣"; clicked => { root.section("Desktop"); } }
-        NavButton { caption: @tr("Downloads"); glyph: "↓"; clicked => { root.section("Downloads"); } }
-        NavButton { caption: @tr("Documents"); glyph: "▤"; clicked => { root.section("Documents"); } }
-        NavButton { caption: @tr("Recent"); glyph: "◷"; clicked => { root.section("Recent"); } }
+        NavButton { rail: root.rail; caption: @tr("Desktop"); glyph: "▣"; clicked => { root.open-root("desktop"); } }
+        NavButton { rail: root.rail; caption: @tr("Downloads"); glyph: "↓"; clicked => { root.open-root("downloads"); } }
+        NavButton { rail: root.rail; caption: @tr("Documents"); glyph: "▤"; clicked => { root.open-root("documents"); } }
+        NavButton { rail: root.rail; caption: @tr("Pictures"); glyph: "◧"; clicked => { root.open-root("pictures"); } }
+        NavButton { rail: root.rail; caption: @tr("Music"); glyph: "♪"; clicked => { root.open-root("music"); } }
+        NavButton { rail: root.rail; caption: @tr("Videos"); glyph: "▶"; clicked => { root.open-root("videos"); } }
+        for entry in root.sidebar-bookmarked : NavButton {
+            rail: root.rail;
+            caption: entry.label;
+            glyph: entry.glyph;
+            clicked => { root.open-root(entry.id-key); }
+        }
 
-        Text {
-            text: @tr("BOOKMARKS");
+        if !root.rail && root.sidebar-partitions.length > 0 : Text {
+            text: @tr("PARTITIONS");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             overflow: elide;
         }
-        NavButton { caption: @tr("Projects"); glyph: "★"; clicked => { root.section("Projects"); } }
-        NavButton { caption: @tr("Archive"); glyph: "◆"; clicked => { root.section("Archive"); } }
+        for entry in root.sidebar-partitions : NavButton {
+            rail: root.rail;
+            caption: entry.label;
+            glyph: entry.glyph;
+            clicked => { root.open-root(entry.id-key); }
+        }
 
-        Text {
-            text: @tr("MOUNTS");
+        if !root.rail : Text {
+            text: @tr("NETWORK");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             overflow: elide;
         }
-        NavButton { caption: @tr("Local disk · connected"); glyph: "●"; clicked => { root.section("/"); } }
+        NavButton { rail: root.rail; caption: @tr("Network"); glyph: "◎"; clicked => { root.open-root("network"); } }
 
-        Text {
-            text: @tr("TAGS");
+        if !root.rail : Text {
+            text: @tr("TRASH");
             color: SoveraTheme.fg-muted;
             font-size: SoveraTheme.mono-size;
             overflow: elide;
         }
-        NavButton { caption: @tr("work"); glyph: "#"; clicked => { root.section("work"); } }
-        NavButton { caption: @tr("important"); glyph: "#"; clicked => { root.section("important"); } }
-
-        Text {
-            text: @tr("DEVICES");
-            color: SoveraTheme.fg-muted;
-            font-size: SoveraTheme.mono-size;
-            overflow: elide;
-        }
-        NavButton { caption: @tr("Camera · connected"); glyph: "◎"; clicked => { root.section("Camera"); } }
+        NavButton { rail: root.rail; caption: @tr("Recycle Bin"); glyph: "♺"; clicked => { root.open-root("trash"); } }
     }
 }
 
@@ -655,6 +706,163 @@ component StatusBar inherits Rectangle {
     }
 }
 
+// One Home landing entry: glyph, label, resolved-path subline and, for
+// volumes with known totals, a capacity bar with its text twin. The
+// bar is decorative (the detail text carries the fact) and renders
+// only when the host reports real capacity data. Selection follows the
+// state machine's Home index, exactly like FileRowView highlighting.
+component RootEntryRow inherits Rectangle {
+    in property <RootRow> item;
+    callback activated();
+
+    height: SoveraTheme.row-height;
+    border-radius: SoveraTheme.radius;
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: @tr("Open {}", root.item.label);
+
+    HorizontalLayout {
+        spacing: 10px;
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.item.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.item.label;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.item.path-text != "" : Text {
+                text: root.item.path-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+        }
+        if root.item.has-capacity : Rectangle {
+            width: 120px;
+            height: SoveraTheme.row-height;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width;
+                height: 6px;
+                border-radius: SoveraTheme.radius;
+                background: SoveraTheme.border-subtle;
+                Rectangle {
+                    width: parent.width * root.item.used-fraction;
+                    height: parent.height;
+                    border-radius: SoveraTheme.radius;
+                    background: SoveraTheme.accent;
+                }
+            }
+        }
+        if root.item.detail-text != "" : Text {
+            text: root.item.detail-text;
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.activated(); }
+    }
+}
+
+// The Home landing (Explorer slice 1): catalogue sections in the
+// host's flattened order — Quick Access (bookmarked roots), Partitions
+// (volumes), Primary folders, Network, Trash. A section with no
+// entries renders no heading at all rather than a heading over a void.
+// Home is a view, not a directory listing; the file pane returns as
+// soon as an entry (or any navigation) opens a real root.
+component HomeView inherits Rectangle {
+    in property <[RootRow]> quick-access;
+    in property <[RootRow]> partitions;
+    in property <[RootRow]> primary-folders;
+    in property <[RootRow]> network;
+    in property <[RootRow]> trash;
+    callback open-root(string);
+
+    background: SoveraTheme.bg-pane;
+    accessible-role: AccessibleRole.list;
+    accessible-label: @tr("Home view");
+
+    ScrollView {
+        VerticalLayout {
+            spacing: 4px;
+            padding: 12px;
+
+            if root.quick-access.length > 0 : Text {
+                text: @tr("QUICK ACCESS");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.quick-access : RootEntryRow {
+                item: entry;
+                activated => { root.open-root(entry.id-key); }
+            }
+
+            if root.partitions.length > 0 : Text {
+                text: @tr("PARTITIONS");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.partitions : RootEntryRow {
+                item: entry;
+                activated => { root.open-root(entry.id-key); }
+            }
+
+            if root.primary-folders.length > 0 : Text {
+                text: @tr("PRIMARY FOLDERS");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.primary-folders : RootEntryRow {
+                item: entry;
+                activated => { root.open-root(entry.id-key); }
+            }
+
+            if root.network.length > 0 : Text {
+                text: @tr("NETWORK");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.network : RootEntryRow {
+                item: entry;
+                activated => { root.open-root(entry.id-key); }
+            }
+
+            if root.trash.length > 0 : Text {
+                text: @tr("TRASH");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.trash : RootEntryRow {
+                item: entry;
+                activated => { root.open-root(entry.id-key); }
+            }
+        }
+    }
+}
+
 component WorkArea inherits Rectangle {
     in property <[FileRow]> rows;
     in property <[string]> tabs;
@@ -662,8 +870,15 @@ component WorkArea inherits Rectangle {
     in property <int> selected;
     in property <bool> pro;
     in property <bool> rtl;
+    in property <bool> home-open: false;
+    in property <[RootRow]> home-quick-access: [];
+    in property <[RootRow]> home-partitions: [];
+    in property <[RootRow]> home-primary-folders: [];
+    in property <[RootRow]> home-network: [];
+    in property <[RootRow]> home-trash: [];
     callback row-clicked(int);
     callback tab-clicked(int);
+    callback open-root(string);
 
     if root.pro && !root.rtl : HorizontalLayout {
         width: 100%;
@@ -719,7 +934,20 @@ component WorkArea inherits Rectangle {
         }
     }
 
-    if !root.pro : FilePane {
+    // Home replaces the single pane only; the Pro dual-pane branches
+    // above keep their file panes (Home in Pro is a later slice).
+    if !root.pro && root.home-open : HomeView {
+        width: 100%;
+        height: 100%;
+        quick-access: root.home-quick-access;
+        partitions: root.home-partitions;
+        primary-folders: root.home-primary-folders;
+        network: root.home-network;
+        trash: root.home-trash;
+        open-root(key) => { root.open-root(key); }
+    }
+
+    if !root.pro && !root.home-open : FilePane {
         width: 100%;
         height: 100%;
         mirrored: root.rtl;
@@ -1024,11 +1252,24 @@ export component AppWindow inherits Window {
     in-out property <bool> help-open: false;
     in-out property <bool> extensions-open: false;
     in property <[ExtensionRow]> extensions: [];
+    // Explorer slice 1: Home landing state and catalogue models. The
+    // defaults keep a freshly created window on the file pane until the
+    // host refreshes it (headless snapshot/a11y probes rely on that).
+    in property <bool> home-open: false;
+    in property <[RootRow]> home-quick-access: [];
+    in property <[RootRow]> home-partitions: [];
+    in property <[RootRow]> home-primary-folders: [];
+    in property <[RootRow]> home-network: [];
+    in property <[RootRow]> home-trash: [];
+    in property <[RootRow]> sidebar-bookmarked: [];
+    in property <[RootRow]> sidebar-partitions: [];
 
     callback request-action(string);
     callback request-open(string);
     callback request-select(int);
     callback request-tab(int);
+    callback request-open-root(string);
+    callback request-open-home();
 
     keys := FocusScope {
         width: 100%;
@@ -1065,9 +1306,19 @@ export component AppWindow inherits Window {
             help => { root.request-action("help"); }
         }
 
+        // Responsive gate (desktop face only, by window width):
+        // >=1024px full sidebar + preview, 600-1023px rail sidebar with
+        // no preview pane, <600px no sidebar at all (the phone face is
+        // MobileWindow's job; a narrowed desktop window just hides the
+        // sidebar). Instantiating one variant per branch keeps hidden
+        // controls out of the accessibility tree.
         if !root.rtl : HorizontalLayout {
-            Sidebar {
-                section(text) => { root.request-open(text); }
+            if root.width >= 600px : Sidebar {
+                rail: root.width < 1024px;
+                sidebar-bookmarked: root.sidebar-bookmarked;
+                sidebar-partitions: root.sidebar-partitions;
+                open-root(key) => { root.request-open-root(key); }
+                open-home => { root.request-open-home(); }
             }
             WorkArea {
                 rows: root.rows;
@@ -1076,10 +1327,17 @@ export component AppWindow inherits Window {
                 selected: root.selected;
                 pro: root.pro;
                 rtl: false;
+                home-open: root.home-open;
+                home-quick-access: root.home-quick-access;
+                home-partitions: root.home-partitions;
+                home-primary-folders: root.home-primary-folders;
+                home-network: root.home-network;
+                home-trash: root.home-trash;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
+                open-root(key) => { root.request-open-root(key); }
             }
-            PreviewPane {
+            if root.width >= 1024px : PreviewPane {
                 preview-name: root.preview-name;
                 preview-kind: root.preview-kind;
                 preview-detail: root.preview-detail;
@@ -1087,7 +1345,7 @@ export component AppWindow inherits Window {
         }
 
         if root.rtl : HorizontalLayout {
-            PreviewPane {
+            if root.width >= 1024px : PreviewPane {
                 a11y-label: @tr("Inspector RTL");
                 mirrored: true;
                 preview-name: root.preview-name;
@@ -1101,12 +1359,23 @@ export component AppWindow inherits Window {
                 selected: root.selected;
                 pro: root.pro;
                 rtl: true;
+                home-open: root.home-open;
+                home-quick-access: root.home-quick-access;
+                home-partitions: root.home-partitions;
+                home-primary-folders: root.home-primary-folders;
+                home-network: root.home-network;
+                home-trash: root.home-trash;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
+                open-root(key) => { root.request-open-root(key); }
             }
-            Sidebar {
+            if root.width >= 600px : Sidebar {
                 mirrored: true;
-                section(text) => { root.request-open(text); }
+                rail: root.width < 1024px;
+                sidebar-bookmarked: root.sidebar-bookmarked;
+                sidebar-partitions: root.sidebar-partitions;
+                open-root(key) => { root.request-open-root(key); }
+                open-home => { root.request-open-home(); }
             }
         }
 

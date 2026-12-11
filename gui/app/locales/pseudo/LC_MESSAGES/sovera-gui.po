@@ -230,3 +230,39 @@ msgstr "⟦Thís fóldér ís émpty•••••••••⟧"
 
 msgid "Choose a folder"
 msgstr "⟦Chóósé á fóldér••••••⟧"
+
+msgid "Home"
+msgstr "⟦Hómé•••⟧"
+
+msgid "Home view"
+msgstr "⟦Hómé víéw••••••⟧"
+
+msgid "Pictures"
+msgstr "⟦Píctúrés•••⟧"
+
+msgid "Music"
+msgstr "⟦Músíc•••⟧"
+
+msgid "Videos"
+msgstr "⟦Vídéós•••⟧"
+
+msgid "PARTITIONS"
+msgstr "⟦PÁRTÍTÍÓNS••••••⟧"
+
+msgid "PRIMARY FOLDERS"
+msgstr "⟦PRÍMÁRY FÓLDÉRS••••••⟧"
+
+msgid "NETWORK"
+msgstr "⟦NÉTWÓRK•••⟧"
+
+msgid "Network"
+msgstr "⟦Nétwórk•••⟧"
+
+msgid "TRASH"
+msgstr "⟦TRÁSH•••⟧"
+
+msgid "Recycle Bin"
+msgstr "⟦Récyclé Bín••••••⟧"
+
+msgid "Open {}"
+msgstr "⟦Ópén {}•••⟧"
