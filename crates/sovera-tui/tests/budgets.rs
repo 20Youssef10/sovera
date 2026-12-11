@@ -13,7 +13,7 @@ mod support;
 
 use std::hint::black_box;
 use std::mem::size_of;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 use sovera_tui::{AppState, TuiApp, TuiOutcome};
@@ -62,7 +62,7 @@ fn p_t1_app_state_creation_handles_one_hundred_thousand_entries_quickly() {
     // return of that cost still trips the unchanged 500 ms budget on
     // all three samples. Residual risk: three stalls in a row on the
     // same loaded runner can still flake this test.
-    let mut best = None;
+    let mut best: Option<Duration> = None;
     for _ in 0..3 {
         let (entries, _) = bulk_entries();
         let root = root.clone();
@@ -99,7 +99,7 @@ fn p_t2_sixty_scripted_keys_stay_within_budget() {
     // stall must not fail a 60-key loop whose typical cost is far below
     // the unchanged budget. App construction and key setup stay outside
     // the timed section.
-    let mut best = None;
+    let mut best: Option<Duration> = None;
     for _ in 0..3 {
         let mut app = TuiApp::new(directory.vfs_root()).unwrap();
         let keys = keys.clone();
