@@ -276,10 +276,7 @@ impl MemoryVfs {
     /// descendants) as `(path, entry, content)` triples for the recycle
     /// bin. Path order comes from the `BTreeMap`, so parents precede
     /// their children. Content is present exactly for regular files.
-    fn capture_subtree(
-        &self,
-        key: &str,
-    ) -> Result<SubtreeSnapshot, VfsError> {
+    fn capture_subtree(&self, key: &str) -> Result<SubtreeSnapshot, VfsError> {
         let prefix = format!("{key}/");
         let entries = self.entries.read().map_err(lock_error)?;
         let files = self.files.read().map_err(lock_error)?;
