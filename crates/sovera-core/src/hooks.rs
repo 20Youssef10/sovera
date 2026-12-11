@@ -26,7 +26,12 @@ use std::time::Duration;
 
 use sovera_vfs::VfsPath;
 
-/// Hard per-hook time budget for every hook invocation.
+/// Hard per-hook time budget for every hook invocation. Each phase
+/// of a hook call — waiting for its blocking task to start, then the
+/// task's execution — is bounded by this budget fail-closed (see
+/// `run_hook`), so worst-case decision latency is ~2x this value plus
+/// scheduling epsilon, not this value. Slow-hook fail-closed
+/// semantics are unchanged.
 pub const HOOK_BUDGET: Duration = Duration::from_millis(500);
 
 /// The answer of a hook: let the guarded action proceed, or veto it.
@@ -118,6 +123,9 @@ impl OpHook for NoopHooks {}
 /// caller budgets execution from that point (waiting for the start is
 /// itself bounded by the same budget, fail-closed). Under runner load
 /// a trivial hook could otherwise time out before it ever ran.
+/// Effective worst-case decision latency is therefore ~2x
+/// [`HOOK_BUDGET`] (one budget per phase) plus scheduling epsilon; the
+/// timeout error names the per-phase budget.
 async fn run_hook<F>(hook: Arc<dyn OpHook>, what: &str, call: F) -> Result<HookDecision, String>
 where
     F: FnOnce(&dyn OpHook) -> HookDecision + Send + 'static,
