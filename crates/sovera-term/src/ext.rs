@@ -263,6 +263,14 @@ struct ExtUpdateResult {
     updated: bool,
     needs_regrant: bool,
     capabilities: Vec<String>,
+    /// Enabled state after the update. Without `--yes-grant-all` an
+    /// actual update always reports `false` (see `installed_disabled`).
+    enabled: bool,
+    /// True when new code was installed without `--yes-grant-all`
+    /// and deliberately left disabled pending fresh consent: the
+    /// swapped code must not run immediately under the old grants
+    /// (audit SG-L2).
+    installed_disabled: bool,
 }
 
 /// Entry artefact for `id`: the gateway registration when present in this
@@ -584,6 +592,12 @@ fn remove_with(manager: &ExtensionManager, id: &str, json: bool) -> Result<Strin
 }
 
 /// `sovera ext update <path> [--dry-run] [--yes-grant-all]`.
+///
+/// The new code is installed either way (unless `--dry-run`). With
+/// `--yes-grant-all`, newly requested scopes are granted and the
+/// previous enabled state is restored; without it, no new scopes are
+/// granted and the updated extension is left **disabled** until
+/// granted and enabled again (audit SG-L2).
 pub fn run_ext_update(
     path: &str,
     dry_run: bool,
@@ -617,40 +631,66 @@ fn update_with(
                 &manifest.capabilities,
             ),
             capabilities,
+            enabled: previous.enabled,
+            installed_disabled: false,
         };
-        return render_update(&result, true, json);
+        return render_update(&result, true, false, json);
     }
     let updated = manager
         .update(&manifest.id, &src_dir)
         .map_err(|error| ext_to_cli(&error))?;
     if grant_all {
         grant_manifest(manager, &updated)?;
+        manager
+            .set_enabled(&updated.id, previous.enabled)
+            .map_err(|error| ext_to_cli(&error))?;
+    } else {
+        // SG-L2: the code was swapped without fresh consent, so it
+        // must not run immediately under the old grants. Leave the
+        // extension disabled (regardless of its previous state) until
+        // the user grants/enables it again; new scopes already deny
+        // via manifest intersection, this closes the code-swap half.
+        manager
+            .set_enabled(&updated.id, false)
+            .map_err(|error| ext_to_cli(&error))?;
     }
-    manager
-        .set_enabled(&updated.id, previous.enabled)
-        .map_err(|error| ext_to_cli(&error))?;
-    let needs_regrant = manager
-        .info(&updated.id)
-        .map(|status| status.needs_regrant)
-        .unwrap_or(true);
+    let status = manager.info(&updated.id).ok();
     let result = ExtUpdateResult {
         id: updated.id.clone(),
         updated: true,
-        needs_regrant,
+        needs_regrant: status.as_ref().map(|s| s.needs_regrant).unwrap_or(true),
         capabilities,
+        enabled: status.map(|s| s.enabled).unwrap_or(false),
+        installed_disabled: !grant_all,
     };
-    render_update(&result, false, json)
+    render_update(&result, false, !grant_all, json)
 }
 
-fn render_update(result: &ExtUpdateResult, dry_run: bool, json: bool) -> Result<String, CliError> {
+/// Renders an update outcome. `needs_consent` marks an actual update
+/// taken without `--yes-grant-all`: the human line says the extension
+/// was left disabled instead of implying it kept running (SG-L2),
+/// mirroring `render_install`'s preview wording.
+fn render_update(
+    result: &ExtUpdateResult,
+    dry_run: bool,
+    needs_consent: bool,
+    json: bool,
+) -> Result<String, CliError> {
     if json {
         render_command_json("ext.update", dry_run, result)
+    } else if needs_consent {
+        Ok(format!(
+            "updated {} regrant={} enabled=false (left disabled: \
+             re-run with --yes-grant-all to grant, then enable)\n",
+            result.id, result.needs_regrant
+        ))
     } else {
         Ok(format!(
-            "{} {} regrant={}\n",
+            "{} {} regrant={} enabled={}\n",
             if dry_run { "would update" } else { "updated" },
             result.id,
-            result.needs_regrant
+            result.needs_regrant,
+            result.enabled
         ))
     }
 }
@@ -1414,27 +1454,56 @@ mod tests {
         let document: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
         assert_eq!(document["result"]["updated"], false);
         assert_eq!(document["result"]["needs_regrant"], true);
+        assert_eq!(
+            document["result"]["enabled"], true,
+            "dry update reports the unchanged enabled state"
+        );
+        assert_eq!(document["result"]["installed_disabled"], false);
 
+        // Without the consent flag the new code is installed but the
+        // extension is left disabled (audit SG-L2): swapped code must
+        // not run under the old grants without fresh consent.
         let updated = update_with(&manager, &src_v2, false, false, true).expect("update");
         let document: serde_json::Value = serde_json::from_str(&updated).expect("valid JSON");
         assert_eq!(document["result"]["updated"], true);
         assert_eq!(document["result"]["needs_regrant"], true);
+        assert_eq!(document["result"]["enabled"], false);
+        assert_eq!(document["result"]["installed_disabled"], true);
 
         let status = manager
             .info("dev.example.tagger")
             .expect("status after update");
         assert_eq!(status.version, "0.2.0");
-        assert!(status.enabled, "update preserves the enabled state");
+        assert!(
+            !status.enabled,
+            "update without --yes-grant-all leaves the extension disabled"
+        );
         assert!(needs_regrant_for(
             manager.gateway().grants(),
             "dev.example.tagger",
             &status.capabilities
         ));
 
+        // The human line says so distinctly instead of implying the
+        // extension kept running.
+        let human = update_with(&manager, &src_v2, false, false, false).expect("human update");
+        assert!(human.contains("updated dev.example.tagger"), "{human}");
+        assert!(human.contains("enabled=false"), "{human}");
+        assert!(human.contains("left disabled"), "{human}");
+
         let granted =
             update_with(&manager, &src_v2, false, true, true).expect("update --yes-grant-all");
         let document: serde_json::Value = serde_json::from_str(&granted).expect("valid JSON");
         assert_eq!(document["result"]["needs_regrant"], false);
+        assert_eq!(document["result"]["installed_disabled"], false);
+
+        // Restoring the previous enabled state only applies when the
+        // flag accompanies the swapping update: enabling first, then
+        // updating with the flag, keeps it enabled.
+        toggle_with(&manager, "dev.example.tagger", true, false).expect("enable");
+        let human = update_with(&manager, &src_v2, false, true, false)
+            .expect("human update --yes-grant-all");
+        assert!(human.contains("enabled=true"), "{human}");
     }
 
     #[test]

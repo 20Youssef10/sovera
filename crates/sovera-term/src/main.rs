@@ -390,8 +390,11 @@ enum ExtAction {
 
     /// Update an installed extension from a source directory.
     ///
-    /// Existing grants are kept; new scopes are granted only with
-    /// `--yes-grant-all`, otherwise they are reported as needing a regrant.
+    /// The new code is installed either way. With `--yes-grant-all`,
+    /// newly requested scopes are granted and the previous enabled
+    /// state is restored; without it, no new scopes are granted
+    /// (reported as needing a regrant) and the updated extension is
+    /// left disabled until you grant and enable it again.
     Update {
         /// Source directory, or path to its sovera.toml.
         path: String,
@@ -400,7 +403,8 @@ enum ExtAction {
         #[arg(long)]
         dry_run: bool,
 
-        /// Grant newly requested capability scopes.
+        /// Grant newly requested capability scopes and restore the
+        /// previous enabled state.
         #[arg(long)]
         yes_grant_all: bool,
 

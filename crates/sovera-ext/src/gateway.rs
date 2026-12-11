@@ -189,6 +189,39 @@ fn resolve_backend_symlinks(
     block_on(resolve_symlink_components(Arc::clone(backend), vpath))
 }
 
+/// Whether a symlink `target` is absolute for parent-joining
+/// purposes in the walk below.
+///
+/// `/`-leading targets are absolute everywhere. On Windows a
+/// backslash-leading (`\foo`), drive (`C:...`, rooted or
+/// drive-relative) or UNC (`\\server\share`) target is likewise
+/// resolved by the OS against the drive/root, never against the
+/// link's parent directory — parent-joining it would canonicalise
+/// to a nonsense in-scope path and checked would differ from the
+/// intended target (audit SG-L1(a)). Treating those spellings as
+/// absolute makes the checked string the target itself (plus any
+/// remainder), which the scope check then refuses unless a grant
+/// literally covers it. Unix behaviour is unchanged.
+fn symlink_target_is_absolute(target: &str) -> bool {
+    if target.starts_with('/') {
+        return true;
+    }
+    #[cfg(windows)]
+    return is_windows_absolute_target(target);
+    #[cfg(not(windows))]
+    return false;
+}
+
+/// Windows spellings `Path::is_absolute`-style joins must not
+/// parent-join: root-relative (`\foo`, which also covers UNC
+/// `\\server\share`) and drive-prefixed (`C:...`).
+#[cfg(windows)]
+fn is_windows_absolute_target(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    target.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
 /// The async component walk behind [`resolve_backend_symlinks`].
 async fn resolve_symlink_components(
     backend: Arc<dyn VfsBackend>,
@@ -230,7 +263,7 @@ async fn resolve_symlink_components(
                 } else {
                     components[..index].join("/")
                 };
-                let joined = if target.starts_with('/') || parent.is_empty() {
+                let joined = if symlink_target_is_absolute(&target) || parent.is_empty() {
                     target
                 } else if parent == "/" {
                     format!("/{target}")
@@ -1363,6 +1396,35 @@ mod tests {
             &json!({"path": "/data/alpha.txt"}),
         );
         assert!(matches!(denied, Err(ExtError::NotGranted(_))));
+    }
+
+    #[test]
+    fn symlink_target_absoluteness_matches_platform_rules() {
+        use super::symlink_target_is_absolute;
+
+        // `/`-leading targets are absolute on every platform.
+        assert!(symlink_target_is_absolute("/etc/passwd"));
+        assert!(symlink_target_is_absolute("/"));
+
+        #[cfg(windows)]
+        {
+            // Root-relative, UNC and drive spellings must never be
+            // parent-joined on Windows (audit SG-L1(a)).
+            assert!(symlink_target_is_absolute("\\foo"));
+            assert!(symlink_target_is_absolute("\\\\server\\share\\file"));
+            assert!(symlink_target_is_absolute("C:\\foo"));
+            assert!(symlink_target_is_absolute("C:foo"));
+            assert!(!symlink_target_is_absolute("relative\\path"));
+            assert!(!symlink_target_is_absolute("..\\up"));
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix: backslashes are ordinary filename characters,
+            // so only `/`-leading targets are absolute.
+            assert!(!symlink_target_is_absolute("\\foo"));
+            assert!(!symlink_target_is_absolute("C:\\foo"));
+            assert!(!symlink_target_is_absolute("relative/path"));
+        }
     }
 
     #[test]
