@@ -48,6 +48,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Upper bound on numbered destinations tried by [`ConflictPolicy::Rename`].
 const MAX_RENAME_CANDIDATES: u32 = 10_000;
 
+/// A captured subtree: `(canonical path, entry, content)` triples, with
+/// content present exactly for regular files.
+type SubtreeSnapshot = Vec<(String, Entry, Option<Vec<u8>>)>;
+
 /// One subtree held in the in-memory recycle bin.
 ///
 /// `subtree` holds every captured entry as `(canonical path, entry,
@@ -56,7 +60,7 @@ const MAX_RENAME_CANDIDATES: u32 = 10_000;
 #[derive(Debug, Clone)]
 struct TrashedItem {
     entry: TrashEntry,
-    subtree: Vec<(String, Entry, Option<Vec<u8>>)>,
+    subtree: SubtreeSnapshot,
 }
 
 /// An in-memory filesystem backend.
@@ -275,7 +279,7 @@ impl MemoryVfs {
     fn capture_subtree(
         &self,
         key: &str,
-    ) -> Result<Vec<(String, Entry, Option<Vec<u8>>)>, VfsError> {
+    ) -> Result<SubtreeSnapshot, VfsError> {
         let prefix = format!("{key}/");
         let entries = self.entries.read().map_err(lock_error)?;
         let files = self.files.read().map_err(lock_error)?;
