@@ -31,6 +31,7 @@ use sovera_a11y::{
     A11yIntent, ALERT_ID, DIALOG_ID, LIST_ID, PREVIEW_ID, ROOT_ID, STATUS_ID, TAB_ID_BASE,
     node_id_for_row, row_index_from_node_id as a11y_row_index_from_node_id,
 };
+use sovera_core::RootId;
 use sovera_gui::{GuiAction, a11y_intent_for_gui_action};
 use sovera_vfs::SafCaps;
 
@@ -200,20 +201,49 @@ pub const SAF_GRANT_READ: i32 = 1;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const SAF_GRANT_WRITE: i32 = 2;
 
-/// Builds the backend capability envelope from a delivered root's flags.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn saf_caps_from_flags(write: bool, persist: bool, list_tree: bool) -> SafCaps {
-    SafCaps::new(write, persist, list_tree)
+/// Per-root SAF capabilities for exactly one granted root.
+///
+/// This is the mobile Local tab's truth, keyed by root string in
+/// `bridge::FacadeState`: a write bit on one root must never appear as a
+/// write claim on another (the old global-union bug). `persist` and
+/// `list_tree` are deliberately absent — they are backend-envelope facts
+/// (`SafCaps`, see [`restored_envelope_for_root`]), not per-root read/write
+/// truth for the UI. Current `SafCaps` fields are `{write, persist,
+/// list_tree}`; there is no `read` field there, so `read` is new here and
+/// `write` maps across unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RootCaps {
+    /// `Intent.FLAG_GRANT_READ_URI_PERMISSION` held for this root.
+    pub read: bool,
+    /// `Intent.FLAG_GRANT_WRITE_URI_PERMISSION` held for this root.
+    pub write: bool,
 }
 
-/// Capabilities only ever grow while roots accumulate; a revoked root rebuilds
-/// the backend from scratch instead of subtracting from this union.
+impl RootCaps {
+    /// Builds per-root capabilities.
+    pub const fn new(read: bool, write: bool) -> Self {
+        Self { read, write }
+    }
+
+    /// No capabilities; no claim is made for this root.
+    #[allow(dead_code)]
+    pub const fn none() -> Self {
+        Self {
+            read: false,
+            write: false,
+        }
+    }
+}
+
+/// Derives one root's [`RootCaps`] from its granted-flags bitmask alone.
+///
+/// Unknown bits are ignored: only [`SAF_GRANT_READ`] and [`SAF_GRANT_WRITE`]
+/// ever become claims.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn merge_saf_caps(current: SafCaps, added: SafCaps) -> SafCaps {
-    SafCaps::new(
-        current.write || added.write,
-        current.persist || added.persist,
-        current.list_tree || added.list_tree,
+pub fn saf_caps_for_root(flags_bits: i32) -> RootCaps {
+    RootCaps::new(
+        flags_bits & SAF_GRANT_READ != 0,
+        flags_bits & SAF_GRANT_WRITE != 0,
     )
 }
 
@@ -228,38 +258,99 @@ pub fn is_tree_uri(uri: &str) -> bool {
     uri.contains("/tree/")
 }
 
-/// Capability envelope for grants restored from persisted permissions.
+/// Per-root capabilities for every grant restored from persisted
+/// permissions, keyed by the retained root string itself.
 ///
 /// The retained set comes from `ContentResolver.getPersistedUriPermissions`
-/// (Java `SafBridge.reconcilePermissions`) and is authoritative: every
-/// retained URI is by definition persisted (`persist`), and tree URIs add
-/// `list_tree` (without it `SafBackend::read_dir` refuses a restored tree).
-///
-/// `granted_flags` carries, per retained URI, the live
+/// (Java `SafBridge.reconcilePermissions`) and is authoritative for *which*
+/// roots exist; `flags` carries, per retained root, the live
 /// `Intent.FLAG_GRANT_*` bits probed at reconciliation time (the URI and
-/// its tree ancestor; WS8 MEDIUM-2): `write` is claimed only when some
-/// retained URI's bits carry [`SAF_GRANT_WRITE`]. A URI with no entry (or
-/// zero bits — the pre-flags reconciliation path) contributes no write
-/// claim, preserving the old conservative behaviour for that root.
-///
-/// The envelope is rebuilt from the retained set and its flags alone —
-/// never merged with a previous envelope — so revoking the last
-/// write-capable root shrinks `write` back to false instead of letting the
-/// backend claim write session-wide. An empty retained set is
-/// `SafCaps::none()` regardless of any flags supplied for other URIs.
+/// its tree ancestor; WS8 MEDIUM-2). Each root's `read`/`write` come from
+/// that root's own bits only — a write bit on one root never leaks into
+/// another root's entry. A retained root with no flags entry (or zero
+/// bits — the pre-flags reconciliation path) is present with
+/// [`RootCaps::none()`]: membership is known, capabilities are not
+/// claimed. Flags for non-retained roots never appear in the map.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn restored_caps(
-    granted_flags: &BTreeMap<String, i32>,
+pub fn restored_caps_for_roots(
     retained: &BTreeSet<String>,
-) -> SafCaps {
-    if retained.is_empty() {
-        return SafCaps::none();
-    }
-    let write = retained
+    flags: &BTreeMap<String, i32>,
+) -> BTreeMap<String, RootCaps> {
+    retained
         .iter()
-        .any(|uri| granted_flags.get(uri).copied().unwrap_or(0) & SAF_GRANT_WRITE != 0);
-    let list_tree = retained.iter().any(|uri| is_tree_uri(uri));
-    SafCaps::new(write, true, list_tree)
+        .map(|root| {
+            (
+                root.clone(),
+                saf_caps_for_root(flags.get(root).copied().unwrap_or(0)),
+            )
+        })
+        .collect()
+}
+
+/// Backend envelope for one restored root, preserving the old
+/// `restored_caps` semantics *per root*: a retained root is by definition
+/// persisted (`persist = true`), tree URIs add `list_tree` (without it
+/// `SafBackend::read_dir` refuses a restored tree), and `write` comes
+/// from that root's own bits. The backend (`SafBackend` in `sovera-vfs`)
+/// still takes one global [`SafCaps`] envelope in this slice, so
+/// [`backend_caps_for_roots`] folds these per-root envelopes into it as
+/// the safety floor; the per-root map above remains the UI's truth.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn restored_envelope_for_root(uri: &str, flags_bits: i32) -> SafCaps {
+    SafCaps::new(
+        saf_caps_for_root(flags_bits).write,
+        true,
+        is_tree_uri(uri),
+    )
+}
+
+/// Recomputes the backend's global [`SafCaps`] envelope from the current
+/// per-root envelopes.
+///
+/// This replaces the old pairwise `merge_saf_caps` monotonic union: the
+/// result is rebuilt from the map that exists *now*, so revoking the last
+/// write-capable (or last tree) root shrinks the envelope back instead of
+/// letting the backend claim that capability session-wide. An empty map
+/// is [`SafCaps::none()`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn backend_caps_for_roots(envelopes: &BTreeMap<String, SafCaps>) -> SafCaps {
+    envelopes.values().fold(SafCaps::none(), |current, added| {
+        SafCaps::new(
+            current.write || added.write,
+            current.persist || added.persist,
+            current.list_tree || added.list_tree,
+        )
+    })
+}
+
+/// Catalogue storage key ([`RootId::as_storage_key`]) for a SAF root URI,
+/// when the URI itself identifies the catalogue destination.
+///
+/// The document id of an external-storage tree URI encodes the volume
+/// and relative path (`<volume>:Android/data/<pkg>`, percent-encoded in
+/// the raw URI), so `android-data`/`android-obb` roots are recognised by
+/// that segment at a `:` boundary. Any other tree URI on the `primary`
+/// volume aliases to `android-primary`. Everything else returns `None`:
+/// an unclassified root makes no catalogue claim rather than a guessed
+/// one. This is an alias for catalogue lookups only — the per-root map
+/// itself stays keyed by the exact root string.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn root_storage_key_for_uri(uri: &str) -> Option<String> {
+    if uri.contains(":Android/data")
+        || uri.contains(":Android%2Fdata")
+        || uri.contains(":Android%2fdata")
+    {
+        Some(RootId::AndroidData.as_storage_key())
+    } else if uri.contains(":Android/obb")
+        || uri.contains(":Android%2Fobb")
+        || uri.contains(":Android%2fobb")
+    {
+        Some(RootId::AndroidObb.as_storage_key())
+    } else if is_tree_uri(uri) && uri.contains("primary") {
+        Some(RootId::AndroidPrimary.as_storage_key())
+    } else {
+        None
+    }
 }
 
 /// SAF host seam, implemented by the Java `SafBridge` plus a Rust facade.
@@ -526,22 +617,30 @@ mod tests {
     }
 
     #[test]
-    fn saf_capabilities_are_built_from_flags_and_merge_monotonically() {
-        let none = saf_caps_from_flags(false, false, false);
-        let open = saf_caps_from_flags(false, false, false);
-        let tree = saf_caps_from_flags(true, true, true);
-        assert_eq!(merge_saf_caps(none, open), none);
-        let merged = merge_saf_caps(open, tree);
-        assert_eq!(merged, tree);
-        assert_eq!(merge_saf_caps(merged, none), merged);
-        // A partial grant never silently gains the missing capability.
-        let partial = saf_caps_from_flags(true, false, false);
-        assert!(!merge_saf_caps(none, partial).persist);
-        assert!(!merge_saf_caps(none, partial).list_tree);
+    fn saf_caps_for_root_reads_only_the_grant_bits() {
+        assert_eq!(saf_caps_for_root(0), RootCaps::none());
+        assert_eq!(
+            saf_caps_for_root(SAF_GRANT_READ),
+            RootCaps::new(true, false)
+        );
+        assert_eq!(
+            saf_caps_for_root(SAF_GRANT_WRITE),
+            RootCaps::new(false, true)
+        );
+        assert_eq!(
+            saf_caps_for_root(SAF_GRANT_READ | SAF_GRANT_WRITE),
+            RootCaps::new(true, true)
+        );
+        // Unknown bits never become claims.
+        assert_eq!(saf_caps_for_root(0b1111_1100), RootCaps::none());
+        assert_eq!(
+            saf_caps_for_root(SAF_GRANT_READ | 0b1000),
+            RootCaps::new(true, false)
+        );
     }
 
     #[test]
-    fn restored_caps_come_from_the_persisted_set_and_its_flags() {
+    fn restored_caps_for_roots_are_per_root_not_a_global_union() {
         let tree = String::from("content://com.example.documents/tree/primary%3ADocuments");
         let document = String::from("content://com.example.documents/document/primary%3Afile.txt");
 
@@ -555,66 +654,140 @@ mod tests {
                 .collect()
         };
 
-        // Empty retained set: the authoritative envelope is empty, even
-        // when flags claim write for URIs that are not retained.
-        assert_eq!(
-            restored_caps(&BTreeMap::new(), &BTreeSet::new()),
-            SafCaps::none()
-        );
-        assert_eq!(
-            restored_caps(
-                &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
-                &BTreeSet::new()
-            ),
-            SafCaps::none()
-        );
-
-        // No flags entry (the pre-flags reconciliation path): persisted and
-        // listable, but no write claim is invented.
-        let restored = restored_caps(&BTreeMap::new(), &BTreeSet::from([tree.clone()]));
-        assert!(restored.persist);
-        assert!(restored.list_tree);
-        assert!(!restored.write);
-
-        // READ alone never claims write.
-        let restored = restored_caps(
-            &flags(&[(&tree, SAF_GRANT_READ)]),
-            &BTreeSet::from([tree.clone()]),
-        );
-        assert!(restored.persist && restored.list_tree && !restored.write);
-
-        // WRITE in the reconciled bits survives the restore (WS8 MEDIUM-2).
-        let restored = restored_caps(
-            &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
-            &BTreeSet::from([tree.clone()]),
-        );
-        assert!(restored.persist && restored.list_tree && restored.write);
-
-        // A restored writable document persists and writes, without tree
-        // listing.
-        let restored = restored_caps(
-            &flags(&[(&document, SAF_GRANT_WRITE)]),
-            &BTreeSet::from([document.clone()]),
-        );
-        assert!(restored.persist && restored.write && !restored.list_tree);
-
-        // The envelope is the union over retained URIs only: a write bit
-        // on a retained document upgrades the shared envelope even when
-        // the tree itself is read-only, and flags for non-retained URIs
-        // never leak in.
-        let restored = restored_caps(
+        // REGRESSION (global-union bug): a write bit on one root must not
+        // leak into another root's capabilities. The tree is read-only,
+        // the document is writable — each keeps exactly its own bits.
+        let restored = restored_caps_for_roots(
+            &BTreeSet::from([tree.clone(), document.clone()]),
             &flags(&[
                 (&tree, SAF_GRANT_READ),
                 (&document, SAF_GRANT_READ | SAF_GRANT_WRITE),
             ]),
-            &BTreeSet::from([tree.clone(), document.clone()]),
         );
-        assert!(restored.write && restored.persist && restored.list_tree);
-        let restored = restored_caps(
-            &flags(&[(&String::from("content://other/tree/x"), SAF_GRANT_WRITE)]),
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            restored.get(&tree),
+            Some(&RootCaps::new(true, false)),
+            "read-only tree must not gain write from the document"
+        );
+        assert_eq!(
+            restored.get(&document),
+            Some(&RootCaps::new(true, true))
+        );
+
+        // Empty retained set: no entries at all, even when flags claim
+        // write for roots that are not retained.
+        assert!(restored_caps_for_roots(
+            &BTreeSet::new(),
+            &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
+        )
+        .is_empty());
+
+        // No flags entry (the pre-flags reconciliation path): the root is
+        // present (membership known) but no capability is invented.
+        let restored =
+            restored_caps_for_roots(&BTreeSet::from([tree.clone()]), &BTreeMap::new());
+        assert_eq!(restored.get(&tree), Some(&RootCaps::none()));
+
+        // READ alone never claims write; WRITE survives the restore
+        // (WS8 MEDIUM-2) on its own root only.
+        let restored = restored_caps_for_roots(
             &BTreeSet::from([tree.clone()]),
+            &flags(&[(&tree, SAF_GRANT_READ)]),
         );
-        assert!(!restored.write && restored.persist && restored.list_tree);
+        assert_eq!(restored.get(&tree), Some(&RootCaps::new(true, false)));
+        let restored = restored_caps_for_roots(
+            &BTreeSet::from([tree.clone()]),
+            &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
+        );
+        assert_eq!(restored.get(&tree), Some(&RootCaps::new(true, true)));
+
+        // Flags for non-retained roots never leak in.
+        let restored = restored_caps_for_roots(
+            &BTreeSet::from([tree.clone()]),
+            &flags(&[(&String::from("content://other/tree/x"), SAF_GRANT_WRITE)]),
+        );
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.get(&tree), Some(&RootCaps::none()));
+
+        // A write-only restored document keeps write without read.
+        let restored = restored_caps_for_roots(
+            &BTreeSet::from([document.clone()]),
+            &flags(&[(&document, SAF_GRANT_WRITE)]),
+        );
+        assert_eq!(
+            restored.get(&document),
+            Some(&RootCaps::new(false, true))
+        );
+    }
+
+    #[test]
+    fn restored_envelopes_preserve_per_root_backend_semantics() {
+        let tree = String::from("content://com.example.documents/tree/primary%3ADocuments");
+        let document = String::from("content://com.example.documents/document/primary%3Afile.txt");
+
+        // Retained => persisted; tree => listable; write from own bits only.
+        let envelope = restored_envelope_for_root(&tree, 0);
+        assert!(envelope.persist && envelope.list_tree && !envelope.write);
+        let envelope = restored_envelope_for_root(&tree, SAF_GRANT_READ);
+        assert!(envelope.persist && envelope.list_tree && !envelope.write);
+        let envelope =
+            restored_envelope_for_root(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE);
+        assert!(envelope.persist && envelope.list_tree && envelope.write);
+        // A restored writable document persists and writes, without
+        // claiming tree listing.
+        let envelope = restored_envelope_for_root(&document, SAF_GRANT_WRITE);
+        assert!(envelope.persist && envelope.write && !envelope.list_tree);
+
+        // The backend envelope is recomputed from the map that exists now:
+        // removing the write-capable root shrinks `write` back to false
+        // (the old monotonic merge could never shrink).
+        let mut envelopes = BTreeMap::from([
+            (tree.clone(), restored_envelope_for_root(&tree, SAF_GRANT_READ)),
+            (
+                document.clone(),
+                restored_envelope_for_root(&document, SAF_GRANT_WRITE),
+            ),
+        ]);
+        let backend = backend_caps_for_roots(&envelopes);
+        assert!(backend.write && backend.persist && backend.list_tree);
+        envelopes.remove(&document);
+        let backend = backend_caps_for_roots(&envelopes);
+        assert!(!backend.write && backend.persist && backend.list_tree);
+        assert_eq!(
+            backend_caps_for_roots(&BTreeMap::new()),
+            SafCaps::none()
+        );
+    }
+
+    #[test]
+    fn root_storage_keys_classify_only_recognised_roots() {
+        let data =
+            String::from("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.app");
+        let obb =
+            String::from("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fobb%2Fcom.example.app");
+        let dcim =
+            String::from("content://com.android.externalstorage.documents/tree/primary%3ADCIM");
+        assert_eq!(
+            root_storage_key_for_uri(&data),
+            Some(RootId::AndroidData.as_storage_key())
+        );
+        assert_eq!(
+            root_storage_key_for_uri(&obb),
+            Some(RootId::AndroidObb.as_storage_key())
+        );
+        assert_eq!(
+            root_storage_key_for_uri(&dcim),
+            Some(RootId::AndroidPrimary.as_storage_key())
+        );
+        // Unclassified roots make no catalogue claim.
+        let sd = String::from(
+            "content://com.android.externalstorage.documents/tree/1234-5678%3ADCIM",
+        );
+        assert_eq!(root_storage_key_for_uri(&sd), None);
+        let document =
+            String::from("content://com.android.externalstorage.documents/document/primary%3Afile.txt");
+        assert_eq!(root_storage_key_for_uri(&document), None);
     }
 
     #[test]

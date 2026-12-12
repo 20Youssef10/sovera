@@ -17,6 +17,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.util.Log;
 
@@ -30,6 +32,7 @@ import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.LifecycleRegistry;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -91,6 +94,18 @@ public final class SafBridge {
     private static final String COL_SIZE = DocumentsContract.Document.COLUMN_SIZE;
     private static final String COL_LAST_MODIFIED = DocumentsContract.Document.COLUMN_LAST_MODIFIED;
     private static final String COL_FLAGS = DocumentsContract.Document.COLUMN_FLAGS;
+
+    /**
+     * ExternalStorageProvider authority, used only to build the tree
+     * document URI that seeds the picker ({@link #requestTreeForPath}).
+     * The authority plus the {@code <volumeId>:<relative path>} document
+     * id are that provider's convention (provider detail — device-verify
+     * per the Explorer Android design §8); if a build's provider does not
+     * resolve it, DocumentsUI ignores the seed and the user navigates,
+     * which is the documented fallback below.
+     */
+    private static final String EXTERNAL_STORAGE_AUTHORITY =
+            "com.android.externalstorage.documents";
 
     private static final int FLAG_SUPPORTS_WRITE = 1 << 1;
     private static final int FLAG_SUPPORTS_DELETE = 1 << 2;
@@ -339,6 +354,134 @@ public final class SafBridge {
                 launcher.launch(null);
             }
         });
+    }
+
+    /**
+     * Rust &rarr; Java: starts ACTION_OPEN_DOCUMENT_TREE initially showing
+     * the filesystem {@code path} (for example a catalogue folder such as
+     * {@code /storage/emulated/0/Android/data/<pkg>}).
+     *
+     * <p>Construction (all Java-side, verified against the official
+     * references at developer.android.com): the tree document URI is built
+     * with {@link DocumentsContract#buildTreeDocumentUri(String, String)}
+     * over the ExternalStorageProvider authority, then handed to
+     * {@link #requestTree(Uri)} — the AndroidX {@code OpenDocumentTree}
+     * contract forwards a non-null input Uri as
+     * {@link DocumentsContract#EXTRA_INITIAL_URI} on API 26+ (the
+     * contract's own {@code Build.VERSION_CODES.O} guard; this app's
+     * minSdk is 26, so no version branch is needed here), and the
+     * reference states that extra "sets the desired initial location"
+     * for {@code ACTION_OPEN_DOCUMENT_TREE} and should specify a
+     * document or tree URI. The document id is derived from the path by
+     * longest-prefix matching against {@link StorageVolume#getDirectory()}
+     * (the same volume APIs {@code SoveraBridge.volumesJson} already
+     * relies on, API 24+): the volume segment is {@code "primary"} for
+     * the primary volume and {@link StorageVolume#getUuid()} otherwise,
+     * matching the provider's {@code <volumeId>:<relative path>}
+     * convention. The returned location remains authoritative — the
+     * user may choose anywhere, and Rust registers what arrives.
+     *
+     * <p>Fallbacks, never throws across JNI: a null/empty path or a path
+     * no mounted volume contains opens the plain picker
+     * ({@link #requestTree()}) at its default location (logged
+     * data-free — no path or URI is ever logged, SAF-3). No permission
+     * is needed or requested: launching the picker is the SAF user
+     * gesture itself.
+     *
+     * @return {@code false} while no launcher is registered yet, so the
+     *         Rust caller can retry instead of believing a picker is
+     *         showing; {@code true} when launched or posted
+     */
+    public static boolean requestTreeForPath(String path) {
+        if (treeLauncher == null) {
+            return false;
+        }
+        if (path == null || path.isEmpty()) {
+            return requestTree();
+        }
+        if (path.startsWith("content://")) {
+            // Callers that already hold a tree/document URI pass it
+            // through unchanged (the contract forwards it as
+            // EXTRA_INITIAL_URI); filesystem paths take the build below.
+            try {
+                return requestTree(Uri.parse(path));
+            } catch (RuntimeException invalid) {
+                Log.w("SoveraSaf", "requestTreeForPath: invalid initial URI; "
+                        + "opening the picker at its default location");
+                return requestTree();
+            }
+        }
+        Uri initialUri = buildTreeUriForPath(path);
+        if (initialUri == null) {
+            Log.w("SoveraSaf", "requestTreeForPath: could not build an "
+                    + "initial location; opening the picker at its default location");
+            return requestTree();
+        }
+        return requestTree(initialUri);
+    }
+
+    /**
+     * Builds the ExternalStorageProvider tree document URI for a
+     * filesystem path, or {@code null} when no mounted volume contains
+     * it. Never logs the path or the URI (SAF-3).
+     */
+    private static Uri buildTreeUriForPath(String path) {
+        Activity host = activity;
+        if (host == null) {
+            return null;
+        }
+        try {
+            String absolute = new File(path).getAbsolutePath();
+            while (absolute.length() > 1 && absolute.endsWith("/")) {
+                absolute = absolute.substring(0, absolute.length() - 1);
+            }
+            StorageManager manager = host.getSystemService(StorageManager.class);
+            if (manager == null) {
+                return null;
+            }
+            List<StorageVolume> volumes = manager.getStorageVolumes();
+            if (volumes == null) {
+                return null;
+            }
+            StorageVolume best = null;
+            String bestDirectory = null;
+            for (StorageVolume volume : volumes) {
+                if (volume == null) {
+                    continue;
+                }
+                File directory = volume.getDirectory();
+                if (directory == null) {
+                    continue;
+                }
+                String mount = directory.getAbsolutePath();
+                boolean contains = absolute.equals(mount)
+                        || absolute.startsWith(mount + "/");
+                if (contains && (bestDirectory == null
+                        || mount.length() > bestDirectory.length())) {
+                    best = volume;
+                    bestDirectory = mount;
+                }
+            }
+            if (best == null) {
+                return null;
+            }
+            String volumeId = best.isPrimary() ? "primary" : best.getUuid();
+            if (volumeId == null || volumeId.isEmpty()) {
+                return null;
+            }
+            String relative = absolute.substring(bestDirectory.length());
+            while (relative.startsWith("/")) {
+                relative = relative.substring(1);
+            }
+            String documentId = relative.isEmpty()
+                    ? volumeId : volumeId + ":" + relative;
+            return DocumentsContract.buildTreeDocumentUri(
+                    EXTERNAL_STORAGE_AUTHORITY, documentId);
+        } catch (RuntimeException failure) {
+            Log.w("SoveraSaf", "requestTreeForPath initial-location build failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return null;
+        }
     }
 
     /**

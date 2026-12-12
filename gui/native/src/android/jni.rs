@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, JniFacade, SafRequestKind, SafRoot,
+    SAF_GRANT_READ, SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -892,6 +892,69 @@ pub fn request_open_tree() -> Result<bool, JniBridgeError> {
         value
             .z()
             .map_err(|error| JniBridgeError::Jni(format!("SafBridge.requestTree result: {error}")))
+    })
+}
+
+/// Launches the tree picker seeded at a filesystem path via
+/// `SafBridge.requestTreeForPath(String)`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the [`volumes_json`]
+/// pattern (activity class loader, pending exceptions cleared). The
+/// parameter is the grant contract's `initial_uri`: a filesystem *path*
+/// (Java builds the tree document URI for it) or a ready-made
+/// `content://` tree/document URI (passed through). All
+/// `DocumentsContract` construction is Java-side, where
+/// `SafBridge.requestTreeForPath` builds the tree document URI
+/// (`DocumentsContract.buildTreeDocumentUri`) that the
+/// AndroidX `OpenDocumentTree` contract forwards as
+/// `DocumentsContract.EXTRA_INITIAL_URI` on API 26+ (this app's minSdk,
+/// so no version guard is needed here). Returns `true` only when the
+/// picker was actually launched or posted; `false` when no Activity is
+/// attached, the Java launcher is not registered yet, or the call
+/// failed — in which case the error is logged data-free (the path/URI
+/// is never logged, SAF-3) and the caller may retry. The result still
+/// arrives asynchronously through `nativeOnSafResult`, and the root
+/// registered is whichever location the user chose. This is not a
+/// Java&nbsp;&rarr;&nbsp;Rust native entry point, so it adds nothing to
+/// `jni_entry_points`.
+pub fn request_tree_grant(initial_uri: &str) -> bool {
+    match request_tree_grant_impl(initial_uri) {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("sovera JNI request_tree_grant unavailable: {error}");
+            false
+        }
+    }
+}
+
+fn request_tree_grant_impl(initial_uri: &str) -> Result<bool, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SafBridge")?;
+        let jni_uri = new_string(env, initial_uri, "allocate initial URI")
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        let value = match env.call_static_method(
+            class,
+            "requestTreeForPath",
+            "(Ljava/lang/String;)Z",
+            &[(&jni_uri).into()],
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "SafBridge.requestTreeForPath");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        value.z().map_err(|error| {
+            JniBridgeError::Jni(format!("SafBridge.requestTreeForPath result: {error}"))
+        })
     })
 }
 

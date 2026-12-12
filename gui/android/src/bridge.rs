@@ -24,7 +24,7 @@ use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
     configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
-    set_facade, volumes_json,
+    request_tree_grant, set_facade, volumes_json,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -40,7 +40,11 @@ pub(crate) enum UiCommand {
     /// A SAF root delivered by the Activity Result callback.
     SafRoot {
         uri: String,
-        caps: SafCaps,
+        /// Per-root read/write truth for this root only (mobile Local tab).
+        root_caps: seams::RootCaps,
+        /// Per-root backend envelope (`write`/`persist`/`list_tree`) folded
+        /// into the backend's global `SafCaps` by recomputation.
+        envelope: SafCaps,
         persistable: bool,
     },
     /// Currently held SAF URIs after a permissions reconciliation, with
@@ -61,6 +65,18 @@ pub(crate) enum UiCommand {
 /// app-owned folder stays browsable, nothing else was granted.
 const NO_FOLDER_HINT: &str = "No folder picked: browsing the app folder only";
 
+/// System per-app persisted URI-grant budget: 512 on API 30+ and 128 on
+/// API 29 (AOSP `UriGrantsManagerService.MAX_PERSISTED_URI_GRANTS`:
+/// android-10.0.0_r47 = 128, android-11.0.0_r1 = 512). Beyond the budget
+/// the system silently prunes the oldest persisted grants, so a grant
+/// taken near the cap can vanish underneath the user. Retired roots must
+/// therefore hand their budget back via `release_dropped_roots`
+/// (release-on-forget); surfacing eviction choices in the UI when the
+/// retained count approaches this budget is a follow-up slice, not this
+/// one. SAF grants need no manifest permission, so nothing here changes
+/// the permission surface.
+const SAF_PERSISTED_GRANT_BUDGET: usize = 512;
+
 /// Send + Sync state behind [`SoveraJniFacade`]. No Slint types live here.
 pub(crate) struct FacadeState {
     pub(crate) controller: Arc<Mutex<GuiApp>>,
@@ -73,7 +89,22 @@ pub(crate) struct FacadeState {
     saf: RwLock<Option<SafBackend>>,
     /// Mirror of the delivered roots, used to rebuild after a grant is revoked.
     saf_roots: Mutex<BTreeSet<String>>,
+    /// Backend safety-floor envelope, recomputed from `root_envelopes`
+    /// after every change (never a monotonic union carried across
+    /// rebuilds, so revocation shrinks it).
     saf_caps: Mutex<SafCaps>,
+    /// Per-root read/write truth keyed by the exact root string (the
+    /// retained/delivered URI, trailing `/` trimmed — the same key as
+    /// `saf_roots`). Catalogue storage keys (`RootId::as_storage_key`,
+    /// e.g. `android-data`) resolve through [`FacadeState::root_caps`].
+    /// Entries for released roots are dropped on every rebuild and
+    /// wholesale on reconciliation.
+    root_caps_map: Mutex<BTreeMap<String, seams::RootCaps>>,
+    /// Per-root backend envelopes keyed as `root_caps_map`, folded into
+    /// `saf_caps` by `seams::backend_caps_for_roots`. Kept beside the
+    /// read/write map because `persist`/`list_tree` are envelope facts
+    /// that `RootCaps` deliberately does not carry.
+    root_envelopes: Mutex<BTreeMap<String, SafCaps>>,
     /// Once-per-session guard for the first-run SAF tree auto-pick.
     auto_pick: Mutex<AutoPickGuard>,
     /// Whether a permissions reconciliation has been applied this session,
@@ -86,8 +117,7 @@ pub(crate) struct FacadeState {
     /// Storage-roots catalogue built once at install: the static
     /// `discover_roots()` entries merged with the Java volumes
     /// snapshot. Cached here for the mobile Local-tab catalogue
-    /// slice, which reads it via `catalogue_roots()`; the mobile
-    /// face does not consume roots yet.
+    /// slice, which reads it via `catalogue_roots()` at startup.
     catalogue_roots: Mutex<Vec<RootEntry>>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
@@ -107,6 +137,8 @@ impl FacadeState {
             saf: RwLock::new(None),
             saf_roots: Mutex::new(BTreeSet::new()),
             saf_caps: Mutex::new(SafCaps::none()),
+            root_caps_map: Mutex::new(BTreeMap::new()),
+            root_envelopes: Mutex::new(BTreeMap::new()),
             auto_pick: Mutex::new(AutoPickGuard::new()),
             saf_reconciled: Mutex::new(false),
             default_root: Mutex::new(None),
@@ -170,13 +202,62 @@ impl FacadeState {
 
     /// The install-time merged catalogue (see the
     /// `catalogue_roots` field). Consumed by the mobile Local-tab
-    /// slice; unused until then.
-    #[allow(dead_code)]
+    /// slice at startup (`mobile::run_mobile`).
     pub(crate) fn catalogue_roots(&self) -> Vec<RootEntry> {
         self.catalogue_roots
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// Per-root capabilities for `root_key`, or `None` when no grant is
+    /// held (or known) for that root — absence is "no claim", never a
+    /// guessed capability.
+    ///
+    /// Lookup order: the exact root string first (the retained/delivered
+    /// URI key the map is stored under, trailing `/` ignored), then the
+    /// catalogue storage key (`RootId::as_storage_key`, e.g.
+    /// `android-data`), resolved by classifying each held root URI with
+    /// `seams::root_storage_key_for_uri`; the first match in key order
+    /// wins. Per-root isolation is the point: a writable root never makes
+    /// another root answer `write`.
+    pub fn root_caps(&self, root_key: &str) -> Option<seams::RootCaps> {
+        let map = self
+            .root_caps_map
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(caps) = map.get(root_key.trim_end_matches('/')) {
+            return Some(*caps);
+        }
+        map.iter()
+            .find(|(root_uri, _)| {
+                seams::root_storage_key_for_uri(root_uri).as_deref() == Some(root_key)
+            })
+            .map(|(_, caps)| *caps)
+    }
+
+    /// Launches the SAF tree picker seeded at `initial_uri`'s location.
+    ///
+    /// The value is a filesystem *path* (Java
+    /// `SafBridge.requestTreeForPath` builds the tree document URI for
+    /// it) or a ready-made `content://` tree/document URI (passed
+    /// through). Best-effort and synchronous only in the launch:
+    /// returns `true` when the picker was actually
+    /// launched or posted, `false` when the bridge is not attached /
+    /// the launcher is not registered yet (the caller may retry; the
+    /// auto-pick shot is not consumed then). A successful launch
+    /// consumes the one-shot auto-pick, exactly like
+    /// `request_tree_explicit`, so `maybe_auto_pick` cannot immediately
+    /// fire a second, generic picker over this one; the result arrives
+    /// through the existing `on_saf_result`/`on_saf_root` flow, which
+    /// registers whatever root the user actually chose. The path/URI
+    /// is never logged (SAF-3).
+    pub fn request_root_grant(&self, initial_uri: &str) -> bool {
+        let launched = request_tree_grant(initial_uri);
+        if launched {
+            self.note_auto_pick_requested();
+        }
+        launched
     }
 
     fn roots(&self) -> BTreeSet<String> {
@@ -211,6 +292,23 @@ impl FacadeState {
             .saf_caps
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = caps;
+        // Released roots lose their per-root entries here too: the maps
+        // must never keep answering capabilities for a root the backend
+        // allow-list no longer contains.
+        {
+            let mut caps_by_root = self
+                .root_caps_map
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            caps_by_root.retain(|root, _| roots.contains(root));
+        }
+        {
+            let mut envelopes = self
+                .root_envelopes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            envelopes.retain(|root, _| roots.contains(root));
+        }
         mobile::install_saf_backend(Arc::new(backend));
     }
 
@@ -372,11 +470,10 @@ fn volumes_snapshot() -> String {
 /// Builds the Android catalogue: `discover_roots()` merged with the
 /// live volumes snapshot (see `sovera_core::merge_android_volumes`).
 ///
-/// `mobile.rs` does not consume the catalogue yet (the Local-tab
-/// slice follows against this contract), so `install` caches the
-/// result in `FacadeState::catalogue_roots` at startup — after the
-/// Java bridge attach, so the snapshot fetch has an Activity —
-/// instead of re-enumerating volumes over JNI per tick.
+/// `install` caches the result in `FacadeState::catalogue_roots`
+/// at startup — after the Java bridge attach, so the snapshot fetch
+/// has an Activity — instead of re-enumerating volumes over JNI per
+/// tick. `mobile.rs` reads it once via `catalogue_roots()`.
 fn merged_android_roots() -> Vec<RootEntry> {
     merge_android_volumes(discover_roots(), &volumes_snapshot())
 }
@@ -575,10 +672,36 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
         }
         UiCommand::SafRoot {
             uri,
-            caps: added,
+            root_caps: added_root_caps,
+            envelope: added_envelope,
             persistable,
         } => {
-            let merged = seams::merge_saf_caps(state.caps(), added);
+            // Per-root truth first: this root's read/write entry and its
+            // backend envelope join the maps, then the backend envelope
+            // is recomputed from every current root's envelope — never a
+            // monotonic union carried across rebuilds, so a later
+            // revocation can shrink it again.
+            {
+                let mut envelopes = state
+                    .root_envelopes
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                envelopes.insert(uri.clone(), added_envelope);
+            }
+            {
+                let mut caps_by_root = state
+                    .root_caps_map
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                caps_by_root.insert(uri.clone(), added_root_caps);
+            }
+            let merged = {
+                let envelopes = state
+                    .root_envelopes
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                seams::backend_caps_for_roots(&envelopes)
+            };
             let mut roots = state.roots();
             roots.insert(uri.clone());
             if merged != state.caps() || state.backend().is_none() {
@@ -628,13 +751,48 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 .saf_reconciled
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = true;
-            // The envelope is rebuilt from the retained set and its live
-            // grant bits (WS8 MEDIUM-2): a caps-only change (e.g. the
-            // write bit revoked while the URI was retained) rebuilds too,
-            // while navigation below keys off the root set changing.
-            let new_caps = seams::restored_caps(&granted_flags, &retained);
+            // Per-root truth and the backend envelope are rebuilt from
+            // the retained set and its live grant bits (WS8 MEDIUM-2):
+            // a caps-only change (e.g. the write bit revoked while the
+            // URI was retained) rebuilds too, while navigation below
+            // keys off the root set changing. The maps are replaced
+            // wholesale, so a dropped root's per-root entry disappears
+            // here even when no rebuild follows; `release_dropped_roots`
+            // below additionally hands its persisted budget back.
+            let restored_caps = seams::restored_caps_for_roots(&retained, &granted_flags);
+            let envelopes: BTreeMap<String, SafCaps> = retained
+                .iter()
+                .map(|uri| {
+                    (
+                        uri.clone(),
+                        seams::restored_envelope_for_root(
+                            uri,
+                            granted_flags.get(uri).copied().unwrap_or(0),
+                        ),
+                    )
+                })
+                .collect();
+            let new_caps = seams::backend_caps_for_roots(&envelopes);
             let previous_roots = state.roots();
             let changed = previous_roots != retained;
+            *state
+                .root_caps_map
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = restored_caps;
+            *state
+                .root_envelopes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = envelopes;
+            if retained.len() >= SAF_PERSISTED_GRANT_BUDGET {
+                // Data-free (a count, never a URI): at the system budget
+                // the oldest grants are pruned silently by the platform,
+                // so release-on-forget/eviction is needed — follow-up
+                // UI slice, documented at `SAF_PERSISTED_GRANT_BUDGET`.
+                eprintln!(
+                    "sovera-gui-android: persisted SAF grants at system budget \
+                     ({SAF_PERSISTED_GRANT_BUDGET}); releasing a forgotten root is required"
+                );
+            }
             if changed || new_caps != state.caps() {
                 if changed {
                     // Hand grants for roots this reconciliation dropped
@@ -715,7 +873,8 @@ impl JniFacade for SoveraJniFacade {
         let (write, persist, list_tree) = root.capabilities();
         self.0.enqueue(UiCommand::SafRoot {
             uri: root.uri.trim_end_matches('/').to_owned(),
-            caps: seams::saf_caps_from_flags(write, persist, list_tree),
+            root_caps: seams::saf_caps_for_root(root.granted_flags),
+            envelope: SafCaps::new(write, persist, list_tree),
             persistable: root.persistable,
         });
     }
