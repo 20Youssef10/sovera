@@ -69,7 +69,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
 use sovera_core::library::{
-    DEFAULT_LIBRARY_PAGE_LIMIT, LibraryCollection, LibraryItem, LibraryPage, LibraryProvider,
+    LibraryCollection, LibraryItem, LibraryPage, LibraryProvider, DEFAULT_LIBRARY_PAGE_LIMIT,
 };
 use sovera_vfs::VfsError;
 
@@ -273,6 +273,9 @@ struct RawItem {
     /// ordinary library pages parse it as `false`. Recorded here so the
     /// Recycle Bin consumer (next slice) can rely on it instead of
     /// re-deriving it from the collection name.
+    // Populated by `queryTrashed` parsing above; consumed by the Android
+    // recycle-bin slice — no lib reader yet, hence the allow.
+    #[allow(dead_code)]
     trashed: bool,
 }
 
