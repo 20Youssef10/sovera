@@ -27,12 +27,14 @@
 //! chain, which verification then reports as broken.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::roots::NetworkLocation;
 
 /// `prev_hash` of the first audit row: 64 zeros.
 pub const GENESIS_PREV_HASH: &str =
@@ -60,6 +62,11 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS root_pins (
     root_id   TEXT PRIMARY KEY,
     pinned_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS network_locations (
+    uri      TEXT PRIMARY KEY,
+    label    TEXT NOT NULL,
+    added_at INTEGER NOT NULL
 );";
 
 /// A saved location shown in the sidebar and the bookmark picker.
@@ -343,6 +350,79 @@ impl Store {
             pinned.push(row.map_err(sql)?);
         }
         Ok(pinned)
+    }
+
+    /// Saves a network location under its URI, recorded with the
+    /// current time in Unix seconds.
+    ///
+    /// Saving is an idempotent upsert keyed by `uri`: saving the same
+    /// URI again updates its `label` but preserves the original
+    /// `added_at`, so a relabel never reorders
+    /// [`Store::list_network_locations`]. The URI is stored verbatim
+    /// as opaque user data; no scheme validation or protocol contact
+    /// happens here (see `roots::network_location_entries` for how a
+    /// stored URI becomes a catalogue entry).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the insert fails and
+    /// [`StoreError::Io`] when the system clock cannot be read.
+    pub fn add_network_location(&self, uri: &str, label: &str) -> Result<(), StoreError> {
+        let added_at = unix_now()?;
+        self.lock()
+            .execute(
+                "INSERT INTO network_locations (uri, label, added_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(uri) DO UPDATE SET label = excluded.label",
+                params![uri, label, added_at],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Removes the saved network location for `uri`, returning `true`
+    /// when a location was present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the delete fails.
+    pub fn remove_network_location(&self, uri: &str) -> Result<bool, StoreError> {
+        let removed = self
+            .lock()
+            .execute("DELETE FROM network_locations WHERE uri = ?1", params![uri])
+            .map_err(sql)?;
+        Ok(removed > 0)
+    }
+
+    /// Returns every saved network location, oldest first.
+    ///
+    /// Locations saved in the same second are tie-broken by URI, so
+    /// the order is always deterministic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sql`] when the query fails.
+    pub fn list_network_locations(&self) -> Result<Vec<NetworkLocation>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT uri, label FROM network_locations \
+                 ORDER BY added_at ASC, uri ASC",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(NetworkLocation {
+                    uri: row.get(0)?,
+                    label: row.get(1)?,
+                })
+            })
+            .map_err(sql)?;
+
+        let mut locations = Vec::new();
+        for row in rows {
+            locations.push(row.map_err(sql)?);
+        }
+        Ok(locations)
     }
 
     /// Appends an audit row and returns its identifier.
@@ -647,7 +727,7 @@ pub(crate) fn sql(err: rusqlite::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuditQueue, GENESIS_PREV_HASH, Store};
+    use super::{AuditQueue, Store, GENESIS_PREV_HASH};
 
     #[test]
     fn genesis_hash_is_sixty_four_zeros() {
@@ -677,11 +757,9 @@ mod tests {
 
         assert!(store.delete_meta("first_run").expect("delete meta"));
         assert_eq!(store.get_meta("first_run").expect("read deleted key"), None);
-        assert!(
-            !store
-                .delete_meta("first_run")
-                .expect("second delete is a no-op")
-        );
+        assert!(!store
+            .delete_meta("first_run")
+            .expect("second delete is a no-op"));
     }
 
     #[test]
@@ -729,6 +807,79 @@ mod tests {
             store.pinned_roots().expect("list remaining pins"),
             vec!["volume:/mnt/data"]
         );
+    }
+
+    #[test]
+    fn network_locations_round_trip_relabel_and_remove() {
+        let store = Store::open_in_memory().expect("open store");
+
+        assert!(store
+            .list_network_locations()
+            .expect("list empty locations")
+            .is_empty());
+
+        // Insert in URI order as well as time order, so the expected
+        // list order below is the same whether or not the two saves
+        // land in the same second (`added_at ASC, uri ASC`).
+        store
+            .add_network_location("file:///srv/shared", "Shared")
+            .expect("add file location");
+        store
+            .add_network_location("smb://server/share", "Server share")
+            .expect("add smb location");
+
+        let added_at: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT added_at FROM network_locations WHERE uri = ?1",
+                rusqlite::params!["file:///srv/shared"],
+                |row| row.get(0),
+            )
+            .expect("read added_at")
+        };
+        assert!(added_at > 0);
+
+        let locations = store.list_network_locations().expect("list locations");
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].uri, "file:///srv/shared");
+        assert_eq!(locations[0].label, "Shared");
+        assert_eq!(locations[1].uri, "smb://server/share");
+        assert_eq!(locations[1].label, "Server share");
+
+        // Re-adding the same URI is an idempotent relabel: one row,
+        // the new label, and the original `added_at` preserved.
+        store
+            .add_network_location("file:///srv/shared", "Shared folder")
+            .expect("relabel file location");
+        let relabelled_at: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT added_at FROM network_locations WHERE uri = ?1",
+                rusqlite::params!["file:///srv/shared"],
+                |row| row.get(0),
+            )
+            .expect("read relabelled added_at")
+        };
+        assert_eq!(relabelled_at, added_at, "relabel must preserve added_at");
+
+        let locations = store.list_network_locations().expect("list relabelled");
+        assert_eq!(locations.len(), 2, "relabel must not duplicate the row");
+        assert_eq!(locations[0].uri, "file:///srv/shared");
+        assert_eq!(locations[0].label, "Shared folder");
+        assert_eq!(locations[1].uri, "smb://server/share");
+
+        assert!(store
+            .remove_network_location("smb://server/share")
+            .expect("remove smb location"));
+        assert!(
+            !store
+                .remove_network_location("smb://server/share")
+                .expect("second remove is a no-op"),
+            "removing an absent location reports false"
+        );
+        let locations = store.list_network_locations().expect("list remaining");
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri, "file:///srv/shared");
     }
 
     #[test]

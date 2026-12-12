@@ -81,9 +81,9 @@ pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
 pub use recycle::resolve_remove_mode;
 pub use roots::{
-    ANDROID_PRIMARY_VOLUME_UUID, RootAvailability, RootEntry, RootId, RootRoute,
+    ANDROID_PRIMARY_VOLUME_UUID, NetworkLocation, RootAvailability, RootEntry, RootId, RootRoute,
     android_volume_entries, annotate_bookmarks, discover_roots, merge_android_volumes,
-    route_for_entry,
+    merge_network_locations, network_location_entries, route_for_entry,
 };
 pub use sovera_vfs::{
     BackendRegistry, ConflictPolicy, Entry, EntryKind, RemoveMode, TrashCaps, TrashEntry, TrashId,

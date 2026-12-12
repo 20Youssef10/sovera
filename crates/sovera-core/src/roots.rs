@@ -31,6 +31,14 @@
 //! renames entries. Pinning a root is store state keyed by
 //! [`RootId::as_storage_key`].
 //!
+//! Saved network locations are likewise store user data, kept apart
+//! from the pure enumeration above: [`network_location_entries`]
+//! maps stored [`NetworkLocation`]s to catalogue children of the
+//! `Network` singleton (no protocol client exists, so non-`file`
+//! schemes are honestly [`RootAvailability::UnsupportedProtocol`]),
+//! and [`merge_network_locations`] places them immediately after
+//! that singleton, before Trash.
+//!
 //! On Android, the Java bridge supplies a volumes snapshot (plain
 //! JSON data; Rust never sees a `StorageVolume` object).
 //! [`android_volume_entries`] parses it into mounted volume
@@ -73,7 +81,18 @@ pub enum RootId {
     /// The recycle-bin virtual root; its path is `None`.
     Trash,
     /// The network catalogue placeholder; its path is `None` in v1.
+    /// Saved locations are its children (see [`RootId::NetworkLocation`]);
+    /// this singleton remains the "Network" landing entry itself.
     Network,
+    /// A saved network location, identified by its full URI string
+    /// (for example `smb://server/share` or `file:///srv/share`). The
+    /// URI is opaque user data: it is stored and compared verbatim,
+    /// never parsed into a backend path until a client exists for its
+    /// scheme (see [`network_location_entries`]).
+    NetworkLocation {
+        /// The saved location's URI, exactly as stored.
+        uri: String,
+    },
     /// A mounted volume, identified by its mount-point string.
     Volume {
         /// Mount point, for example `/mnt/data` or `C:/`.
@@ -94,9 +113,11 @@ impl RootId {
     /// example by the `root_pins` table in the store.
     ///
     /// Built-ins use their plain slug (`home`, `desktop`, …), volumes
-    /// use `volume:<mount_point>`, and the Android entries use their
-    /// kebab-case slugs (`android-primary`, …). Renaming a display
-    /// label never changes a key.
+    /// use `volume:<mount_point>`, saved network locations use
+    /// `network:<uri>` (distinct from the `network` singleton key),
+    /// and the Android entries use their kebab-case slugs
+    /// (`android-primary`, …). Renaming a display label never changes
+    /// a key.
     pub fn as_storage_key(&self) -> String {
         match self {
             Self::Home => "home".to_owned(),
@@ -108,6 +129,7 @@ impl RootId {
             Self::Videos => "videos".to_owned(),
             Self::Trash => "trash".to_owned(),
             Self::Network => "network".to_owned(),
+            Self::NetworkLocation { uri } => format!("network:{uri}"),
             Self::Volume { mount_point } => format!("volume:{mount_point}"),
             Self::AndroidPrimary => "android-primary".to_owned(),
             Self::AndroidAppStorage => "android-app-storage".to_owned(),
@@ -144,6 +166,11 @@ pub enum RootAvailability {
     Unmounted,
     /// The entry is mounted read-only, for example a system location.
     ReadOnly,
+    /// The entry's scheme has no client in this build (a saved
+    /// network location such as `smb://…`, or a malformed URI).
+    /// Opening it explains the missing protocol; it is never routed
+    /// to a backend and never shown as an empty folder.
+    UnsupportedProtocol,
 }
 
 /// One entry in the storage-roots catalogue.
@@ -186,6 +213,189 @@ impl RootEntry {
     }
 }
 
+/// One saved network location, as returned by
+/// [`Store::list_network_locations`](crate::store::Store::list_network_locations).
+///
+/// `uri` is the stable identity (it becomes
+/// [`RootId::NetworkLocation`]); `label` is display text only and may
+/// be renamed without changing the identity. The order locations were
+/// added in lives in the store (`added_at`), not here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkLocation {
+    /// The saved location's URI, exactly as stored.
+    pub uri: String,
+    /// The user-facing label for this location.
+    pub label: String,
+}
+
+/// Maps saved network locations onto catalogue entries, in input
+/// order.
+///
+/// This is a pure mapping: it reads no store and performs no I/O, and
+/// [`discover_roots`] deliberately stays that way too (it has no store
+/// access). A face lists the saved locations from the store
+/// ([`Store::list_network_locations`](crate::store::Store::list_network_locations)),
+/// maps them here, and merges the result with
+/// [`merge_network_locations`]. No protocol client is implied or
+/// contacted: the URI is never opened, probed or parsed into a
+/// backend path beyond the `file://` rule below.
+///
+/// Availability by scheme:
+///
+/// - `file://…` with a non-empty remainder is [`RootAvailability::Ready`]
+///   and its `path` is the remainder with the `file://` prefix stripped
+///   verbatim (`file:///srv/share` → `/srv/share`; a `localhost`
+///   authority is dropped, so `file://localhost/srv/share` →
+///   `/srv/share`). Scheme matching is case-insensitive. No existence
+///   probe is made — `Ready` here means "locally openable in
+///   principle", and a listing of a missing path surfaces its own
+///   error in the face, exactly as for a volume.
+/// - Every other well-formed scheme (`smb`, `nfs`, `ftp`, `sftp`,
+///   `webdav`, and anything else) is
+///   [`RootAvailability::UnsupportedProtocol`] with `path: None`:
+///   SOVERA has no client for it yet (02 §6), so the entry explains
+///   itself and stays in the catalogue instead of pretending to be an
+///   empty folder.
+/// - A malformed URI — no `://` separator, an empty or invalid scheme
+///   (a scheme must start with a letter and continue with letters,
+///   digits, `+`, `-` or `.`), or an empty remainder — is likewise
+///   `UnsupportedProtocol` with `path: None`.
+///
+/// The entry `label` is the stored label. When it is empty (or only
+/// whitespace), the label falls back to the URI verbatim, and to
+/// `"Network location"` when the URI is empty too, so a malformed or
+/// unlabelled row is still identifiable in a face.
+pub fn network_location_entries(locations: &[NetworkLocation]) -> Vec<RootEntry> {
+    locations
+        .iter()
+        .map(|location| {
+            let (path, availability) = network_location_path(&location.uri);
+            RootEntry::new(
+                RootId::NetworkLocation {
+                    uri: location.uri.clone(),
+                },
+                &network_location_label(location),
+                path,
+                availability,
+            )
+        })
+        .collect()
+}
+
+/// The display label for one saved location: the stored label, else
+/// the URI, else a fixed placeholder (see [`network_location_entries`]).
+fn network_location_label(location: &NetworkLocation) -> String {
+    if !location.label.trim().is_empty() {
+        location.label.clone()
+    } else if !location.uri.is_empty() {
+        location.uri.clone()
+    } else {
+        "Network location".to_owned()
+    }
+}
+
+/// Resolves one saved URI to its catalogue `(path, availability)`
+/// pair. Only `file://` resolves to a local path; every other scheme
+/// and every malformed URI is honestly `UnsupportedProtocol`.
+fn network_location_path(uri: &str) -> (Option<String>, RootAvailability) {
+    let Some(separator) = uri.find("://") else {
+        return (None, RootAvailability::UnsupportedProtocol);
+    };
+    let scheme = &uri[..separator];
+    let mut scheme_chars = scheme.chars();
+    let scheme_is_valid = matches!(scheme_chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && scheme_chars
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_is_valid {
+        return (None, RootAvailability::UnsupportedProtocol);
+    }
+    let remainder = &uri[separator + "://".len()..];
+    if remainder.is_empty() {
+        return (None, RootAvailability::UnsupportedProtocol);
+    }
+    if !scheme.eq_ignore_ascii_case("file") {
+        return (None, RootAvailability::UnsupportedProtocol);
+    }
+    // A `localhost` authority names this machine, so the path after
+    // it is already absolute; dropping it keeps `file://localhost/…`
+    // from becoming a bogus relative `localhost/…` path. Any other
+    // remainder is kept verbatim, i.e. the `file://` prefix stripped.
+    let after_localhost = remainder
+        .get(.."localhost".len())
+        .filter(|host| host.eq_ignore_ascii_case("localhost"))
+        .and_then(|_| remainder.get("localhost".len()..));
+    let path = after_localhost
+        .filter(|after_localhost| after_localhost.starts_with('/'))
+        .unwrap_or(remainder);
+    if path.is_empty() {
+        (None, RootAvailability::UnsupportedProtocol)
+    } else {
+        (Some(path.to_owned()), RootAvailability::Ready)
+    }
+}
+
+/// Merges saved network locations into an existing catalogue.
+///
+/// The supplied locations are authoritative for
+/// [`RootId::NetworkLocation`] entries (mirroring
+/// [`merge_android_volumes`] for volumes): any such entries already in
+/// `roots` are dropped first, so a removed location disappears on
+/// re-merge. Duplicate URIs in `locations` keep their first entry.
+///
+/// Flat-list order (the merge semantics for this slice): the
+/// [`RootId::Network`] singleton remains the "Network" landing entry,
+/// the saved locations follow it immediately as its children, and the
+/// [`RootId::Trash`] singleton follows them. Because
+/// [`discover_roots`] currently emits Trash before Network, merging a
+/// non-empty location list moves the Trash singleton to after the
+/// locations to achieve that order; merging an empty list leaves the
+/// catalogue order untouched. When no Network singleton is present,
+/// the locations are appended (still before a Trash singleton, when
+/// one is present).
+pub fn merge_network_locations(
+    roots: Vec<RootEntry>,
+    locations: &[NetworkLocation],
+) -> Vec<RootEntry> {
+    let mut seen_uris = std::collections::HashSet::new();
+    let deduped: Vec<NetworkLocation> = locations
+        .iter()
+        .filter(|location| seen_uris.insert(location.uri.clone()))
+        .cloned()
+        .collect();
+    let entries = network_location_entries(&deduped);
+
+    let mut merged: Vec<RootEntry> = roots
+        .into_iter()
+        .filter(|entry| !matches!(entry.id, RootId::NetworkLocation { .. }))
+        .collect();
+    if entries.is_empty() {
+        return merged;
+    }
+
+    // Hold the Trash singleton aside so it can be reinserted after the
+    // locations; see the ordering note above.
+    let trash = extract_first(&mut merged, &RootId::Trash);
+    let insert_at = merged
+        .iter()
+        .position(|entry| entry.id == RootId::Network)
+        .map(|network_index| network_index + 1)
+        .unwrap_or(merged.len());
+    let entry_count = entries.len();
+    for (offset, entry) in entries.into_iter().enumerate() {
+        merged.insert(insert_at + offset, entry);
+    }
+    if let Some(trash) = trash {
+        merged.insert(insert_at + entry_count, trash);
+    }
+    merged
+}
+
+/// Removes and returns the first entry with `id`, if one is present.
+fn extract_first(roots: &mut Vec<RootEntry>, id: &RootId) -> Option<RootEntry> {
+    let position = roots.iter().position(|entry| &entry.id == id)?;
+    Some(roots.remove(position))
+}
+
 /// Enumerates the storage-roots catalogue for this machine.
 ///
 /// Order is deterministic: first the platform places (desktop
@@ -194,6 +404,11 @@ impl RootEntry {
 /// entries. Enumeration is metadata-only and cheap, and never
 /// panics: a missing `/proc/self/mounts`, an unreadable `/Volumes`
 /// or a malformed mounts line simply yields fewer entries.
+///
+/// Saved network locations are not included here: this function is
+/// pure enumeration with no store access. Faces merge them in from
+/// the store via [`merge_network_locations`] (see its ordering note
+/// for the Network → locations → Trash flat-list order).
 ///
 /// On Android the catalogue is the four static entries
 /// (`AndroidPrimary` as `NeedsGrant`, `AndroidAppStorage` as
@@ -741,13 +956,18 @@ pub enum RootRoute {
 ///   because scoped storage still forbids direct browsing.
 ///   `Ready`/`ReadOnly` with a path route
 ///   [`RootRoute::VolumeDirect`]; `Ready`/`ReadOnly` without a path
-///   still route `SafTree`. `Missing`/`Revoked`/`Unmounted` route
-///   [`RootRoute::Denied`] with the availability as the reason.
-/// - Desktop entries (known folders and `Volume`) with
-///   `Ready`/`ReadOnly` and a path route `VolumeDirect`;
-///   `NeedsGrant` routes [`RootRoute::NeedsGrant`]; `Missing`,
-///   `Revoked` and `Unmounted` route `Denied`; a `Ready` entry
-///   with no path routes `Denied` (there is nothing to open).
+///   still route `SafTree`. `Missing`/`Revoked`/`Unmounted`/
+///   `UnsupportedProtocol` route [`RootRoute::Denied`] with the
+///   availability as the reason.
+/// - Desktop entries (known folders, `Volume`, and saved
+///   `NetworkLocation`s) with `Ready`/`ReadOnly` and a path route
+///   `VolumeDirect` — a `file://` location therefore opens its
+///   stripped local path directly; `NeedsGrant` routes
+///   [`RootRoute::NeedsGrant`]; `Missing`, `Revoked`, `Unmounted`
+///   and `UnsupportedProtocol` route `Denied` (the last is how an
+///   `smb://…` location explains itself: no client exists); a
+///   `Ready` entry with no path routes `Denied` (there is nothing
+///   to open).
 /// - `Trash` and `Network` always route
 ///   `Denied("handled by catalogue, not a directory route")`:
 ///   they are catalogue sections, not directories.
@@ -769,7 +989,8 @@ pub fn route_for_entry(entry: &RootEntry) -> RootRoute {
                 },
                 RootAvailability::Missing
                 | RootAvailability::Revoked
-                | RootAvailability::Unmounted => {
+                | RootAvailability::Unmounted
+                | RootAvailability::UnsupportedProtocol => {
                     RootRoute::Denied(denied_reason(entry.availability))
                 }
             }
@@ -780,7 +1001,10 @@ pub fn route_for_entry(entry: &RootEntry) -> RootRoute {
                 Some(path) => RootRoute::VolumeDirect(path.clone()),
                 None => RootRoute::Denied("no path for this root".to_owned()),
             },
-            RootAvailability::Missing | RootAvailability::Revoked | RootAvailability::Unmounted => {
+            RootAvailability::Missing
+            | RootAvailability::Revoked
+            | RootAvailability::Unmounted
+            | RootAvailability::UnsupportedProtocol => {
                 RootRoute::Denied(denied_reason(entry.availability))
             }
         },
@@ -793,6 +1017,7 @@ fn denied_reason(availability: RootAvailability) -> String {
         RootAvailability::Missing => "location does not exist".to_owned(),
         RootAvailability::Revoked => "grant revoked".to_owned(),
         RootAvailability::Unmounted => "volume is not mounted".to_owned(),
+        RootAvailability::UnsupportedProtocol => "unsupported protocol".to_owned(),
         // Ready/ReadOnly/NeedsGrant never reach here; keep the
         // strings honest summaries rather than a fabricated cause.
         RootAvailability::Ready => "not ready".to_owned(),
@@ -1125,8 +1350,9 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        RootAvailability, RootEntry, RootId, RootRoute, android_volume_entries, annotate_bookmarks,
-        discover_roots, merge_android_volumes, parse_mounts, route_for_entry,
+        NetworkLocation, RootAvailability, RootEntry, RootId, RootRoute, android_volume_entries,
+        annotate_bookmarks, discover_roots, merge_android_volumes, merge_network_locations,
+        network_location_entries, parse_mounts, route_for_entry,
     };
     use crate::store::Bookmark;
 
@@ -1203,6 +1429,15 @@ mod tests {
         assert_eq!(RootId::Trash.as_storage_key(), "trash");
         assert_eq!(RootId::Network.as_storage_key(), "network");
         assert_eq!(
+            RootId::NetworkLocation {
+                uri: "smb://server/share".to_owned(),
+            }
+            .as_storage_key(),
+            "network:smb://server/share",
+            "a saved location keys under the network: prefix, never \
+             colliding with the network singleton key"
+        );
+        assert_eq!(
             RootId::Volume {
                 mount_point: "/mnt/data".to_owned(),
             }
@@ -1233,6 +1468,200 @@ mod tests {
 
         assert_eq!(first, same);
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn network_location_identity_is_the_uri() {
+        let first = RootId::NetworkLocation {
+            uri: "smb://server/share".to_owned(),
+        };
+        let same = RootId::NetworkLocation {
+            uri: "smb://server/share".to_owned(),
+        };
+        let other = RootId::NetworkLocation {
+            uri: "smb://server/other".to_owned(),
+        };
+
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_ne!(first, RootId::Network);
+        // The storage key round-trips through Display: pins and face
+        // models carry exactly this string.
+        assert_eq!(first.as_storage_key(), "network:smb://server/share");
+        assert_eq!(format!("{first}"), first.as_storage_key());
+    }
+
+    fn saved_location(uri: &str, label: &str) -> NetworkLocation {
+        NetworkLocation {
+            uri: uri.to_owned(),
+            label: label.to_owned(),
+        }
+    }
+
+    #[test]
+    fn network_location_entries_map_schemes_honestly() {
+        let entries = network_location_entries(&[
+            saved_location("file:///srv/shared", "Shared"),
+            saved_location("FILE://localhost/srv/shared", "Local shared"),
+            saved_location("smb://server/share", "Server share"),
+            saved_location("nfs://server/export", ""),
+            saved_location("ftp://server/files", "Files"),
+            saved_location("sftp://server/home/sam", "Home"),
+            saved_location("gopher://server/old", "Old"),
+        ]);
+
+        assert_eq!(entries.len(), 7);
+
+        // file:// is the only locally openable scheme: the prefix is
+        // stripped (the localhost authority is dropped) and the entry
+        // is Ready with that path. No existence probe is made.
+        assert_eq!(
+            entries[0].id,
+            RootId::NetworkLocation {
+                uri: "file:///srv/shared".to_owned(),
+            }
+        );
+        assert_eq!(entries[0].label, "Shared");
+        assert_eq!(entries[0].path.as_deref(), Some("/srv/shared"));
+        assert_eq!(entries[0].availability, RootAvailability::Ready);
+        assert_eq!(entries[1].path.as_deref(), Some("/srv/shared"));
+        assert_eq!(entries[1].availability, RootAvailability::Ready);
+
+        // Every other scheme has no client in this build.
+        for entry in &entries[2..] {
+            assert_eq!(entry.path, None, "{entry:?} must carry no path");
+            assert_eq!(
+                entry.availability,
+                RootAvailability::UnsupportedProtocol,
+                "{entry:?} must explain its missing protocol"
+            );
+        }
+        // An empty stored label falls back to the URI.
+        assert_eq!(entries[3].label, "nfs://server/export");
+        assert!(!entries[0].bookmarked);
+        assert_eq!(entries[0].capacity_bytes, None);
+        assert_eq!(entries[0].free_bytes, None);
+    }
+
+    #[test]
+    fn network_location_entries_tolerate_malformed_uris() {
+        let entries = network_location_entries(&[
+            saved_location("not-a-uri", ""),
+            saved_location("://missing-scheme", "Broken"),
+            saved_location("smb://", "Empty target"),
+            saved_location("file://", "Empty file target"),
+            saved_location("", ""),
+            saved_location("1bad://server/share", "   "),
+        ]);
+
+        assert_eq!(entries.len(), 6);
+        for entry in &entries {
+            assert_eq!(entry.path, None, "{entry:?} must carry no path");
+            assert_eq!(
+                entry.availability,
+                RootAvailability::UnsupportedProtocol,
+                "{entry:?} must not pretend to be openable"
+            );
+        }
+        // Label fallbacks: stored label, else the URI, else the
+        // fixed placeholder; a whitespace-only label counts as empty.
+        assert_eq!(entries[0].label, "not-a-uri");
+        assert_eq!(entries[1].label, "Broken");
+        assert_eq!(entries[4].label, "Network location");
+        assert_eq!(entries[5].label, "1bad://server/share");
+        // Identities are still the verbatim URIs.
+        assert_eq!(
+            entries[0].id,
+            RootId::NetworkLocation {
+                uri: "not-a-uri".to_owned(),
+            }
+        );
+        assert_eq!(
+            entries[4].id,
+            RootId::NetworkLocation {
+                uri: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn merge_network_locations_places_locations_after_network_before_trash() {
+        // `discover_roots` shape: Trash before the Network singleton.
+        let roots = vec![
+            fixture_entry(RootId::Home, "Home", Some("/home/sam"), RootAvailability::Ready),
+            fixture_entry(RootId::Trash, "Recycle Bin", None, RootAvailability::Ready),
+            fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready),
+            fixture_entry(
+                RootId::NetworkLocation {
+                    uri: "smb://stale/share".to_owned(),
+                },
+                "Stale",
+                None,
+                RootAvailability::UnsupportedProtocol,
+            ),
+        ];
+        let locations = vec![
+            saved_location("smb://server/share", "Server share"),
+            saved_location("file:///srv/shared", "Shared"),
+            // Duplicate URIs keep their first entry.
+            saved_location("smb://server/share", "Duplicate"),
+        ];
+
+        let merged = merge_network_locations(roots, &locations);
+        let ids: Vec<RootId> = merged.iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                RootId::Home,
+                RootId::Network,
+                RootId::NetworkLocation {
+                    uri: "smb://server/share".to_owned(),
+                },
+                RootId::NetworkLocation {
+                    uri: "file:///srv/shared".to_owned(),
+                },
+                RootId::Trash,
+            ],
+            "Network landing, then its saved locations, then Trash; \
+             the stale location is replaced, not kept"
+        );
+        assert_eq!(merged[2].label, "Server share");
+
+        // Merging an empty list drops stale locations but leaves the
+        // Trash/Network order untouched.
+        let unmerged = merge_network_locations(merged.clone(), &[]);
+        let ids: Vec<RootId> = unmerged.iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(ids, vec![RootId::Home, RootId::Network, RootId::Trash]);
+    }
+
+    #[test]
+    fn route_for_entry_network_locations() {
+        // A file:// location routes like any Ready local path.
+        let file_location = network_location_entries(&[saved_location(
+            "file:///srv/shared",
+            "Shared",
+        )])
+        .remove(0);
+        assert_eq!(
+            route_for_entry(&file_location),
+            RootRoute::VolumeDirect("/srv/shared".to_owned())
+        );
+
+        // An unsupported scheme explains itself instead of opening.
+        let smb_location =
+            network_location_entries(&[saved_location("smb://server/share", "Server share")])
+                .remove(0);
+        assert_eq!(
+            route_for_entry(&smb_location),
+            RootRoute::Denied("unsupported protocol".to_owned())
+        );
+
+        // The Network singleton itself stays a catalogue section.
+        let network = fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready);
+        assert_eq!(
+            route_for_entry(&network),
+            RootRoute::Denied("handled by catalogue, not a directory route".to_owned())
+        );
     }
 
     #[test]
