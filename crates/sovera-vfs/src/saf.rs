@@ -35,6 +35,23 @@
 //! (`FLAG_VIRTUAL_DOCUMENT`) are rejected before `SafJni::open`: a raw
 //! detached descriptor has no stable offset/length for them.
 //!
+//! # Per-app `Android/data` / `Android/obb` trees
+//!
+//! A granted tree whose document id is `<volume>:Android/data` (or `obb`),
+//! `<volume>:Android/data/<pkg>`, or a deeper folder inside one package is
+//! an ordinary registered root — there is intentionally no second alias
+//! registry. [`SafBackend::saf_path_for_android_data`] (and its `obb`
+//! sibling) derives the `sovera://saf/…` path for one package from the
+//! registered roots at call time: a whole-area root contributes a `!<pkg>`
+//! trail, a per-package (or deeper) root is itself the starting point, and
+//! no covering root means `None`. [`SafBackend::saf_path_for_local_android_path`]
+//! does the same translation for a volume path such as
+//! `<primary>/Android/data/<pkg>/files/…`, and the backend itself accepts
+//! such a local path by translating it the same way before every
+//! authorisation check — translation never registers a root, so a missing
+//! or revoked grant still fails closed (`PermissionDenied` for an
+//! Android-shaped local path, `None` from the helpers).
+//!
 //! # Exact Java bridge contract
 //!
 //! The Android side is `com.exapps.sovera.SafBridge` (Java, API 26+). The JNI
@@ -500,6 +517,153 @@ impl SafBackend {
         Ok(roots.iter().cloned().collect())
     }
 
+    /// Returns the `sovera://saf/…` path opening `package`'s
+    /// `Android/data/<package>` folder under the primary volume at
+    /// `primary_path` (for example `/storage/emulated/0`), translated
+    /// through a registered SAF tree root — or `None` when no registered
+    /// root covers that package on that volume.
+    ///
+    /// Covering roots are found by decoding each registered root's
+    /// document id (`<volume>:Android/data[/<pkg>…]`, with `%3A`/`%2F`
+    /// escapes recognised): a whole-`Android/data` root yields the trail
+    /// `!<package>`, while a per-package (or deeper) root for this package
+    /// is returned itself, since navigation then starts at its children
+    /// and SAF offers no parent step. When both shapes are held the most
+    /// specific (deepest) root wins. `primary_path` is a volume *mount
+    /// path*, never a URI: `/storage/emulated/0` maps to the provider
+    /// volume segment `primary` and `/storage/<segment>` to `<segment>`
+    /// (the ExternalStorageProvider convention the Java picker's
+    /// `buildTreeUriForPath` also uses); a bare volume segment such as
+    /// `primary` is accepted as-is. Any other mount shape, an invalid
+    /// package name (empty, `.`/`..`, or containing `/`, `\`, `!` or a
+    /// control character), a poisoned root lock, or the absence of a
+    /// covering grant is `None` — callers must then run the grant flow
+    /// (or report the denied state), never fall back to opening the
+    /// volume path directly, which scoped storage refuses on API 30+.
+    /// Building the string checks no capability: a following listing
+    /// still enforces `caps.list_tree`, and every operation re-checks
+    /// the root allow-list.
+    pub fn saf_path_for_android_data(&self, primary_path: &str, package: &str) -> Option<String> {
+        self.saf_path_for_android_app(primary_path, AndroidAppArea::Data, package)
+    }
+
+    /// The `Android/obb` counterpart of
+    /// [`Self::saf_path_for_android_data`]; the translation rules are
+    /// identical, only the area segment differs.
+    pub fn saf_path_for_android_obb(&self, primary_path: &str, package: &str) -> Option<String> {
+        self.saf_path_for_android_app(primary_path, AndroidAppArea::Obb, package)
+    }
+
+    /// Shared implementation of the per-package helpers above.
+    fn saf_path_for_android_app(
+        &self,
+        primary_path: &str,
+        area: AndroidAppArea,
+        package: &str,
+    ) -> Option<String> {
+        if !valid_android_app_component(package) {
+            return None;
+        }
+        let volume = volume_id_for_mount_path(primary_path)?;
+        let location = match self.android_location(&volume, area, Some(package), &[]) {
+            Ok(location) => location?,
+            Err(_) => return None,
+        };
+        saf_location_to_path_string(&location)
+    }
+
+    /// Translates a volume path under `Android/data` or `Android/obb`
+    /// (for example `/storage/emulated/0/Android/data/<pkg>/files/a.txt`)
+    /// into the `sovera://saf/…` path addressing the same document
+    /// through a registered tree root, or `None` when the path is not
+    /// such a volume path, carries an invalid component, or no
+    /// registered root covers it. The whole-area corner
+    /// (`…/Android/data` itself) translates only through a whole-area
+    /// root, to that root's own path. This is the general form of the
+    /// per-package helpers: seed paths built by joining a primary mount
+    /// path with `Android/data/<pkg>` can be passed verbatim, and any
+    /// deeper local sub-path keeps its remaining components as the SAF
+    /// name trail. Like the helpers, `None` is fail-closed — the caller
+    /// must request a grant or report denial, not open the local path.
+    pub fn saf_path_for_local_android_path(&self, local_path: &str) -> Option<String> {
+        let parsed = parse_android_local_path(local_path)?;
+        let location = match self.android_location(
+            &parsed.volume,
+            parsed.area,
+            parsed.package.as_deref(),
+            &parsed.subpath,
+        ) {
+            Ok(location) => location?,
+            Err(_) => return None,
+        };
+        saf_location_to_path_string(&location)
+    }
+
+    /// Finds the most specific registered `Android/data`/`obb` root
+    /// covering `package` (or, with `package: None`, the whole area) on
+    /// `volume`, returning the location whose trail is that root's base
+    /// trail plus `subpath`. Specificity is the root's remaining
+    /// document-id depth beyond the area segment, so a per-package root
+    /// beats a whole-area root for the same package; ties keep
+    /// registration (sorted) order, making the choice deterministic.
+    fn android_location(
+        &self,
+        volume: &str,
+        area: AndroidAppArea,
+        package: Option<&str>,
+        subpath: &[String],
+    ) -> Result<Option<SafLocation>, VfsError> {
+        let roots = self
+            .roots
+            .read()
+            .map_err(|error| VfsError::Io(format!("SAF root lock poisoned: {error}")))?;
+        let mut best: Option<(usize, SafLocation)> = None;
+        for root in roots.iter() {
+            let Some(parsed) = android_app_root(root) else {
+                continue;
+            };
+            if parsed.volume != volume || parsed.area != area {
+                continue;
+            }
+            let base: Vec<String> = match (package, parsed.rest.first()) {
+                (None, None) => Vec::new(),
+                (None, Some(_)) => continue,
+                (Some(pkg), None) => vec![pkg.to_owned()],
+                (Some(pkg), Some(first)) if first.as_str() == pkg => Vec::new(),
+                (Some(_), Some(_)) => continue,
+            };
+            let specificity = parsed.rest.len();
+            let replace = match &best {
+                None => true,
+                Some((best_specificity, _)) => specificity > *best_specificity,
+            };
+            if replace {
+                let mut names = base;
+                names.extend(subpath.iter().cloned());
+                best = Some((specificity, SafLocation { uri: root.clone(), names }));
+            }
+        }
+        Ok(best.map(|(_, location)| location))
+    }
+
+    /// Translates a local `Android/data`/`obb` volume path (already
+    /// canonicalised by [`VfsPath`]) to the registered root covering it,
+    /// returning `None` for every other local path. Used by
+    /// `location_for`, so direct backend calls with a volume path serve
+    /// through SAF exactly like calls with the translated
+    /// `sovera://saf/…` string.
+    fn android_location_for_local(&self, raw: &str) -> Result<Option<SafLocation>, VfsError> {
+        let Some(parsed) = parse_android_local_path(raw) else {
+            return Ok(None);
+        };
+        self.android_location(
+            &parsed.volume,
+            parsed.area,
+            parsed.package.as_deref(),
+            &parsed.subpath,
+        )
+    }
+
     /// Removes a root from the allow-list and releases its persisted grant.
     ///
     /// The allow-list entry is removed first (fail-closed: subsequent
@@ -549,7 +713,34 @@ impl SafBackend {
     }
 
     /// Parses a path and checks its root URI against the allow-list.
+    ///
+    /// SAF paths parse as before. A *local* path under a volume's
+    /// `Android/data` or `Android/obb` area is first translated through
+    /// the registered roots (see
+    /// [`Self::saf_path_for_local_android_path`]) and then authorised
+    /// exactly like the resulting SAF location — translation registers
+    /// nothing, it only re-addresses the document. An Android-shaped
+    /// local path with no covering grant is `PermissionDenied` (the
+    /// honest denied state for a missing/revoked grant); every other
+    /// local path keeps the existing `Unsupported` refusal from
+    /// `location_of`, before any JNI call.
     fn location_for(&self, path: &VfsPath) -> Result<SafLocation, VfsError> {
+        // Only local-scheme paths are eligible for translation; SAF
+        // paths parse below as before and every other scheme keeps its
+        // existing typed refusal.
+        if path.scheme() == "local" {
+            if let Some(location) = self.android_location_for_local(path.as_str())? {
+                self.authorised(&location.uri)?;
+                return Ok(location);
+            }
+            if looks_like_android_app_path(path.as_str()) {
+                return Err(VfsError::PermissionDenied(format!(
+                    "{path}: no registered SAF root covers this Android app-storage path"
+                )));
+            }
+            // Fall through to `location_of` for the existing typed
+            // refusal of non-SAF paths.
+        }
         let location = location_of(path)?;
         self.authorised(&location.uri)?;
         Ok(location)
@@ -1416,6 +1607,237 @@ fn within_root(uri: &str, root: &str) -> bool {
             }))
 }
 
+/// The two app-specific areas a tree grant can cover (`Android/data`,
+/// `Android/obb`). The segment is the literal directory name in both the
+/// volume path and (decoded) document id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AndroidAppArea {
+    Data,
+    Obb,
+}
+
+impl AndroidAppArea {
+    fn from_segment(segment: &str) -> Option<Self> {
+        match segment {
+            "data" => Some(Self::Data),
+            "obb" => Some(Self::Obb),
+            _ => None,
+        }
+    }
+}
+
+/// A registered root decoded as an app-area tree: the provider volume
+/// segment plus the document-id segments beyond `Android/<area>` (empty
+/// for a whole-area root, one package for a per-package root, deeper for
+/// a root picked inside a package).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndroidAppRoot {
+    volume: String,
+    area: AndroidAppArea,
+    rest: Vec<String>,
+}
+
+/// A local volume path decoded the same way: the volume segment for its
+/// mount, the area, the package segment when present, and any deeper
+/// sub-path segments (already clean components).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndroidLocalPath {
+    volume: String,
+    area: AndroidAppArea,
+    package: Option<String>,
+    subpath: Vec<String>,
+}
+
+/// Decodes only the separator escapes in a document id (`%3A` → `:`,
+/// `%2F` → `/`, either case). Everything else stays byte-for-byte: a
+/// document id is an opaque token, and package/volume segments never
+/// need general percent-decoding — inventing decoded names here could
+/// address a different document than the provider granted.
+fn decode_document_separators(document_id: &str) -> String {
+    document_id
+        .replace("%3A", ":")
+        .replace("%3a", ":")
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+}
+
+/// Parses a root URI as an app-area tree root, when its document id has
+/// the shape `<volume>:Android/<area>[/…]`. Raw separators and
+/// percent-encoded separators are both recognised (providers differ);
+/// the volume is the segment before the first `:`. Anything else —
+/// including every non-app-area root — is `None`, so ordinary roots
+/// never gain translation behaviour.
+fn android_app_root(uri: &str) -> Option<AndroidAppRoot> {
+    let (_, document_id) = uri_parts(uri)?;
+    let decoded = decode_document_separators(document_id);
+    let (volume, relative) = decoded.split_once(':')?;
+    if volume.is_empty() || relative.is_empty() || !valid_android_app_component(volume) {
+        return None;
+    }
+    let mut segments = relative.split('/');
+    if segments.next()? != "Android" {
+        return None;
+    }
+    let area = AndroidAppArea::from_segment(segments.next()?)?;
+    let rest: Vec<String> = segments.map(str::to_owned).collect();
+    if rest.iter().any(|segment| !valid_android_app_component(segment)) {
+        return None;
+    }
+    Some(AndroidAppRoot {
+        volume: volume.to_owned(),
+        area,
+        rest,
+    })
+}
+
+/// Whether `segment` can be a package name or a sub-path component in a
+/// translated app-storage path: one clean, non-empty component with no
+/// separator, SAF trail marker, backslash or control character.
+fn valid_android_app_component(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == '!' || c.is_control())
+}
+
+/// Splits a raw path into its non-empty `/` segments, refusing `!`,
+/// backslash, control and `.`/`..` segments outright. Trailing or
+/// duplicate separators are tolerated (they normalise away). This
+/// validates *input* strings; `VfsPath` values reaching the backend
+/// were already canonicalised by `VfsPath::parse`.
+fn clean_path_segments(raw: &str) -> Option<Vec<&str>> {
+    if raw.is_empty()
+        || raw.contains('!')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let segments: Vec<&str> = raw.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.iter().any(|segment| *segment == "." || *segment == "..") {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Maps a volume mount's segments to the ExternalStorageProvider
+/// volume segment used in document ids: the primary volume
+/// (`storage/emulated/0`) is `primary`, a direct `/storage/<segment>`
+/// mount keeps its segment (the SD/USB volume UUID spelling), and a
+/// single segment is taken as an already-derived volume id. Every other
+/// mount shape is unknown to this mapping and fails closed (`None`) —
+/// the Java picker's longest-prefix volume match remains the authority
+/// when a grant is first taken.
+fn volume_id_for_mount(mount: &[&str]) -> Option<String> {
+    match mount {
+        ["storage", "emulated", "0"] => Some("primary".to_owned()),
+        ["storage", segment] => Some((*segment).to_owned()),
+        [segment] => Some((*segment).to_owned()),
+        _ => None,
+    }
+}
+
+/// The provider volume segment for a primary *mount path* argument
+/// (see [`SafBackend::saf_path_for_android_data`]).
+fn volume_id_for_mount_path(primary_path: &str) -> Option<String> {
+    let segments = clean_path_segments(primary_path)?;
+    volume_id_for_mount(&segments)
+}
+
+/// Parses `<mount>/Android/<area>[/<pkg>[/…]]` into its volume segment,
+/// area, package and remaining sub-path. The mount is everything before
+/// the first `Android/<area>` pair; app-area names deeper in a sub-path
+/// are ordinary components after that first pair.
+fn parse_android_local_path(raw: &str) -> Option<AndroidLocalPath> {
+    let segments = clean_path_segments(raw)?;
+    let android_at = (0..segments.len().saturating_sub(1)).find(|&index| {
+        segments[index] == "Android"
+            && AndroidAppArea::from_segment(segments[index + 1]).is_some()
+    })?;
+    let area = AndroidAppArea::from_segment(segments[android_at + 1])?;
+    let volume = volume_id_for_mount(&segments[..android_at])?;
+    let rest = &segments[android_at + 2..];
+    let package = rest.first().map(|segment| (*segment).to_owned());
+    if let Some(package) = package.as_deref()
+        && !valid_android_app_component(package)
+    {
+        return None;
+    }
+    let subpath: Vec<String> = rest
+        .iter()
+        .skip(usize::from(package.is_some()))
+        .map(|segment| (*segment).to_owned())
+        .collect();
+    if subpath
+        .iter()
+        .any(|segment| !valid_android_app_component(segment))
+    {
+        return None;
+    }
+    Some(AndroidLocalPath {
+        volume,
+        area,
+        package,
+        subpath,
+    })
+}
+
+/// Whether a path at least *looks* like an app-area volume path
+/// (an `Android/data|obb` segment pair), regardless of whether its
+/// mount shape maps to a volume segment. Used only to choose the
+/// denied-state error for an untranslated local path.
+fn looks_like_android_app_path(raw: &str) -> bool {
+    let Some(segments) = clean_path_segments(raw) else {
+        return false;
+    };
+    segments
+        .windows(2)
+        .any(|pair| pair[0] == "Android" && AndroidAppArea::from_segment(pair[1]).is_some())
+}
+
+/// Renders a translated location back as a `sovera://saf/…` path string:
+/// the root URI plus the `!`-joined name trail. A name the trail cannot
+/// carry (for example one containing `!`, impossible for a validated
+/// component) makes the whole translation `None` rather than a wrong
+/// address.
+fn saf_location_to_path_string(location: &SafLocation) -> Option<String> {
+    let mut path = VfsPath::try_saf(&location.uri).ok()?;
+    if !location.names.is_empty() {
+        path = path.join(&location.names.join("/")).ok()?;
+    }
+    Some(path.as_str().to_owned())
+}
+
+/// Pure translation for a caller that already holds a tree URI (for
+/// example the Activity Result delivery): the `sovera://saf/…` path
+/// opening `package` under that `Android/data` *or* `Android/obb` tree
+/// URI, or `None` when the URI is not an app-area tree, does not cover
+/// this package, or the package name is invalid. A whole-area tree
+/// contributes a `!<package>` trail; a per-package (or deeper) tree for
+/// this package returns itself. This performs no registration check —
+/// it only re-addresses a URI the caller obtained from the picker;
+/// every backend operation still authorises against the registered
+/// roots. Callers holding only a backend should prefer
+/// [`SafBackend::saf_path_for_android_data`], which consults the
+/// registered roots itself.
+pub fn saf_path_for_android_tree_uri(tree_uri: &str, package: &str) -> Option<String> {
+    if !valid_android_app_component(package) || !valid_saf_uri(tree_uri) {
+        return None;
+    }
+    let parsed = android_app_root(tree_uri)?;
+    let location = SafLocation {
+        uri: tree_uri.trim_end_matches('/').to_owned(),
+        names: match parsed.rest.first() {
+            None => vec![package.to_owned()],
+            Some(first) if first.as_str() == package => Vec::new(),
+            Some(_) => return None,
+        },
+    };
+    saf_location_to_path_string(&location)
+}
+
 /// Selects the unique child row named `name` from a listing (WS8 HIGH-5).
 ///
 /// Zero matches is [`VfsError::NotFound`]; two or more rows sharing a
@@ -1809,7 +2231,7 @@ fn free_numbered_name(name: &str, taken: &BTreeSet<String>) -> Result<String, Vf
 mod tests {
     use super::{
         FD_CLOEXEC, SAF_URI_PREFIX, SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMeta,
-        SafMode, fd_flags, owned_fd_from_jint,
+        SafMode, fd_flags, owned_fd_from_jint, saf_path_for_android_tree_uri,
     };
     use crate::entry::{EntryKind, WatchLevel};
     use crate::{ConflictPolicy, RemoveMode, TrashCaps, TrashId, VfsBackend, VfsError, VfsPath};
@@ -1821,6 +2243,18 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ROOT: &str = "content://fake/tree/root";
+
+    /// Realistic ExternalStorageProvider tree URIs for the app-area
+    /// translation tests: whole-area and per-package `Android/data`
+    /// trees, and a whole-area `Android/obb` tree, all on `primary`.
+    const ANDROID_DATA_TREE: &str =
+        "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata";
+    const ANDROID_DATA_PKG_TREE: &str =
+        "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.alpha";
+    const ANDROID_OBB_TREE: &str =
+        "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fobb";
+    const PRIMARY_MOUNT: &str = "/storage/emulated/0";
+    const APP_PACKAGE: &str = "com.example.alpha";
 
     #[derive(Clone)]
     struct Node {
@@ -2033,6 +2467,30 @@ mod tests {
         /// permanent-delete degradation path).
         fn disable_staging(&self) {
             self.staging_enabled.store(false, Ordering::SeqCst);
+        }
+
+        /// Registers an additional tree root document in the fake (the
+        /// `MemoryJni` analogue of `SafBackend::register_root` on the
+        /// provider side), so tests can seed realistic
+        /// `Android/data`/`obb` trees next to the default `ROOT`. The
+        /// fake's `insert` already builds nested child documents under
+        /// any parent URI, so no other fake support is needed for
+        /// nested per-package listings.
+        fn add_tree_root(&self, uri: &str, name: &str) {
+            let mut state = self.state.lock().expect("state lock");
+            state.nodes.insert(
+                uri.to_owned(),
+                Node {
+                    name: name.to_owned(),
+                    kind: SafKind::Dir,
+                    size: 0,
+                    modified: Some(1_700_000_000),
+                    writable: true,
+                    deletable: false,
+                    content: Vec::new(),
+                },
+            );
+            state.children.entry(uri.to_owned()).or_default();
         }
     }
 
@@ -3082,5 +3540,275 @@ mod tests {
             backend.read_dir(&VfsPath::saf(ROOT)).await,
             Err(VfsError::PermissionDenied(_))
         ));
+    }
+
+    fn android_backend(jni: &Arc<MemoryJni>, roots: &[&str]) -> SafBackend {
+        let backend = SafBackend::new(Arc::clone(jni), SafCaps::all());
+        for root in roots {
+            backend.register_root(root).expect("register android root");
+        }
+        backend
+    }
+
+    /// Seeds a whole-`Android/data` tree in the fake: one package folder
+    /// holding a file and a `files/nested.txt` pair.
+    fn seed_whole_android_data_tree(jni: &MemoryJni) {
+        jni.add_tree_root(ANDROID_DATA_TREE, "data");
+        let package = jni.insert(ANDROID_DATA_TREE, APP_PACKAGE, SafKind::Dir, b"", true, true);
+        jni.insert(&package, "shared.txt", SafKind::File, b"shared-bytes", true, true);
+        let files = jni.insert(&package, "files", SafKind::Dir, b"", true, true);
+        jni.insert(&files, "nested.txt", SafKind::File, b"nested-bytes", true, true);
+    }
+
+    #[tokio::test]
+    async fn android_data_whole_tree_translation_lists_package_and_reads_files() {
+        let jni = Arc::new(MemoryJni::new());
+        seed_whole_android_data_tree(&jni);
+        let backend = android_backend(&jni, &[ANDROID_DATA_TREE]);
+
+        let expected = format!("sovera://saf/{ANDROID_DATA_TREE}!{APP_PACKAGE}");
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            backend.saf_path_for_local_android_path(
+                "/storage/emulated/0/Android/data/com.example.alpha/files/nested.txt"
+            ),
+            Some(format!(
+                "sovera://saf/{ANDROID_DATA_TREE}!{APP_PACKAGE}!files!nested.txt"
+            ))
+        );
+
+        let translated = VfsPath::parse(&expected).expect("translated path parses");
+        let entries = backend
+            .read_dir(&translated)
+            .await
+            .expect("list package through the whole data tree");
+        let names: Vec<String> = entries.into_iter().map(|entry| entry.name).collect();
+        assert_eq!(names, vec!["shared.txt".to_owned(), "files".to_owned()]);
+
+        let mut reader = backend
+            .open_read(&translated.join("shared.txt").expect("join file"))
+            .await
+            .expect("open through translated path");
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).await.expect("read file");
+        assert_eq!(content.as_slice(), b"shared-bytes");
+
+        // The direct local spelling serves through the same translation.
+        let local_file = VfsPath::parse(
+            "/storage/emulated/0/Android/data/com.example.alpha/files/nested.txt",
+        )
+        .expect("local path parses");
+        let mut reader = backend
+            .open_read(&local_file)
+            .await
+            .expect("open through local path");
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).await.expect("read nested");
+        assert_eq!(content.as_slice(), b"nested-bytes");
+
+        let local_package = VfsPath::parse("/storage/emulated/0/Android/data/com.example.alpha")
+            .expect("local package path");
+        let metadata = backend
+            .metadata(&local_package)
+            .await
+            .expect("local package metadata");
+        assert_eq!(metadata.kind, EntryKind::Dir);
+        assert_eq!(metadata.name, APP_PACKAGE);
+    }
+
+    #[tokio::test]
+    async fn android_data_per_package_tree_translation_starts_at_package_root() {
+        let jni = Arc::new(MemoryJni::new());
+        // Both shapes held; the per-package root is more specific and wins.
+        seed_whole_android_data_tree(&jni);
+        jni.add_tree_root(ANDROID_DATA_PKG_TREE, APP_PACKAGE);
+        let files = jni.insert(ANDROID_DATA_PKG_TREE, "files", SafKind::Dir, b"", true, true);
+        jni.insert(&files, "only.txt", SafKind::File, b"per-package-bytes", true, true);
+        let backend = android_backend(&jni, &[ANDROID_DATA_TREE, ANDROID_DATA_PKG_TREE]);
+
+        let expected = format!("sovera://saf/{ANDROID_DATA_PKG_TREE}");
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE),
+            Some(expected.clone())
+        );
+
+        let root = VfsPath::parse(&expected).expect("per-package path parses");
+        let entries = backend
+            .read_dir(&root)
+            .await
+            .expect("list the package root itself");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "files");
+
+        let mut reader = backend
+            .open_read(&root.join("files/only.txt").expect("join nested"))
+            .await
+            .expect("open under the per-package root");
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).await.expect("read file");
+        assert_eq!(content.as_slice(), b"per-package-bytes");
+
+        // A different package is not covered by a per-package root
+        // alone (with the whole-area root also held it would translate
+        // through that root instead — coverage, not existence): the
+        // helper refuses, the local spelling is denied, and a
+        // fabricated SAF trail simply does not exist under the root.
+        let per_package_only = android_backend(&jni, &[ANDROID_DATA_PKG_TREE]);
+        assert_eq!(
+            per_package_only.saf_path_for_android_data(PRIMARY_MOUNT, "com.example.beta"),
+            None
+        );
+        let other_local = VfsPath::parse("/storage/emulated/0/Android/data/com.example.beta")
+            .expect("other local path");
+        assert!(matches!(
+            per_package_only.read_dir(&other_local).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        let fabricated = VfsPath::try_saf(ANDROID_DATA_PKG_TREE)
+            .expect("valid tree")
+            .join("com.example.beta")
+            .expect("join fabricated trail");
+        assert!(matches!(
+            per_package_only.read_dir(&fabricated).await,
+            Err(VfsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn android_translation_is_denied_without_a_registered_grant() {
+        let jni = Arc::new(MemoryJni::new());
+        seed_whole_android_data_tree(&jni);
+        let backend = android_backend(&jni, &[]);
+
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert_eq!(backend.saf_path_for_android_obb(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert_eq!(
+            backend.saf_path_for_local_android_path(
+                "/storage/emulated/0/Android/data/com.example.alpha"
+            ),
+            None
+        );
+
+        let local_package = VfsPath::parse("/storage/emulated/0/Android/data/com.example.alpha")
+            .expect("local package path");
+        assert!(matches!(
+            backend.read_dir(&local_package).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        let local_file =
+            VfsPath::parse("/storage/emulated/0/Android/data/com.example.alpha/shared.txt")
+                .expect("local file path");
+        assert!(matches!(
+            backend.open_read(&local_file).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+
+        // Existing allow-list semantics: a fabricated SAF path for the
+        // (real, but unregistered) tree is denied before any JNI call.
+        let fabricated = VfsPath::try_saf(ANDROID_DATA_TREE)
+            .expect("valid tree")
+            .join(APP_PACKAGE)
+            .expect("join trail");
+        assert!(matches!(
+            backend.read_dir(&fabricated).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        assert_eq!(jni.open_calls.load(Ordering::SeqCst), 0);
+
+        // Registering makes the same paths work; unregistering (the
+        // revocation path) fails closed again immediately.
+        backend.register_root(ANDROID_DATA_TREE).expect("register whole data tree");
+        assert!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE).is_some());
+        backend
+            .unregister_root(ANDROID_DATA_TREE)
+            .await
+            .expect("unregister");
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert!(matches!(
+            backend.read_dir(&fabricated).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn android_obb_translation_is_parity_and_helpers_validate() {
+        let jni = Arc::new(MemoryJni::new());
+        jni.add_tree_root(ANDROID_OBB_TREE, "obb");
+        let package = jni.insert(ANDROID_OBB_TREE, APP_PACKAGE, SafKind::Dir, b"", true, true);
+        jni.insert(&package, "main.obb", SafKind::File, b"obb-bytes", true, true);
+        let backend = android_backend(&jni, &[ANDROID_OBB_TREE]);
+
+        let expected = format!("sovera://saf/{ANDROID_OBB_TREE}!{APP_PACKAGE}");
+        assert_eq!(
+            backend.saf_path_for_android_obb(PRIMARY_MOUNT, APP_PACKAGE),
+            Some(expected.clone())
+        );
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
+
+        let translated = VfsPath::parse(&expected).expect("obb path parses");
+        let mut reader = backend
+            .open_read(&translated.join("main.obb").expect("join obb file"))
+            .await
+            .expect("open obb through translated path");
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).await.expect("read obb");
+        assert_eq!(content.as_slice(), b"obb-bytes");
+
+        let local_entries = backend
+            .read_dir(
+                &VfsPath::parse("/storage/emulated/0/Android/obb/com.example.alpha")
+                    .expect("local obb path"),
+            )
+            .await
+            .expect("list through local obb path");
+        assert_eq!(local_entries.len(), 1);
+        assert_eq!(local_entries[0].name, "main.obb");
+
+        // Pure tree-URI translation: whole-area trails gain `!<pkg>`,
+        // per-package trees return themselves, raw (unencoded)
+        // separators work, and `obb` follows the same code path.
+        assert_eq!(
+            saf_path_for_android_tree_uri(ANDROID_DATA_TREE, APP_PACKAGE),
+            Some(format!("sovera://saf/{ANDROID_DATA_TREE}!{APP_PACKAGE}"))
+        );
+        assert_eq!(
+            saf_path_for_android_tree_uri(ANDROID_DATA_PKG_TREE, APP_PACKAGE),
+            Some(format!("sovera://saf/{ANDROID_DATA_PKG_TREE}"))
+        );
+        assert_eq!(
+            saf_path_for_android_tree_uri(ANDROID_OBB_TREE, APP_PACKAGE),
+            Some(format!("sovera://saf/{ANDROID_OBB_TREE}!{APP_PACKAGE}"))
+        );
+        let raw_separator_tree =
+            "content://com.android.externalstorage.documents/tree/primary:Android/data";
+        assert_eq!(
+            saf_path_for_android_tree_uri(raw_separator_tree, APP_PACKAGE),
+            Some(format!("sovera://saf/{raw_separator_tree}!{APP_PACKAGE}"))
+        );
+        assert_eq!(
+            saf_path_for_android_tree_uri(ANDROID_DATA_PKG_TREE, "com.example.beta"),
+            None
+        );
+
+        // Fail-closed validation: no fabricated addresses from invalid
+        // input, wrong volumes, or traversal spellings.
+        assert_eq!(backend.saf_path_for_android_data("", APP_PACKAGE), None);
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, ""), None);
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, "../evil"), None);
+        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, "bad!name"), None);
+        assert_eq!(
+            backend.saf_path_for_android_obb("/storage/1234-5678", APP_PACKAGE),
+            None
+        );
+        assert_eq!(saf_path_for_android_tree_uri(ANDROID_DATA_TREE, "a/b"), None);
+        assert_eq!(
+            backend.saf_path_for_local_android_path(
+                "/storage/emulated/0/Android/data/com.example.alpha/../../etc"
+            ),
+            None
+        );
     }
 }
