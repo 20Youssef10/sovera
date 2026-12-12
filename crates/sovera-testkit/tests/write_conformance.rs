@@ -63,6 +63,25 @@ async fn saf_backend_passes_write_conformance() {
     );
 }
 
+/// The seeded trash contract against SAF: with the fake's staging bin
+/// implemented in `MemoryJni`, `SafBackend::remove(Trash)` stages a
+/// copy before deleting the origin, so the full list → restore →
+/// verify-bytes flow must hold exactly as for the memory backend.
+#[cfg(all(feature = "saf", unix))]
+#[tokio::test]
+async fn saf_backend_passes_trash_contract() {
+    use sovera_testkit::{
+        SafConformanceBackend, assert_trash_contract, saf_conformance_backend, saf_root,
+    };
+
+    let backend = SafConformanceBackend::new(saf_conformance_backend());
+    let failures = assert_trash_contract(&backend, &saf_root()).await;
+    assert!(
+        failures.is_empty(),
+        "SAF backend trash-conformance failures: {failures:#?}"
+    );
+}
+
 #[tokio::test]
 async fn scripted_backend_delegates_write_operations() {
     let backend = ScriptedVfs::new(MemoryVfs::new(), [Script::Ok, Script::DelayMillis(1)]);
