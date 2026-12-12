@@ -1069,9 +1069,9 @@ enum TrashRowAction {
 /// along for the honest status sentence only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrashMutation {
-    RestoreStaged { stage_id: String, name: String },
-    DiscardStaged { stage_id: String, name: String },
-    EmptyStaged,
+    Restore { stage_id: String, name: String },
+    Discard { stage_id: String, name: String },
+    Empty,
 }
 
 /// Two-step confirmation identity for a destructive tap: the tap
@@ -1127,7 +1127,7 @@ fn trash_action_decision(
             }
             match action {
                 TrashRowAction::Restore if actions.restore => {
-                    TrashActionDecision::RunStaged(TrashMutation::RestoreStaged {
+                    TrashActionDecision::RunStaged(TrashMutation::Restore {
                         stage_id: stage_id.clone(),
                         name: name.clone(),
                     })
@@ -1135,7 +1135,7 @@ fn trash_action_decision(
                 TrashRowAction::Discard if actions.discard => {
                     let arm = TrashArm::DiscardStaged(stage_id.clone());
                     if armed == Some(&arm) {
-                        TrashActionDecision::RunStaged(TrashMutation::DiscardStaged {
+                        TrashActionDecision::RunStaged(TrashMutation::Discard {
                             stage_id: stage_id.clone(),
                             name: name.clone(),
                         })
@@ -1194,7 +1194,7 @@ fn trash_empty_staged_decision(
         return TrashActionDecision::Unavailable;
     }
     if armed == Some(&TrashArm::EmptyStaged) {
-        TrashActionDecision::RunStaged(TrashMutation::EmptyStaged)
+        TrashActionDecision::RunStaged(TrashMutation::Empty)
     } else {
         TrashActionDecision::Arm(TrashArm::EmptyStaged)
     }
@@ -1203,9 +1203,9 @@ fn trash_empty_staged_decision(
 /// Status while a staged mutation runs on its worker.
 fn trash_mutation_started_status(mutation: &TrashMutation) -> String {
     match mutation {
-        TrashMutation::RestoreStaged { name, .. } => format!("Restoring {name}…"),
-        TrashMutation::DiscardStaged { name, .. } => format!("Deleting {name}…"),
-        TrashMutation::EmptyStaged => String::from("Emptying staged files…"),
+        TrashMutation::Restore { name, .. } => format!("Restoring {name}…"),
+        TrashMutation::Discard { name, .. } => format!("Deleting {name}…"),
+        TrashMutation::Empty => String::from("Emptying staged files…"),
     }
 }
 
@@ -1214,18 +1214,18 @@ fn trash_mutation_started_status(mutation: &TrashMutation) -> String {
 /// re-list that follows shows it still there).
 fn trash_mutation_status(mutation: &TrashMutation, success: bool) -> String {
     match (mutation, success) {
-        (TrashMutation::RestoreStaged { name, .. }, true) => format!("Restored {name}"),
-        (TrashMutation::RestoreStaged { name, .. }, false) => {
+        (TrashMutation::Restore { name, .. }, true) => format!("Restored {name}"),
+        (TrashMutation::Restore { name, .. }, false) => {
             format!("{name} could not be restored")
         }
-        (TrashMutation::DiscardStaged { name, .. }, true) => {
+        (TrashMutation::Discard { name, .. }, true) => {
             format!("Permanently deleted {name}")
         }
-        (TrashMutation::DiscardStaged { name, .. }, false) => {
+        (TrashMutation::Discard { name, .. }, false) => {
             format!("{name} could not be permanently deleted")
         }
-        (TrashMutation::EmptyStaged, true) => String::from("Staged files emptied"),
-        (TrashMutation::EmptyStaged, false) => String::from("Staged files could not be emptied"),
+        (TrashMutation::Empty, true) => String::from("Staged files emptied"),
+        (TrashMutation::Empty, false) => String::from("Staged files could not be emptied"),
     }
 }
 
@@ -1349,9 +1349,18 @@ fn media_consent_launch(_kind: &str, _uris: &[String]) -> bool {
     false
 }
 
+// The four consent-outcome helpers below have exactly one
+// production caller chain — `note_trash_consent`, invoked from
+// `bridge::apply_command`'s `ConsentResult` arm — and the bridge
+// module is android-only, so on host lib builds they are dead
+// outside tests (the seams.rs `cfg_attr` pattern for
+// android-only items). They are wired where they can run; the
+// attribute only covers the host build.
+
 /// Whether a consent outcome kind belongs to the Recycle Bin
 /// (trash/restore/delete — the three MediaStore consent kinds the
 /// facade launches).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn trash_consent_is_trash_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -1363,6 +1372,7 @@ fn trash_consent_is_trash_kind(kind: &str) -> bool {
 /// success (`RESULT_OK` — the consented operation has completely
 /// finished before delivery) for a trash kind. A refusal changes
 /// nothing, so the current listing stands.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn trash_consent_relist_needed(kind: &str, success: bool) -> bool {
     success && trash_consent_is_trash_kind(kind)
 }
@@ -1374,6 +1384,7 @@ fn trash_consent_relist_needed(kind: &str, success: bool) -> bool {
 /// after `apply_command` re-lists through the worker — the
 /// `ConsentResult` → `refresh` → `maybe_spawn_trash_request`
 /// chain. Unknown kinds change nothing.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn note_trash_consent_in(cache: &mut TrashCache, kind: &str, success: bool) {
     if !trash_consent_is_trash_kind(kind) {
         return;
@@ -1388,6 +1399,7 @@ fn note_trash_consent_in(cache: &mut TrashCache, kind: &str, success: bool) {
 /// from `bridge::apply_command`'s `ConsentResult` arm (the pump
 /// then refreshes, which is where the re-list spawns — never on
 /// the JNI thread, never synchronously).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn note_trash_consent(kind: &str, success: bool) {
     let mut guard = lock_trash_cache();
     note_trash_consent_in(&mut guard, kind, success);
@@ -1522,9 +1534,9 @@ trait TrashOperator {
 
 fn run_trash_mutation_with(operator: &dyn TrashOperator, mutation: &TrashMutation) -> bool {
     match mutation {
-        TrashMutation::RestoreStaged { stage_id, .. } => operator.restore_staged(stage_id),
-        TrashMutation::DiscardStaged { stage_id, .. } => operator.discard_staged(stage_id),
-        TrashMutation::EmptyStaged => operator.empty_staged(),
+        TrashMutation::Restore { stage_id, .. } => operator.restore_staged(stage_id),
+        TrashMutation::Discard { stage_id, .. } => operator.discard_staged(stage_id),
+        TrashMutation::Empty => operator.empty_staged(),
     }
 }
 
@@ -3508,6 +3520,11 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
 /// press is honestly NOT consumed — Java then runs its default
 /// chain and the activity finishes, the correct system-back
 /// behaviour there. Unit-tested without JNI.
+///
+/// Its only production caller is the cfg(android) registration
+/// closure in `run_mobile`; on host lib builds only tests call
+/// it, hence the dead-code attribute for non-Android targets.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn system_back(app: &mut GuiApp, nav: &mut MobileNav) -> bool {
     let trail_empty = nav.slot().trail.is_empty();
     let at_local = nav.active == MobileTab::Local;
@@ -5626,7 +5643,7 @@ mod tests {
 
         assert_eq!(
             trash_action_decision(&items, &listing, None, TrashRowAction::Restore, 0),
-            TrashActionDecision::RunStaged(TrashMutation::RestoreStaged {
+            TrashActionDecision::RunStaged(TrashMutation::Restore {
                 stage_id: String::from("stage-1-alpha"),
                 name: String::from("cat.jpg"),
             })
@@ -5643,7 +5660,7 @@ mod tests {
                 TrashRowAction::Discard,
                 0
             ),
-            TrashActionDecision::RunStaged(TrashMutation::DiscardStaged {
+            TrashActionDecision::RunStaged(TrashMutation::Discard {
                 stage_id: String::from("stage-1-alpha"),
                 name: String::from("cat.jpg"),
             })
@@ -5780,7 +5797,7 @@ mod tests {
         );
         assert_eq!(
             trash_empty_staged_decision(&listing, Some(&TrashArm::EmptyStaged)),
-            TrashActionDecision::RunStaged(TrashMutation::EmptyStaged)
+            TrashActionDecision::RunStaged(TrashMutation::Empty)
         );
         let media_only = trash_listing_with(vec![media]);
         assert_eq!(
@@ -5819,7 +5836,7 @@ mod tests {
         assert_eq!(cache.armed, None);
         assert_eq!(
             cache.pending_op,
-            Some(TrashMutation::DiscardStaged {
+            Some(TrashMutation::Discard {
                 stage_id: String::from("stage-1-alpha"),
                 name: String::from("cat.jpg"),
             })
@@ -5860,7 +5877,7 @@ mod tests {
         activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Restore, 0);
         assert_eq!(
             cache.pending_op,
-            Some(TrashMutation::RestoreStaged {
+            Some(TrashMutation::Restore {
                 stage_id: String::from("stage-1-alpha"),
                 name: String::from("cat.jpg"),
             })
@@ -5873,7 +5890,7 @@ mod tests {
         assert_eq!(cache.armed, Some(TrashArm::EmptyStaged));
         assert_eq!(app.snapshot_state().status, "Tap again to confirm");
         activate_trash_empty_staged(&mut app, &mut nav, &mut cache);
-        assert_eq!(cache.pending_op, Some(TrashMutation::EmptyStaged));
+        assert_eq!(cache.pending_op, Some(TrashMutation::Empty));
         assert_eq!(app.snapshot_state().status, "Emptying staged files…");
 
         // With no staged items the header action refuses.
@@ -5980,19 +5997,19 @@ mod tests {
             empty: true,
             calls: std::cell::RefCell::new(Vec::new()),
         };
-        let restore = TrashMutation::RestoreStaged {
+        let restore = TrashMutation::Restore {
             stage_id: String::from("stage-1-alpha"),
             name: String::from("cat.jpg"),
         };
         assert!(run_trash_mutation_with(&operator, &restore));
-        let discard = TrashMutation::DiscardStaged {
+        let discard = TrashMutation::Discard {
             stage_id: String::from("stage-1-alpha"),
             name: String::from("cat.jpg"),
         };
         assert!(!run_trash_mutation_with(&operator, &discard));
         assert!(run_trash_mutation_with(
             &operator,
-            &TrashMutation::EmptyStaged
+            &TrashMutation::Empty
         ));
         assert_eq!(
             operator.calls.borrow().clone(),
@@ -6018,11 +6035,11 @@ mod tests {
             "cat.jpg could not be permanently deleted"
         );
         assert_eq!(
-            trash_mutation_status(&TrashMutation::EmptyStaged, true),
+            trash_mutation_status(&TrashMutation::Empty, true),
             "Staged files emptied"
         );
         assert_eq!(
-            trash_mutation_status(&TrashMutation::EmptyStaged, false),
+            trash_mutation_status(&TrashMutation::Empty, false),
             "Staged files could not be emptied"
         );
     }
