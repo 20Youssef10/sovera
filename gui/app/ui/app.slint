@@ -2660,6 +2660,26 @@ export component AppWindow inherits Window {
 // Flickable behaviour and auto-scrolls the focused LineEdit above the keyboard.
 // ---------------------------------------------------------------------------
 
+// One deleted item in the mobile Recycle Bin drill-in (Explorer
+// slice 8 frontend half): display strings already humanised
+// host-side (unknown values arrive as "—", never a zero), the row
+// kind, and the per-row action gates the host computed from the
+// item's kind and source availability. The armed flags relabel
+// the destructive buttons for their confirming second tap.
+export struct MobileTrashRow {
+    name: string,
+    detail: string,
+    deleted: string,
+    size: string,
+    staged: bool,
+    can-restore: bool,
+    can-discard: bool,
+    can-delete: bool,
+    discard-armed: bool,
+    delete-armed: bool,
+    selected: bool,
+}
+
 component MobileFileRow inherits Rectangle {
     in property <FileRow> item;
     in property <bool> selected;
@@ -2730,6 +2750,151 @@ component MobileFileRow inherits Rectangle {
             } else if (event.kind == PointerEventKind.cancel) {
                 hold-timer.stop();
                 root.press-held = false;
+            }
+        }
+    }
+}
+
+// One deleted item in the mobile Recycle Bin: name, origin/path
+// subline, deleted date and size, with explicit Restore and
+// Discard (staged) / Delete permanently (media) buttons at touch
+// size. Destructive buttons are two-step: the first tap arms them
+// (relabelled "Tap again to confirm", host-side state), the second
+// fires — for media items the system consent dialog then confirms
+// again. Button rectangles render only when the host's per-row
+// gates allow them, so an unavailable action is absent rather
+// than present-but-dead (the desktop TrashRowView pattern).
+component MobileTrashRowView inherits Rectangle {
+    in property <MobileTrashRow> item;
+    callback tapped();
+    callback restore-clicked();
+    callback discard-clicked();
+    callback delete-clicked();
+
+    height: 108px;
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: @tr("Deleted item {}", root.item.name);
+
+    // Declared first so the layout (and its buttons) sit above it:
+    // a tap on a button never also selects through the row.
+    row-area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.tapped(); }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        Text {
+            text: root.item.name;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            font-weight: 600;
+            overflow: elide;
+        }
+        if root.item.detail != "" : Text {
+            text: root.item.detail;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            height: 44px;
+            spacing: 8px;
+            Text {
+                text: root.item.deleted;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.size;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.item.can-restore : Rectangle {
+                width: 104px;
+                height: 44px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: area-restore.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Restore {}", root.item.name);
+                Text {
+                    text: @tr("Restore");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-restore := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.restore-clicked(); }
+                }
+            }
+            if root.item.staged && root.item.can-discard : Rectangle {
+                width: root.item.discard-armed ? 176px : 104px;
+                height: 44px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: root.item.discard-armed ? SoveraTheme.bg-selected : (area-discard.has-hover ? SoveraTheme.bg-selected : transparent);
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Discard {}", root.item.name);
+                Text {
+                    text: root.item.discard-armed ? @tr("Tap again to confirm") : @tr("Discard");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-discard := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.discard-clicked(); }
+                }
+            }
+            if !root.item.staged && root.item.can-delete : Rectangle {
+                width: root.item.delete-armed ? 176px : 148px;
+                height: 44px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: root.item.delete-armed ? SoveraTheme.bg-selected : (area-delete.has-hover ? SoveraTheme.bg-selected : transparent);
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Delete permanently");
+                Text {
+                    text: root.item.delete-armed ? @tr("Tap again to confirm") : @tr("Delete permanently");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-delete := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.delete-clicked(); }
+                }
             }
         }
     }
@@ -2953,6 +3118,21 @@ export component MobileWindow inherits Window {
     in property <bool> library-mode: false;
     in property <bool> library-loading: false;
     in property <bool> library-error: false;
+    // Recycle Bin drill-in (Explorer slice 8 frontend half): while
+    // the `trash` sentinel is open the host mirrors the unified
+    // listing into `trash-rows` and sets `trash-mode`, replacing
+    // the file list. Loading, both-sources-unavailable, partial
+    // availability and available-but-empty stay distinct flags so
+    // none renders as another; `trash-has-staged` gates the header
+    // "Empty staged files" button and `trash-empty-armed` its
+    // two-step confirmation label.
+    in property <bool> trash-mode: false;
+    in property <bool> trash-loading: false;
+    in property <bool> trash-unavailable: false;
+    in property <bool> trash-partial: false;
+    in property <bool> trash-has-staged: false;
+    in property <bool> trash-empty-armed: false;
+    in property <[MobileTrashRow]> trash-rows: [];
     property <bool> phone: root.width < 600px;
 
     // Mirrors of AppWindow's four callbacks: the Rust host maps these straight
@@ -3198,7 +3378,124 @@ export component MobileWindow inherits Window {
             }
         }
 
-        if !root.entries-visible : Rectangle {
+        // Recycle Bin drill-in (slice 8 frontend half): header with
+        // the staged-only empty action, an honest partial-
+        // availability note, then the unified listing. The four
+        // states stay distinct — loading, unavailable (both sources
+        // failed), empty (both available, nothing in the bin) —
+        // and row taps select while the row buttons restore,
+        // discard or permanently delete (host-decided arms/consent).
+        if root.trash-mode : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 6px;
+            accessible-role: list;
+            accessible-label: @tr("Recycle Bin view");
+
+            HorizontalLayout {
+                height: 44px;
+                spacing: 8px;
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: @tr("Recycle Bin");
+                    color: SoveraTheme.fg-primary;
+                    font-size: 18px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.trash-has-staged : Rectangle {
+                    width: root.trash-empty-armed ? 176px : 150px;
+                    height: 44px;
+                    border-radius: SoveraTheme.radius;
+                    border-width: SoveraTheme.focus-width;
+                    border-color: SoveraTheme.border-input;
+                    background: root.trash-empty-armed ? SoveraTheme.bg-selected : (area-empty-staged.has-hover ? SoveraTheme.bg-selected : transparent);
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: @tr("Empty staged files");
+                    Text {
+                        text: root.trash-empty-armed ? @tr("Tap again to confirm") : @tr("Empty staged files");
+                        color: SoveraTheme.fg-primary;
+                        font-size: SoveraTheme.body-size;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width - 12px;
+                        overflow: elide;
+                    }
+                    area-empty-staged := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.request-action("mobile-trash-empty-staged"); }
+                    }
+                }
+            }
+
+            if root.trash-partial && !root.trash-loading : Text {
+                text: @tr("Some deleted items could not be listed");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+
+                ListView {
+                    width: 100%;
+                    height: 100%;
+                    for entry[i] in root.trash-rows : MobileTrashRowView {
+                        item: entry;
+                        tapped => { root.request-select(i); }
+                        restore-clicked => { root.request-action("mobile-trash-restore:" + i); }
+                        discard-clicked => { root.request-action("mobile-trash-discard:" + i); }
+                        delete-clicked => { root.request-action("mobile-trash-delete:" + i); }
+                    }
+                }
+
+                if root.trash-rows.length == 0 && root.trash-loading : Text {
+                    x: 16px;
+                    y: parent.height / 2 - 12px;
+                    width: parent.width - 32px;
+                    height: 24px;
+                    text: @tr("Loading Recycle Bin…");
+                    color: SoveraTheme.fg-muted;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.trash-rows.length == 0 && !root.trash-loading && root.trash-unavailable : Text {
+                    x: 16px;
+                    y: parent.height / 2 - 12px;
+                    width: parent.width - 32px;
+                    height: 24px;
+                    text: @tr("Recycle Bin is not available");
+                    color: SoveraTheme.fg-muted;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.trash-rows.length == 0 && !root.trash-loading && !root.trash-unavailable : Text {
+                    x: 16px;
+                    y: parent.height / 2 - 12px;
+                    width: parent.width - 32px;
+                    height: 24px;
+                    text: @tr("Recycle Bin is empty");
+                    color: SoveraTheme.fg-muted;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if !root.entries-visible && !root.trash-mode : Rectangle {
             vertical-stretch: 1;
 
         swipe := SwipeGestureHandler {

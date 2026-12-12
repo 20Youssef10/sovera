@@ -395,3 +395,15 @@ msgstr "显示前 {} 项"
 
 msgid "Path"
 msgstr "路径"
+
+msgid "Recycle Bin is not available"
+msgstr "回收站不可用"
+
+msgid "Some deleted items could not be listed"
+msgstr "部分已删除的项目无法列出"
+
+msgid "Tap again to confirm"
+msgstr "再次点按以确认"
+
+msgid "Empty staged files"
+msgstr "清空暂存文件"

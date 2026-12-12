@@ -395,3 +395,15 @@ msgstr "⟦Shówíng fírst {} ítéms•••••••••⟧"
 
 msgid "Path"
 msgstr "⟦Páth•••⟧"
+
+msgid "Recycle Bin is not available"
+msgstr "⟦Récyclé Bín ís nót áváíláblé••••••••••••⟧"
+
+msgid "Some deleted items could not be listed"
+msgstr "⟦Sómé délétéd ítéms cóúld nót bé lístéd•••••••••••••••⟧"
+
+msgid "Tap again to confirm"
+msgstr "⟦Táp ágáín tó cónfírm•••••••••⟧"
+
+msgid "Empty staged files"
+msgstr "⟦Émpty stágéd fílés•••••••••⟧"

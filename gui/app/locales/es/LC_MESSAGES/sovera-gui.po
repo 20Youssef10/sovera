@@ -395,3 +395,15 @@ msgstr "Mostrando los primeros {} elementos"
 
 msgid "Path"
 msgstr "Ruta"
+
+msgid "Recycle Bin is not available"
+msgstr "La Papelera de reciclaje no está disponible"
+
+msgid "Some deleted items could not be listed"
+msgstr "No se pudieron listar algunos elementos eliminados"
+
+msgid "Tap again to confirm"
+msgstr "Toque de nuevo para confirmar"
+
+msgid "Empty staged files"
+msgstr "Vaciar los archivos en espera"

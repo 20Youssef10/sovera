@@ -395,3 +395,15 @@ msgstr "Affichage des {} premiers éléments"
 
 msgid "Path"
 msgstr "Chemin"
+
+msgid "Recycle Bin is not available"
+msgstr "La corbeille n'est pas disponible"
+
+msgid "Some deleted items could not be listed"
+msgstr "Certains éléments supprimés n'ont pas pu être répertoriés"
+
+msgid "Tap again to confirm"
+msgstr "Touchez à nouveau pour confirmer"
+
+msgid "Empty staged files"
+msgstr "Vider les fichiers en attente"

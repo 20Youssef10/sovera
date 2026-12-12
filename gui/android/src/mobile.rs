@@ -21,8 +21,10 @@ use sovera_core::{
 use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
 
-use crate::seams::{InstalledApp, SystemEntry, SystemEntryState};
-use crate::{ExtensionRow, FileRow, MobileWindow, RootRow, SoveraTheme};
+use crate::seams::{
+    InstalledApp, MobileTrashItem, MobileTrashListing, SystemEntry, SystemEntryState,
+};
+use crate::{ExtensionRow, FileRow, MobileTrashRow, MobileWindow, RootRow, SoveraTheme};
 
 /// SAF backend installed by the JNI bridge for `content://` roots.
 ///
@@ -788,6 +790,928 @@ fn rows_for_library_items(
         .collect()
 }
 
+/// Last completed mobile trash listing plus single-flight
+/// bookkeeping, mirroring [`LibraryCache`]: listings and staged
+/// mutations run on worker threads, the UI thread only records
+/// decisions and reads. At most one listing is in flight at a time;
+/// `stale` marks that the next render must re-list (set at
+/// activation and on a successful MediaStore consent, cleared only
+/// when a listing actually spawns — never by recording a page — so
+/// a consent success landing mid-flight still re-lists afterwards).
+/// `armed` is the two-step confirmation for a destructive tap (see
+/// [`TrashActionDecision`]); `pending_op` is a staged mutation
+/// recorded by dispatch for `refresh` to spawn off the UI thread.
+struct TrashCache {
+    listing: Option<MobileTrashListing>,
+    generation: u64,
+    in_flight: Option<u64>,
+    stale: bool,
+    armed: Option<TrashArm>,
+    pending_op: Option<TrashMutation>,
+    op_in_flight: bool,
+}
+
+impl TrashCache {
+    const fn new() -> Self {
+        Self {
+            listing: None,
+            generation: 0,
+            in_flight: None,
+            stale: false,
+            armed: None,
+            pending_op: None,
+            op_in_flight: false,
+        }
+    }
+
+    fn record_listing(&mut self, listing: MobileTrashListing) {
+        self.listing = Some(listing);
+        // A fresh listing supersedes any two-step arm: the row (or
+        // header) it named may no longer exist.
+        self.armed = None;
+    }
+}
+
+static TRASH_CACHE: Mutex<TrashCache> = Mutex::new(TrashCache::new());
+
+fn lock_trash_cache() -> MutexGuard<'static, TrashCache> {
+    TRASH_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Which distinct state the Recycle Bin drill-in renders. The
+/// backend listing has no error case (partial failure is data — see
+/// `FacadeState::trash_listing`), so "error" on this face is exactly
+/// [`Unavailable`](TrashViewState::Unavailable): both sources
+/// unavailable, never to be confused with an empty bin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrashViewState {
+    /// No listing has landed yet for this view.
+    Loading,
+    /// Both sources unavailable: an honest unavailable state.
+    Unavailable,
+    /// The SAF staging source produced no listing; media items show.
+    PartialStagedUnavailable,
+    /// The MediaStore source produced no listing; staged items show.
+    PartialMediaUnavailable,
+    /// Both sources available and empty.
+    Empty,
+    /// Both sources available with items to show.
+    Ready,
+}
+
+/// Snapshot of what the Recycle Bin drill-in renders: the last
+/// completed listing (the unavailable default until the first one
+/// lands) plus whether a fetch is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrashView {
+    loading: bool,
+    listing: MobileTrashListing,
+    state: TrashViewState,
+}
+
+fn trash_view_for(cache: &TrashCache) -> TrashView {
+    let loading = cache.in_flight.is_some() || cache.listing.is_none();
+    let listing = cache
+        .listing
+        .clone()
+        .unwrap_or_else(MobileTrashListing::unavailable);
+    let state = trash_state_for(cache.listing.as_ref(), &listing);
+    TrashView {
+        loading,
+        listing,
+        state,
+    }
+}
+
+/// The render state for one listing snapshot. `completed` is `None`
+/// until the first fetch lands (the builder's unavailable default
+/// must not read as "both sources unavailable" while still loading).
+fn trash_state_for(
+    completed: Option<&MobileTrashListing>,
+    listing: &MobileTrashListing,
+) -> TrashViewState {
+    if completed.is_none() {
+        return TrashViewState::Loading;
+    }
+    match (listing.staged_available, listing.media_available) {
+        (false, false) => TrashViewState::Unavailable,
+        (false, true) => TrashViewState::PartialStagedUnavailable,
+        (true, false) => TrashViewState::PartialMediaUnavailable,
+        (true, true) => {
+            if listing.items.is_empty() {
+                TrashViewState::Empty
+            } else {
+                TrashViewState::Ready
+            }
+        }
+    }
+}
+
+/// Whether `refresh` must spawn a worker listing: the cache is
+/// marked stale (activation, a completed mutation, a successful
+/// consent) or no listing has ever landed. A completed listing
+/// (any state) covers refresh ticks until the next stale marking,
+/// so renders never re-list in a loop; one already in flight is
+/// never duplicated.
+fn trash_needs_query(cache: &TrashCache) -> bool {
+    cache.in_flight.is_none() && (cache.stale || cache.listing.is_none())
+}
+
+/// Status for one Recycle Bin view, mirroring `library_status`:
+/// loading first, then the unavailable and partial-availability
+/// states (each names the unavailable source generically — never a
+/// URI or path), then the available-but-empty state, then ready.
+fn trash_status(view: &TrashView) -> String {
+    if view.loading {
+        return String::from("Loading Recycle Bin");
+    }
+    match view.state {
+        TrashViewState::Loading => String::from("Loading Recycle Bin"),
+        TrashViewState::Unavailable => String::from("Recycle Bin is not available"),
+        TrashViewState::PartialStagedUnavailable => {
+            String::from("Recycle Bin: staged files could not be listed")
+        }
+        TrashViewState::PartialMediaUnavailable => {
+            String::from("Recycle Bin: media files could not be listed")
+        }
+        TrashViewState::Empty => String::from("Recycle Bin is empty"),
+        TrashViewState::Ready => String::from("Ready"),
+    }
+}
+
+/// The origin-document name segment of a staged item's `origin_uri`,
+/// for display only: the last `/`-segment, percent-decoded, with any
+/// `volume:` prefix and enclosing folders stripped
+/// (`primary%3APictures%2Fcat.jpg` reads as `cat.jpg`). `None` when
+/// the URI carries no parseable name (no `/`, a bad percent escape,
+/// non-UTF-8 bytes, or an empty/control-carrying result) — the row
+/// then shows the generic kind label instead of an ugly URI.
+fn origin_document_name(uri: &str) -> Option<String> {
+    let segment = uri.rsplit('/').next()?;
+    if segment.is_empty() || segment == uri {
+        return None;
+    }
+    let decoded = percent_decode(segment)?;
+    let name = decoded
+        .rsplit([':', '/'])
+        .next()
+        .filter(|name| !name.is_empty())?;
+    if name.chars().any(|character| character.is_control()) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Minimal percent-decoder for one URI segment (display only):
+/// `%XX` hex escapes decode to bytes, everything else passes
+/// through; `+` is literal (this is not form encoding).
+/// `None` on a truncated/non-hex escape or non-UTF-8 output.
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = (*bytes.get(index + 1)? as char).to_digit(16)?;
+            let low = (*bytes.get(index + 2)? as char).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The subline shown under one trash row's name: staged items show
+/// their origin document name when parseable, else the generic
+/// "Staged file" kind label (their `origin_uri` is long and ugly);
+/// media items show their `DATA` path, else the content URI itself.
+fn trash_item_detail(item: &MobileTrashItem) -> String {
+    match item {
+        MobileTrashItem::Staged { origin_uri, .. } => {
+            origin_document_name(origin_uri).unwrap_or_else(|| String::from("Staged file"))
+        }
+        MobileTrashItem::Media { uri, path, .. } => path
+            .clone()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| uri.clone()),
+    }
+}
+
+/// The trash items as displayed under `search` (name or subline,
+/// case-insensitive): display indices in the Slint list are indices
+/// into this filtered order, exactly like library rows.
+fn trash_visible_items(items: &[MobileTrashItem], search: &str) -> Vec<MobileTrashItem> {
+    let needle = search.to_lowercase();
+    items
+        .iter()
+        .filter(|item| {
+            needle.is_empty()
+                || item.name().to_lowercase().contains(&needle)
+                || trash_item_detail(item).to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether any staged items exist in `listing` (the header's
+/// "Empty staged files" button shows only then).
+fn trash_has_staged(listing: &MobileTrashListing) -> bool {
+    listing
+        .items
+        .iter()
+        .any(|item| matches!(item, MobileTrashItem::Staged { .. }))
+}
+
+/// Actions one trash row may offer, by item kind and per-source
+/// availability (the listing's `staged_available` /
+/// `media_available` flags — an item from an unavailable source
+/// offers nothing, so even an inconsistent listing cannot produce
+/// a live Restore/Discard/Delete for a source that failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrashRowActions {
+    restore: bool,
+    discard: bool,
+    delete: bool,
+}
+
+fn trash_row_actions(item: &MobileTrashItem, listing: &MobileTrashListing) -> TrashRowActions {
+    match item {
+        MobileTrashItem::Staged { .. } => TrashRowActions {
+            restore: listing.staged_available,
+            discard: listing.staged_available,
+            delete: false,
+        },
+        MobileTrashItem::Media { .. } => TrashRowActions {
+            restore: listing.media_available,
+            discard: false,
+            delete: listing.media_available,
+        },
+    }
+}
+
+/// One per-row action button (the Slint commands
+/// `mobile-trash-restore:<i>` / `-discard:<i>` / `-delete:<i>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrashRowAction {
+    Restore,
+    Discard,
+    Delete,
+}
+
+/// A staged mutation to run on a worker thread (the facade's
+/// restore/discard/empty are blocking calls that must never run on
+/// the UI thread — see `FacadeState::restore_staged`). `name` rides
+/// along for the honest status sentence only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrashMutation {
+    RestoreStaged { stage_id: String, name: String },
+    DiscardStaged { stage_id: String, name: String },
+    EmptyStaged,
+}
+
+/// Two-step confirmation identity for a destructive tap: the tap
+/// that arms it and the tap that fires it name the same target by
+/// stage id / media URI (never a display index, so a search change
+/// cannot re-point an armed Discard at another row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrashArm {
+    DiscardStaged(String),
+    DeleteMedia(String),
+    EmptyStaged,
+}
+
+/// What one trash tap does, decided purely from the visible items,
+/// the listing's availability, the current arm and the action.
+/// Unit-tested without any JNI or facade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrashActionDecision {
+    /// Guard failed (stale index, action unavailable for the kind
+    /// or source, invalid stage id, or a media URI the consent
+    /// batch validation refuses): explain, change nothing.
+    Unavailable,
+    /// First tap on a destructive action: arm it (the button
+    /// relabels to "Tap again to confirm").
+    Arm(TrashArm),
+    /// Second tap on an armed Discard / Empty-staged (or any
+    /// staged Restore): run the staged mutation on a worker.
+    RunStaged(TrashMutation),
+    /// A media Restore / armed Delete: launch the system consent
+    /// dialog now. `uris` passed `seams::consent_uris_csv`
+    /// validation in the decision; the facade validates again.
+    LaunchConsent { kind: &'static str, uris: Vec<String> },
+}
+
+fn trash_action_decision(
+    visible_items: &[MobileTrashItem],
+    listing: &MobileTrashListing,
+    armed: Option<&TrashArm>,
+    action: TrashRowAction,
+    index: usize,
+) -> TrashActionDecision {
+    let Some(item) = visible_items.get(index) else {
+        return TrashActionDecision::Unavailable;
+    };
+    let actions = trash_row_actions(item, listing);
+    match item {
+        MobileTrashItem::Staged {
+            stage_id, name, ..
+        } => {
+            if !crate::seams::is_valid_stage_id(stage_id) {
+                return TrashActionDecision::Unavailable;
+            }
+            match action {
+                TrashRowAction::Restore if actions.restore => {
+                    TrashActionDecision::RunStaged(TrashMutation::RestoreStaged {
+                        stage_id: stage_id.clone(),
+                        name: name.clone(),
+                    })
+                }
+                TrashRowAction::Discard if actions.discard => {
+                    let arm = TrashArm::DiscardStaged(stage_id.clone());
+                    if armed == Some(&arm) {
+                        TrashActionDecision::RunStaged(TrashMutation::DiscardStaged {
+                            stage_id: stage_id.clone(),
+                            name: name.clone(),
+                        })
+                    } else {
+                        TrashActionDecision::Arm(arm)
+                    }
+                }
+                _ => TrashActionDecision::Unavailable,
+            }
+        }
+        MobileTrashItem::Media { uri, .. } => {
+            let offered = match action {
+                TrashRowAction::Restore => actions.restore,
+                TrashRowAction::Delete => actions.delete,
+                TrashRowAction::Discard => actions.discard,
+            };
+            if !offered {
+                return TrashActionDecision::Unavailable;
+            }
+            let uris = vec![uri.clone()];
+            if crate::seams::consent_uris_csv(&uris).is_none() {
+                return TrashActionDecision::Unavailable;
+            }
+            match action {
+                TrashRowAction::Restore => TrashActionDecision::LaunchConsent {
+                    kind: crate::seams::CONSENT_RESTORE,
+                    uris,
+                },
+                TrashRowAction::Delete => {
+                    let arm = TrashArm::DeleteMedia(uri.clone());
+                    if armed == Some(&arm) {
+                        TrashActionDecision::LaunchConsent {
+                            kind: crate::seams::CONSENT_DELETE,
+                            uris,
+                        }
+                    } else {
+                        TrashActionDecision::Arm(arm)
+                    }
+                }
+                TrashRowAction::Discard => TrashActionDecision::Unavailable,
+            }
+        }
+    }
+}
+
+/// What the header "Empty staged files" tap does, decided purely
+/// from the listing and the current arm: only offered when staged
+/// items exist from an available staged source; first tap arms,
+/// second tap runs the staged empty mutation. MediaStore trash is
+/// never touched by it (the system owns its expiry and consents).
+fn trash_empty_staged_decision(
+    listing: &MobileTrashListing,
+    armed: Option<&TrashArm>,
+) -> TrashActionDecision {
+    if !listing.staged_available || !trash_has_staged(listing) {
+        return TrashActionDecision::Unavailable;
+    }
+    if armed == Some(&TrashArm::EmptyStaged) {
+        TrashActionDecision::RunStaged(TrashMutation::EmptyStaged)
+    } else {
+        TrashActionDecision::Arm(TrashArm::EmptyStaged)
+    }
+}
+
+/// Status while a staged mutation runs on its worker.
+fn trash_mutation_started_status(mutation: &TrashMutation) -> String {
+    match mutation {
+        TrashMutation::RestoreStaged { name, .. } => format!("Restoring {name}…"),
+        TrashMutation::DiscardStaged { name, .. } => format!("Deleting {name}…"),
+        TrashMutation::EmptyStaged => String::from("Emptying staged files…"),
+    }
+}
+
+/// Status when a staged mutation completes (success or honest
+/// failure — a refused restore keeps the staged entry, and the
+/// re-list that follows shows it still there).
+fn trash_mutation_status(mutation: &TrashMutation, success: bool) -> String {
+    match (mutation, success) {
+        (TrashMutation::RestoreStaged { name, .. }, true) => format!("Restored {name}"),
+        (TrashMutation::RestoreStaged { name, .. }, false) => {
+            format!("{name} could not be restored")
+        }
+        (TrashMutation::DiscardStaged { name, .. }, true) => {
+            format!("Permanently deleted {name}")
+        }
+        (TrashMutation::DiscardStaged { name, .. }, false) => {
+            format!("{name} could not be permanently deleted")
+        }
+        (TrashMutation::EmptyStaged, true) => String::from("Staged files emptied"),
+        (TrashMutation::EmptyStaged, false) => {
+            String::from("Staged files could not be emptied")
+        }
+    }
+}
+
+/// Whether `nav` currently shows the Recycle Bin drill-in (Local
+/// tab, `trash` sentinel on top of the trail).
+fn in_trash_view(nav: &MobileNav) -> bool {
+    nav.active == MobileTab::Local
+        && matches!(
+            nav.slot()
+                .trail
+                .last()
+                .and_then(|entry| local_sentinel_for_trail(entry)),
+            Some(LocalSentinel::Trash)
+        )
+}
+
+/// Opens the Recycle Bin drill-in from its Local landing row:
+/// pushes the `trash` sentinel (reusing the Apps/System trail
+/// machinery), marks the listing stale for the worker fetch
+/// `refresh` spawns after dispatch, and clears any arm. Outside
+/// the Local tab (unreachable in the UI) it explains itself.
+fn activate_trash(app: &mut GuiApp, nav: &mut MobileNav, cache: &mut TrashCache) {
+    let in_local = nav.active == MobileTab::Local;
+    activate_local_sentinel(app, nav, LocalSentinel::Trash);
+    if in_local {
+        cache.stale = true;
+        cache.armed = None;
+        app.set_status("Loading Recycle Bin");
+    }
+}
+
+/// Applies one [`TrashActionDecision`] to the shared state: arms
+/// a destructive tap, records a staged mutation for the worker
+/// `refresh` spawns (dispatch never blocks on one), or launches a
+/// media consent dialog and reports the wait honestly. Shared by
+/// the row and header handlers.
+fn apply_trash_decision(app: &mut GuiApp, cache: &mut TrashCache, decision: TrashActionDecision) {
+    match decision {
+        TrashActionDecision::Unavailable => {
+            app.set_status("That item is not available");
+        }
+        TrashActionDecision::Arm(arm) => {
+            cache.armed = Some(arm);
+            app.set_status("Tap again to confirm");
+        }
+        TrashActionDecision::RunStaged(mutation) => {
+            cache.armed = None;
+            app.set_status(trash_mutation_started_status(&mutation));
+            cache.pending_op = Some(mutation);
+        }
+        TrashActionDecision::LaunchConsent { kind, uris } => {
+            cache.armed = None;
+            if media_consent_launch(kind, &uris) {
+                app.set_status("Waiting for confirmation…");
+            } else {
+                app.set_status("Cannot start the system confirmation");
+            }
+        }
+    }
+}
+
+/// Acts on one trash row button at display `index` (the
+/// search-filtered view, like library item taps). Outside the
+/// Recycle Bin drill-in the tap explains itself.
+fn activate_trash_row(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    cache: &mut TrashCache,
+    action: TrashRowAction,
+    index: usize,
+) {
+    if !in_trash_view(nav) {
+        app.set_status("That item is not available");
+        return;
+    }
+    let listing = cache
+        .listing
+        .clone()
+        .unwrap_or_else(MobileTrashListing::unavailable);
+    let visible = trash_visible_items(&listing.items, app.search());
+    let decision = trash_action_decision(&visible, &listing, cache.armed.as_ref(), action, index);
+    apply_trash_decision(app, cache, decision);
+}
+
+/// Acts on the header "Empty staged files" button (visible only
+/// when staged items exist — see `trash_has_staged`).
+fn activate_trash_empty_staged(app: &mut GuiApp, nav: &mut MobileNav, cache: &mut TrashCache) {
+    if !in_trash_view(nav) {
+        app.set_status("That item is not available");
+        return;
+    }
+    let listing = cache
+        .listing
+        .clone()
+        .unwrap_or_else(MobileTrashListing::unavailable);
+    let decision = trash_empty_staged_decision(&listing, cache.armed.as_ref());
+    apply_trash_decision(app, cache, decision);
+}
+
+/// Launches one MediaStore consent dialog through the facade
+/// (Android). The batch was validated by the decision before this
+/// point and is validated again inside the facade; URIs never
+/// enter strings or logs. `false` when no facade is installed
+/// (host builds claim nothing). The outcome arrives async as
+/// `UiCommand::ConsentResult` (see `note_trash_consent`).
+#[cfg(target_os = "android")]
+fn media_consent_launch(kind: &str, uris: &[String]) -> bool {
+    let Some(facade) = installed_facade() else {
+        return false;
+    };
+    match kind {
+        crate::seams::CONSENT_DELETE => facade.delete_media(uris),
+        crate::seams::CONSENT_RESTORE => facade.restore_media(uris),
+        crate::seams::CONSENT_TRASH => facade.trash_media(uris),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn media_consent_launch(_kind: &str, _uris: &[String]) -> bool {
+    false
+}
+
+/// Whether a consent outcome kind belongs to the Recycle Bin
+/// (trash/restore/delete — the three MediaStore consent kinds the
+/// facade launches).
+fn trash_consent_is_trash_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        crate::seams::CONSENT_TRASH
+            | crate::seams::CONSENT_RESTORE
+            | crate::seams::CONSENT_DELETE
+    )
+}
+
+/// Whether a consent outcome must re-list the Recycle Bin: only a
+/// success (`RESULT_OK` — the consented operation has completely
+/// finished before delivery) for a trash kind. A refusal changes
+/// nothing, so the current listing stands.
+fn trash_consent_relist_needed(kind: &str, success: bool) -> bool {
+    success && trash_consent_is_trash_kind(kind)
+}
+
+/// Records one consent outcome against `cache`: any trash-kind
+/// outcome disarms a two-step confirmation (the system dialog was
+/// the second word, whichever way it went); a success also marks
+/// the listing stale so the refresh the command pump runs right
+/// after `apply_command` re-lists through the worker — the
+/// `ConsentResult` → `refresh` → `maybe_spawn_trash_request`
+/// chain. Unknown kinds change nothing.
+fn note_trash_consent_in(cache: &mut TrashCache, kind: &str, success: bool) {
+    if !trash_consent_is_trash_kind(kind) {
+        return;
+    }
+    cache.armed = None;
+    if trash_consent_relist_needed(kind, success) {
+        cache.stale = true;
+    }
+}
+
+/// The bridge-facing half of [`note_trash_consent_in`]: called
+/// from `bridge::apply_command`'s `ConsentResult` arm (the pump
+/// then refreshes, which is where the re-list spawns — never on
+/// the JNI thread, never synchronously).
+pub(crate) fn note_trash_consent(kind: &str, success: bool) {
+    let mut guard = lock_trash_cache();
+    note_trash_consent_in(&mut guard, kind, success);
+}
+
+/// Runs one trash listing fetch. The seam the worker and the
+/// tests share: tests substitute a fake listing.
+fn run_trash_listing_with<F: FnOnce() -> MobileTrashListing>(fetch: F) -> MobileTrashListing {
+    fetch()
+}
+
+/// Production listing fetch through the landed facade
+/// (`FacadeState::trash_listing`: staged JSON merged with
+/// MediaStore trashed rows, per-source availability honest).
+/// Host builds have no facade and answer the honest unavailable
+/// listing. Blocking JNI/provider work: the worker thread spawned
+/// by `spawn_trash_request` is the caller.
+#[cfg(target_os = "android")]
+fn run_trash_listing() -> MobileTrashListing {
+    installed_facade()
+        .map(|facade| facade.trash_listing())
+        .unwrap_or_else(MobileTrashListing::unavailable)
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_trash_listing() -> MobileTrashListing {
+    MobileTrashListing::unavailable()
+}
+
+/// Spawns the single in-flight trash listing worker (a second
+/// need while one runs is already covered by the `stale` flag,
+/// which the completion handler re-checks). The worker never
+/// touches Slint types; completion repaints through
+/// `invoke_from_event_loop`.
+fn spawn_trash_request(
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
+) {
+    let generation = {
+        let mut guard = lock_trash_cache();
+        if guard.in_flight.is_some() {
+            return;
+        }
+        guard.generation += 1;
+        guard.in_flight = Some(guard.generation);
+        guard.stale = false;
+        guard.generation
+    };
+    let handler_controller = Arc::clone(controller);
+    let handler_weak = weak.clone();
+    let handler_nav = Arc::clone(nav);
+    std::thread::spawn(move || {
+        let listing = run_trash_listing_with(run_trash_listing);
+        {
+            let mut guard = lock_trash_cache();
+            if guard.generation == generation {
+                guard.record_listing(listing);
+                guard.in_flight = None;
+            }
+        }
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_trash_result(&handler_weak, &handler_controller, &handler_nav, generation);
+        }) {
+            eprintln!("sovera-gui-android: trash wake-up failed: {error}");
+        }
+    });
+}
+
+/// Spawns a trash listing when `refresh` decides one is due
+/// ([`trash_needs_query`]); called only from `refresh`.
+fn maybe_spawn_trash_request(
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
+) {
+    let needs = {
+        let guard = lock_trash_cache();
+        trash_needs_query(&guard)
+    };
+    if needs {
+        spawn_trash_request(controller, weak, nav);
+    }
+}
+
+/// UI-thread completion handler for one trash generation: applies
+/// the status once (only while the user is still in the drill-in),
+/// repaints from the cache, then spawns a follow-up listing if a
+/// stale marking landed mid-flight (e.g. a consent success).
+fn apply_trash_result(
+    weak: &slint::Weak<MobileWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    nav: &Arc<Mutex<MobileNav>>,
+    generation: u64,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui-android: GUI state lock poisoned; trash result dropped");
+        return;
+    };
+    let status = {
+        let guard = lock_trash_cache();
+        if guard.generation != generation {
+            None
+        } else {
+            Some(trash_status(&trash_view_for(&guard)))
+        }
+    };
+    if let Some(status) = status {
+        let still_drilled = {
+            let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+            in_trash_view(&nav)
+        };
+        if still_drilled {
+            app.set_status(status);
+        }
+    }
+    let _ = apply_cached_mobile(&ui, &mut app, nav);
+    maybe_spawn_trash_request(controller, weak, nav);
+}
+
+/// Staged-mutation operator seam, mirroring the library provider
+/// seam: the worker and the tests share `run_trash_mutation_with`;
+/// tests substitute a fake operator (no JNI in tests).
+trait TrashOperator {
+    fn restore_staged(&self, stage_id: &str) -> bool;
+    fn discard_staged(&self, stage_id: &str) -> bool;
+    fn empty_staged(&self) -> bool;
+}
+
+fn run_trash_mutation_with(operator: &dyn TrashOperator, mutation: &TrashMutation) -> bool {
+    match mutation {
+        TrashMutation::RestoreStaged { stage_id, .. } => operator.restore_staged(stage_id),
+        TrashMutation::DiscardStaged { stage_id, .. } => operator.discard_staged(stage_id),
+        TrashMutation::EmptyStaged => operator.empty_staged(),
+    }
+}
+
+/// Production operator through the landed facade (Android): the
+/// blocking staged restore/discard/empty calls. Host builds have
+/// no facade and honestly report failure.
+struct FacadeTrashOperator;
+
+#[cfg(target_os = "android")]
+impl TrashOperator for FacadeTrashOperator {
+    fn restore_staged(&self, stage_id: &str) -> bool {
+        installed_facade()
+            .map(|facade| facade.restore_staged(stage_id))
+            .unwrap_or(false)
+    }
+
+    fn discard_staged(&self, stage_id: &str) -> bool {
+        installed_facade()
+            .map(|facade| facade.discard_staged(stage_id))
+            .unwrap_or(false)
+    }
+
+    fn empty_staged(&self) -> bool {
+        installed_facade()
+            .map(|facade| facade.empty_staged())
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl TrashOperator for FacadeTrashOperator {
+    fn restore_staged(&self, _stage_id: &str) -> bool {
+        false
+    }
+
+    fn discard_staged(&self, _stage_id: &str) -> bool {
+        false
+    }
+
+    fn empty_staged(&self) -> bool {
+        false
+    }
+}
+
+fn run_trash_mutation(mutation: &TrashMutation) -> bool {
+    run_trash_mutation_with(&FacadeTrashOperator, mutation)
+}
+
+/// Spawns the worker for one recorded staged mutation (single
+/// flight: a mutation already running keeps `pending_op` queued
+/// for the completion refresh). The worker records the outcome
+/// bookkeeping (stale for the re-list, disarm) before waking the
+/// UI thread, which applies the status and refreshes.
+fn spawn_trash_mutation(
+    mutation: TrashMutation,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
+) {
+    {
+        let mut guard = lock_trash_cache();
+        if guard.op_in_flight {
+            guard.pending_op = Some(mutation);
+            return;
+        }
+        guard.op_in_flight = true;
+    }
+    let handler_controller = Arc::clone(controller);
+    let handler_weak = weak.clone();
+    let handler_nav = Arc::clone(nav);
+    std::thread::spawn(move || {
+        let success = run_trash_mutation(&mutation);
+        {
+            let mut guard = lock_trash_cache();
+            guard.op_in_flight = false;
+            guard.armed = None;
+            guard.stale = true;
+        }
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_trash_mutation_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_nav,
+                &mutation,
+                success,
+            );
+        }) {
+            eprintln!("sovera-gui-android: trash mutation wake-up failed: {error}");
+        }
+    });
+}
+
+/// UI-thread completion handler for one staged mutation: the
+/// honest outcome status (only while still in the drill-in), then
+/// a refresh — which repaints the stale listing and spawns the
+/// re-list (or a queued mutation) through `refresh`'s trash arm.
+fn apply_trash_mutation_result(
+    weak: &slint::Weak<MobileWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    nav: &Arc<Mutex<MobileNav>>,
+    mutation: &TrashMutation,
+    success: bool,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui-android: GUI state lock poisoned; trash result dropped");
+        return;
+    };
+    let still_drilled = {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        in_trash_view(&nav)
+    };
+    if still_drilled {
+        app.set_status(trash_mutation_status(mutation, success));
+    }
+    let _ = refresh(&ui, &mut app, controller, nav);
+}
+
+/// Builds display rows for the visible trash items: the subline
+/// rides the same two-line shape as library rows (origin/path
+/// detail, then deleted date and size; unknown values as `—`,
+/// never a fabricated zero). Per-row buttons gate on
+/// `trash_row_actions` for the item's kind and source
+/// availability; the armed destructive button relabels (Slint
+/// side) from `discard_armed` / `delete_armed`. `selected` is the
+/// clamped preserved selection (display index).
+fn rows_for_trash_items(
+    items: &[MobileTrashItem],
+    listing: &MobileTrashListing,
+    armed: Option<&TrashArm>,
+    selected: usize,
+) -> Vec<MobileTrashRow> {
+    let selected = if items.is_empty() {
+        0
+    } else {
+        selected.min(items.len() - 1)
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let actions = trash_row_actions(item, listing);
+            let (timestamp, size, is_armed) = match item {
+                MobileTrashItem::Staged {
+                    stage_id,
+                    deleted_at,
+                    size,
+                    ..
+                } => (
+                    *deleted_at,
+                    size.map_or_else(|| String::from("—"), format_size),
+                    armed == Some(&TrashArm::DiscardStaged(stage_id.clone())),
+                ),
+                MobileTrashItem::Media {
+                    uri,
+                    modified,
+                    size,
+                    ..
+                } => (
+                    *modified,
+                    format_size(*size),
+                    armed == Some(&TrashArm::DeleteMedia(uri.clone())),
+                ),
+            };
+            let staged = matches!(item, MobileTrashItem::Staged { .. });
+            MobileTrashRow {
+                name: SharedString::from(item.name()),
+                detail: SharedString::from(trash_item_detail(item).as_str()),
+                deleted: SharedString::from(format_modified(timestamp).as_str()),
+                size: SharedString::from(size.as_str()),
+                staged,
+                can_restore: actions.restore,
+                can_discard: actions.discard,
+                can_delete: actions.delete,
+                discard_armed: staged && is_armed,
+                delete_armed: !staged && is_armed,
+                selected: index == selected,
+            }
+        })
+        .collect()
+}
+
 /// The three top-level phone destinations (Explorer mobile slice;
 /// 01 FR-MOB-01, 03 §2.3). Distinct from the browser-tab strip: these
 /// switch *surfaces*, each with its own minimal trail (below), never
@@ -903,6 +1827,22 @@ impl MobileNav {
             // drill-in (the anchor, a tapped item's Open) must never
             // push a filesystem path onto it. Library activation,
             // back and tab switches own that trail exclusively.
+            self.last_root = Some(root.to_owned());
+            return;
+        }
+        if self.active == MobileTab::Local
+            && matches!(
+                self.slot()
+                    .trail
+                    .last()
+                    .and_then(|entry| local_sentinel_for_trail(entry)),
+                Some(LocalSentinel::Trash)
+            )
+        {
+            // The Recycle Bin drill-in owns its trail the same way:
+            // root churn behind it (the anchor, a consent refresh)
+            // must never push a filesystem path over the sentinel
+            // and lose the trash view.
             self.last_root = Some(root.to_owned());
             return;
         }
@@ -1154,9 +2094,10 @@ fn downloads_row(catalogue: &MobileCatalogue) -> RootRow {
 /// secondary volumes, app storage, Downloads, `Android/data`,
 /// `Android/obb`, System and Apps (slice 7 — no `RootId` exists for
 /// either, so each drills into its own sentinel-trail list instead
-/// of a catalogue listing), and finally the Recycle Bin row
-/// (status-only until the Android recycle slice; the mobile trash
-/// view is a later slice).
+/// of a catalogue listing), and finally the Recycle Bin row (the
+/// catalogue `trash` key intercepts to the `trash` sentinel
+/// drill-in, slice 8 frontend half — `route_for_entry` stays
+/// `Denied` for it because the bin is a view, not a directory).
 fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
     let find = |id: &RootId| catalogue.roots.iter().find(|entry| &entry.id == id);
     let mut rows = Vec::new();
@@ -1193,12 +2134,12 @@ fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
         "Installed applications",
     ));
     match find(&RootId::Trash) {
-        Some(entry) => rows.push(catalogue_row(entry, Some("Not available yet"))),
+        Some(entry) => rows.push(catalogue_row(entry, Some("Deleted items"))),
         None => rows.push(synthesised_row(
             "trash",
             "Recycle Bin",
             "♺",
-            "Not available yet",
+            "Deleted items",
         )),
     }
     rows
@@ -1309,16 +2250,18 @@ fn entry_rows(
     rows
 }
 
-/// Trail sentinels for the Local tab's two drill-in lists (Apps and
-/// System, slice 7). Like the Library collection sentinels they are
-/// never filesystem roots: `set_root` must never be called with one,
-/// and back/tab-switch handling restores the list view instead.
+/// Trail sentinels for the Local tab's three drill-in lists (Apps
+/// and System, slice 7; the Recycle Bin, slice 8 frontend half).
+/// Like the Library collection sentinels they are never filesystem
+/// roots: `set_root` must never be called with one, and
+/// back/tab-switch handling restores the list view instead.
 /// Popping a sentinel lands on the Local entry list, exactly like
 /// popping a one-deep directory trail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalSentinel {
     Apps,
     System,
+    Trash,
 }
 
 impl LocalSentinel {
@@ -1326,6 +2269,7 @@ impl LocalSentinel {
         match self {
             Self::Apps => "apps",
             Self::System => "system",
+            Self::Trash => "trash",
         }
     }
 
@@ -1333,6 +2277,7 @@ impl LocalSentinel {
         match self {
             Self::Apps => "Apps",
             Self::System => "System",
+            Self::Trash => "Recycle Bin",
         }
     }
 }
@@ -1341,6 +2286,7 @@ fn local_sentinel_for_trail(entry: &str) -> Option<LocalSentinel> {
     match entry {
         "apps" => Some(LocalSentinel::Apps),
         "system" => Some(LocalSentinel::System),
+        "trash" => Some(LocalSentinel::Trash),
         _ => None,
     }
 }
@@ -1830,6 +2776,43 @@ pub fn run_mobile() -> Result<(), GuiError> {
         guard.snapshot_state().root
     };
     let nav = Arc::new(Mutex::new(MobileNav::new(anchor)));
+    // System-back registration (293a2a2 backend half): the Java
+    // OnBackPressedDispatcher asks synchronously whether Rust
+    // consumed the press, so the handler runs `system_back`
+    // inline on the Android UI thread under the usual
+    // GuiApp → MobileNav lock order (never the enqueue-only
+    // UiCommand channel, which would have to guess the answer
+    // before the UI thread ran) and refreshes only on a consumed
+    // press. Both locks drop when the inner block ends, before
+    // `refresh` re-locks them itself. Registered here, after the
+    // nav exists and before `start_command_pump` moves `bridge`.
+    #[cfg(target_os = "android")]
+    {
+        let back_controller = Arc::clone(&controller);
+        let back_nav = Arc::clone(&nav);
+        let back_ui = ui.as_weak();
+        bridge.set_back_handler(Arc::new(move || {
+            note_user_interaction();
+            let consumed = {
+                let mut app = back_controller
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut nav = back_nav
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                system_back(&mut app, &mut nav)
+            };
+            if consumed {
+                if let Some(ui) = back_ui.upgrade() {
+                    let mut app = back_controller
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let _ = refresh(&ui, &mut app, &back_controller, &back_nav);
+                }
+            }
+            consumed
+        }));
+    }
     #[cfg(target_os = "android")]
     let _command_pump = start_command_pump(
         &ui,
@@ -1931,6 +2914,34 @@ pub(crate) fn refresh(
     {
         return Ok(());
     }
+    // Recycle Bin drill-in: the trail top is the `trash` sentinel,
+    // not a root to list — run a recorded staged mutation first
+    // (single flight; a queued one retries at its completion
+    // refresh), else spawn the worker listing
+    // (`maybe_spawn_trash_request`), never a directory listing.
+    {
+        let in_trash = {
+            let locked = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+            in_trash_view(&locked)
+        };
+        if in_trash {
+            let pending_op = {
+                let mut guard = lock_trash_cache();
+                if guard.op_in_flight {
+                    // A staged mutation is running: its completion
+                    // refresh drives whatever follows.
+                    return Ok(());
+                }
+                guard.pending_op.take()
+            };
+            if let Some(operation) = pending_op {
+                spawn_trash_mutation(operation, controller, &ui.as_weak(), nav);
+            } else {
+                maybe_spawn_trash_request(controller, &ui.as_weak(), nav);
+            }
+            return Ok(());
+        }
+    }
     // Apps/System drill-ins: the trail top is a Local sentinel, not
     // a root to list — its rows are the seeded catalogue snapshot,
     // rendered in `apply_cached_mobile`; spawning a listing for the
@@ -2027,6 +3038,44 @@ fn apply_cached_mobile(
         None
     };
     if let Some(sentinel) = local_sentinel {
+        if sentinel == LocalSentinel::Trash {
+            // Recycle Bin drill-in (slice 8 frontend half): rendered
+            // from `TRASH_CACHE`, never from the listing cache or
+            // the catalogue snapshot. Loading, unavailable, partial
+            // availability and empty stay distinct (see
+            // `trash_state_for`); the file-row model stays empty.
+            let (view, armed) = {
+                let guard = lock_trash_cache();
+                (trash_view_for(&guard), guard.armed.clone())
+            };
+            let visible = trash_visible_items(&view.listing.items, app.search());
+            let rows = rows_for_trash_items(&visible, &view.listing, armed.as_ref(), saved_selected);
+            app.clamp_selected(rows.len());
+            let snap = app.snapshot_state();
+            apply_mobile_snapshot(ui, &snap)?;
+            ui.set_mobile_tab(tab.index());
+            ui.set_entries_visible(false);
+            ui.set_library_mode(false);
+            ui.set_library_loading(false);
+            ui.set_library_error(false);
+            ui.set_trash_mode(true);
+            ui.set_trash_loading(view.loading);
+            ui.set_trash_unavailable(matches!(view.state, TrashViewState::Unavailable));
+            ui.set_trash_partial(matches!(
+                view.state,
+                TrashViewState::PartialStagedUnavailable
+                    | TrashViewState::PartialMediaUnavailable
+            ));
+            ui.set_trash_has_staged(trash_has_staged(&view.listing));
+            ui.set_trash_empty_armed(armed == Some(TrashArm::EmptyStaged));
+            ui.set_entries(ModelRc::new(VecModel::from(Vec::<RootRow>::new())));
+            ui.set_rows(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
+            let count = rows.len();
+            ui.set_trash_rows(ModelRc::new(VecModel::from(rows)));
+            ui.set_breadcrumb_text(SharedString::from(sentinel.label()));
+            ui.set_item_count(SharedString::from(format!("{count} items")));
+            return Ok(());
+        }
         let snap = app.snapshot_state();
         apply_mobile_snapshot(ui, &snap)?;
         ui.set_mobile_tab(tab.index());
@@ -2034,6 +3083,7 @@ fn apply_cached_mobile(
         ui.set_library_mode(false);
         ui.set_library_loading(false);
         ui.set_library_error(false);
+        ui.set_trash_mode(false);
         ui.set_rows(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
         let catalogue = current_catalogue();
         let entries = match sentinel {
@@ -2063,6 +3113,7 @@ fn apply_cached_mobile(
         ui.set_library_mode(true);
         ui.set_library_loading(view.loading);
         ui.set_library_error(view.error.is_some());
+        ui.set_trash_mode(false);
         ui.set_entries(ModelRc::new(VecModel::from(Vec::<RootRow>::new())));
         let count = rows.len();
         ui.set_rows(ModelRc::new(VecModel::from(rows)));
@@ -2110,6 +3161,7 @@ fn apply_cached_mobile(
     ui.set_library_mode(false);
     ui.set_library_loading(false);
     ui.set_library_error(false);
+    ui.set_trash_mode(false);
     if landing {
         // Entry-list landing: catalogue rows for the active tab,
         // search-filtered, with the tab's preserved selection. The
@@ -2253,8 +3305,8 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>, nav: Arc<Mu
 /// strip (`request-tab`): `mobile-tab:<local|library|network>`
 /// switches the top-level destination, `mobile-open:<key>` activates
 /// a landing entry row, and `mobile-back` is the tab-aware back
-/// (header button today; the Android system back press is a JNI
-/// dependency — see [`tab_back`]).
+/// (header button; the Android system back press reaches the same
+/// `tab_back` synchronously via `system_back` — see there).
 fn dispatch(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, command: &str) {
     note_user_interaction();
     // The search field rides `request-action`: its text is a query for
@@ -2291,6 +3343,37 @@ fn dispatch(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, 
         return;
     }
 
+    // Recycle Bin row actions (slice 8 frontend half): the Slint
+    // delegate fires these per-row buttons with a display index
+    // into the search-filtered trash view; the decision (arm /
+    // staged mutation / media consent launch) is pure over the
+    // cached listing — see `trash_action_decision`. The staged
+    // mutation it may record is spawned by `refresh` right after
+    // dispatch, never run here on the UI thread.
+    if let Some(index) = command.strip_prefix("mobile-trash-restore:") {
+        let index = index.parse::<usize>().unwrap_or(usize::MAX);
+        let mut guard = lock_trash_cache();
+        activate_trash_row(app, nav, &mut guard, TrashRowAction::Restore, index);
+        return;
+    }
+    if let Some(index) = command.strip_prefix("mobile-trash-discard:") {
+        let index = index.parse::<usize>().unwrap_or(usize::MAX);
+        let mut guard = lock_trash_cache();
+        activate_trash_row(app, nav, &mut guard, TrashRowAction::Discard, index);
+        return;
+    }
+    if let Some(index) = command.strip_prefix("mobile-trash-delete:") {
+        let index = index.parse::<usize>().unwrap_or(usize::MAX);
+        let mut guard = lock_trash_cache();
+        activate_trash_row(app, nav, &mut guard, TrashRowAction::Delete, index);
+        return;
+    }
+    if command == "mobile-trash-empty-staged" {
+        let mut guard = lock_trash_cache();
+        activate_trash_empty_staged(app, nav, &mut guard);
+        return;
+    }
+
     // ADR-0017 D5 (Android): ext actions ride the same `request-action`
     // channel as desktop and land on the shared `GuiApp` mirror. No
     // manager is wired here, so they mutate the mirror only (see
@@ -2312,8 +3395,8 @@ fn dispatch(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, 
         // Tab-aware back (03 §2.3): pop the active tab's trail, at a
         // Library/Network landing return to Local, at the Local
         // landing delegate to the shared machine (its
-        // "Nothing to go back to" status until the JNI host routes
-        // the system back press here — see `tab_back`).
+        // "Nothing to go back to" status there — the system back
+        // press answers unconsumed at that root, see `system_back`).
         "back" | "Back" | "mobile-back" => tab_back(app, nav),
         "forward" | "Forward" => app.handle_action(GuiAction::Forward),
         "parent" | "Parent" => app.handle_action(GuiAction::Up),
@@ -2383,12 +3466,23 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
         return;
     }
     // An Apps/System sentinel restores its list view, never a
-    // `set_root` of the sentinel (same rule as Library above).
+    // `set_root` of the sentinel (same rule as Library above); the
+    // Recycle Bin sentinel additionally restores its honest view
+    // status (loading/unavailable/partial/empty) from the cache.
     if let Some(sentinel) = top.as_deref().and_then(local_sentinel_for_trail) {
         if selected > 0 {
             app.handle_action(GuiAction::Select(selected));
         }
-        app.set_status(sentinel.label());
+        match sentinel {
+            LocalSentinel::Trash => {
+                let view = {
+                    let guard = lock_trash_cache();
+                    trash_view_for(&guard)
+                };
+                app.set_status(trash_status(&view));
+            }
+            _ => app.set_status(sentinel.label()),
+        }
         return;
     }
     match top {
@@ -2402,22 +3496,42 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
     }
 }
 
-/// Tab-aware back (03 §2.3 system-back semantics, minus the JNI
-/// half): pop the active tab's trail one level; emptying the trail
-/// lands on that tab's entry list; at a Library/Network landing,
-/// switch to Local (restoring its trail); at the Local landing,
-/// delegate to the shared machine.
+/// One Android system-back press, answered synchronously for the
+/// JNI dispatcher (see the registration in `run_mobile`): runs
+/// [`tab_back`] under the caller's `GuiApp` → `MobileNav` locks
+/// and reports whether the press was consumed. Consumed means:
+/// the active trail was non-empty (a drill-in popped one level,
+/// sentinel or directory), or the active tab was not Local (a
+/// Library/Network landing switched back to Local), or the shared
+/// machine's root actually changed while delegating at the Local
+/// landing. At the Local landing root with nowhere to go the
+/// press is honestly NOT consumed — Java then runs its default
+/// chain and the activity finishes, the correct system-back
+/// behaviour there. Unit-tested without JNI.
+fn system_back(app: &mut GuiApp, nav: &mut MobileNav) -> bool {
+    let trail_empty = nav.slot().trail.is_empty();
+    let at_local = nav.active == MobileTab::Local;
+    let root_before = app.snapshot_state().root;
+    tab_back(app, nav);
+    !trail_empty || !at_local || app.snapshot_state().root != root_before
+}
+
+/// Tab-aware back (03 §2.3 system-back semantics): pop the active
+/// tab's trail one level; emptying the trail lands on that tab's
+/// entry list; at a Library/Network landing, switch to Local
+/// (restoring its trail); at the Local landing, delegate to the
+/// shared machine.
 ///
-/// JNI DEPENDENCY (reported, not invented here): nothing in
-/// `gui/android` today routes the Android system back press into
-/// Rust — there is no `onBackPressed`/key-event seam in the Java
-/// shell or the bridge facade, so the platform back button still
-/// finishes the Activity instead of reaching this action. Wiring it
-/// needs a Java→Rust back-press entry on the existing facade (the
-/// `UiCommand` channel in `bridge.rs`, owned by the mobile-engineer
-/// slice): Java intercepts back, enqueues a `Back` command, and this
-/// function consumes it. The header Back button already exercises
-/// the same path end to end.
+/// System back reaches this function synchronously, not via the
+/// enqueue-only `UiCommand` channel — a queued design would have
+/// to guess "consumed" before the UI thread ran, lying at the
+/// Local landing root. Instead `run_mobile` registers a handler
+/// with `FacadeState::set_back_handler` (`bridge.rs`, 293a2a2)
+/// that runs [`system_back`] on the Android UI thread during JNI
+/// back dispatch (Java standalone `OnBackPressedDispatcher` →
+/// `nativeOnBackPressed` → `FacadeState::on_back_pressed`) and
+/// answers consumed/not-consumed from this function's effects.
+/// The header Back button dispatches the same `tab_back` here.
 fn tab_back(app: &mut GuiApp, nav: &mut MobileNav) {
     if nav.active == MobileTab::Library && !nav.slot().trail.is_empty() {
         // Library drill-in back: pop the collection sentinel (back
@@ -2557,11 +3671,11 @@ fn request_grant_for(entry: &RootEntry, catalogue: &MobileCatalogue) -> bool {
 /// FR-NAV-01) through the core router — never a display label joined
 /// onto the current root. Grant-needed rows explain themselves in
 /// the status line and stay on the landing (01 FR-NAV-06). System
-/// and Apps rows drill into their sentinel lists (slice 7), and a
-/// saved network location row opens its routed path or quotes
-/// core's denial reason. The Recycle Bin row stays an honest
-/// placeholder until the mobile trash slice. Library category rows
-/// drill into their collection (see the `mobile-library` arm).
+/// and Apps rows drill into their sentinel lists (slice 7), the
+/// Recycle Bin row drills into the `trash` sentinel view (slice 8),
+/// and a saved network location row opens its routed path or quotes
+/// core's denial reason. Library category rows drill into their
+/// collection (see the `mobile-library` arm).
 fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, key: &str) {
     // Synthesised rows first: they have no catalogue entry to route.
     match key {
@@ -2581,6 +3695,16 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
         }
         "mobile-apps" => {
             activate_local_sentinel(app, nav, LocalSentinel::Apps);
+            return;
+        }
+        "trash" => {
+            // The Recycle Bin row (catalogue key and synthesised
+            // fallback alike): drills into the trash sentinel view
+            // and marks the listing stale for the worker fetch —
+            // intercepted here because `route_for_entry` keeps
+            // Trash `Denied` (a catalogue section, not a directory).
+            let mut guard = lock_trash_cache();
+            activate_trash(app, nav, &mut guard);
             return;
         }
         _ if key.starts_with("mobile-app:") => {
@@ -2666,7 +3790,15 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
                 app.set_status(format!("{label}: {reason}"));
             } else {
                 match entry.id {
-                    RootId::Trash => app.set_status("Recycle Bin is not available yet"),
+                    // Defensive: the `trash` key intercepts above
+                    // before catalogue routing, so this arm is
+                    // unreachable through the landing rows; keep it
+                    // opening the same drill-in rather than a dead
+                    // placeholder if a future key reaches it.
+                    RootId::Trash => {
+                        let mut guard = lock_trash_cache();
+                        activate_trash(app, nav, &mut guard);
+                    }
                     RootId::Network => app.set_status("Network is not available yet"),
                     _ => app.set_status(format!("{label}: not available")),
                 }
@@ -3187,7 +4319,7 @@ mod tests {
         );
         assert_eq!(rows[7].label.as_str(), "Apps");
         assert_eq!(rows[7].detail_text.as_str(), "Installed applications");
-        assert_eq!(rows[8].detail_text.as_str(), "Not available yet");
+        assert_eq!(rows[8].detail_text.as_str(), "Deleted items");
     }
 
     #[test]
@@ -3316,24 +4448,22 @@ mod tests {
 
     #[test]
     fn placeholder_rows_report_status_without_navigating() {
+        // The Network singleton stays status-only in this slice; the
+        // Recycle Bin row drills into its view instead (covered by
+        // the trash tests below).
         let mut app = GuiApp::new().unwrap();
         let mut nav = test_nav();
         let cat = fixture_catalogue();
         let root_before = app.snapshot_state().root;
 
-        for (command, expected) in [
-            ("mobile-open:trash", "Recycle Bin is not available yet"),
-            ("mobile-open:network", "Network is not available yet"),
-        ] {
-            dispatch(&mut app, &mut nav, &cat, command);
-            assert_eq!(
-                app.snapshot_state().status,
-                expected,
-                "{command} must explain itself"
-            );
-            assert_eq!(app.snapshot_state().root, root_before, "{command}");
-            assert!(nav.at_landing(), "{command} must not navigate");
-        }
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:network");
+        assert_eq!(
+            app.snapshot_state().status,
+            "Network is not available yet",
+            "the network row must explain itself"
+        );
+        assert_eq!(app.snapshot_state().root, root_before);
+        assert!(nav.at_landing(), "the network row must not navigate");
     }
 
     #[test]
@@ -3449,6 +4579,63 @@ mod tests {
             "got '{}'",
             app.snapshot_state().status
         );
+    }
+
+    #[test]
+    fn system_back_reports_consumed_like_the_header_back_chain() {
+        // Local landing root: tab_back delegates to the shared
+        // machine (nothing to go back to) and the press is NOT
+        // consumed — Java's default chain finishes the activity.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        assert!(!system_back(&mut app, &mut nav));
+        assert!(nav.at_landing());
+        assert!(
+            app.snapshot_state()
+                .status
+                .contains("Nothing to go back to"),
+            "the delegation still ran: {}",
+            app.snapshot_state().status
+        );
+
+        // Drilled Local root: consumed, pops to the landing.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:volume:/mnt/sd-card");
+        nav.sync_external("/mnt/sd-card");
+        assert!(system_back(&mut app, &mut nav));
+        assert!(nav.at_landing(), "a drilled root pops to the landing");
+
+        // Library landing: consumed, switches back to Local.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        assert!(system_back(&mut app, &mut nav));
+        assert_eq!(nav.active, MobileTab::Local);
+
+        // Library drill-in: consumed, pops the collection sentinel
+        // and stays on the Library landing.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-library-images",
+        );
+        assert!(system_back(&mut app, &mut nav));
+        assert_eq!(nav.active, MobileTab::Library);
+        assert!(nav.at_landing(), "the collection sentinel popped");
+
+        // Recycle Bin sentinel: consumed, pops to the Local landing.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:trash");
+        assert!(system_back(&mut app, &mut nav));
+        assert_eq!(nav.active, MobileTab::Local);
+        assert!(nav.at_landing(), "the trash sentinel popped");
     }
 
     fn library_item(
@@ -4170,6 +5357,758 @@ mod tests {
         // The singleton keeps its existing status-only behaviour.
         dispatch(&mut app, &mut nav, &cat, "mobile-open:network");
         assert_eq!(app.snapshot_state().status, "Network is not available yet");
+    }
+
+    fn staged_trash_item(name: &str) -> MobileTrashItem {
+        MobileTrashItem::Staged {
+            stage_id: String::from("stage-1-alpha"),
+            name: String::from(name),
+            origin_uri: String::from(
+                "content://com.example.documents/document/primary%3APictures%2Fcat.jpg",
+            ),
+            deleted_at: Some(1_700_000_000),
+            size: Some(2048),
+        }
+    }
+
+    fn media_trash_item(name: &str) -> MobileTrashItem {
+        MobileTrashItem::Media {
+            uri: String::from("content://media/external/images/media/42"),
+            path: Some(String::from("/storage/emulated/0/DCIM/dog.jpg")),
+            name: String::from(name),
+            size: 4096,
+            modified: Some(1_700_100_000),
+        }
+    }
+
+    /// Direct-construction listing (order kept as given, unlike
+    /// `assemble`'s newest-first merge) for decision tests.
+    fn trash_listing_with(items: Vec<MobileTrashItem>) -> MobileTrashListing {
+        MobileTrashListing {
+            items,
+            staged_available: true,
+            media_available: true,
+        }
+    }
+
+    #[test]
+    fn trash_sentinel_drills_backs_out_and_survives_a_tab_round_trip() {
+        assert_eq!(LocalSentinel::Trash.trail_entry(), "trash");
+        assert_eq!(LocalSentinel::Trash.label(), "Recycle Bin");
+        assert_eq!(
+            local_sentinel_for_trail("trash"),
+            Some(LocalSentinel::Trash)
+        );
+        assert_eq!(local_sentinel_for_trail("trashbin"), None);
+
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        let root_before = app.snapshot_state().root;
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:trash");
+        assert_eq!(nav.active, MobileTab::Local);
+        assert_eq!(nav.local.trail, vec![String::from("trash")]);
+        assert!(!nav.at_landing(), "activation leaves the landing");
+        assert_eq!(app.snapshot_state().status, "Loading Recycle Bin");
+        assert_eq!(
+            app.snapshot_state().root,
+            root_before,
+            "activation must never set_root the trash sentinel"
+        );
+
+        // Root churn behind the drill-in must never push a
+        // filesystem path over the sentinel (the Library guard).
+        nav.sync_external("/storage/emulated/0/DCIM/cat.jpg");
+        assert_eq!(nav.local.trail, vec![String::from("trash")]);
+
+        // Back pops the sentinel to the Local landing (existing
+        // tab_back chain), resetting to the anchor.
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(nav.at_landing(), "back from the bin lands");
+        assert_eq!(app.snapshot_state().status, "Local");
+        assert_eq!(app.snapshot_state().root, "/app-files");
+        nav.sync_external("/app-files");
+        assert!(nav.at_landing(), "the anchor reset is not re-pushed");
+
+        // The drill-in (trail + honest loading status, no listing
+        // has landed in tests) survives a tab round-trip.
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:trash");
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        assert_eq!(nav.active, MobileTab::Local);
+        assert_eq!(nav.local.trail, vec![String::from("trash")]);
+        assert_eq!(app.snapshot_state().status, "Loading Recycle Bin");
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(nav.at_landing());
+
+        // The same row key fired outside the Local tab (unreachable
+        // in the UI) explains itself instead of pushing a sentinel
+        // onto another tab's trail.
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:trash");
+        assert_eq!(
+            app.snapshot_state().status,
+            "Recycle Bin is in the Local tab"
+        );
+        assert!(nav.library.trail.is_empty());
+    }
+
+    #[test]
+    fn trash_view_states_are_distinct_and_never_leak_uris() {
+        let mut cache = TrashCache::new();
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::Loading);
+        assert!(view.loading);
+        assert_eq!(trash_status(&view), "Loading Recycle Bin");
+        assert!(trash_needs_query(&cache), "no listing yet must fetch");
+
+        cache.record_listing(MobileTrashListing::assemble(Some(vec![]), Some(vec![])));
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::Empty);
+        assert_eq!(trash_status(&view), "Recycle Bin is empty");
+        assert!(!trash_needs_query(&cache));
+
+        // Neither source available: unavailable, never empty.
+        cache.record_listing(MobileTrashListing::unavailable());
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::Unavailable);
+        assert_eq!(trash_status(&view), "Recycle Bin is not available");
+
+        // Partial: staged unavailable, media items still list.
+        cache.record_listing(MobileTrashListing::assemble(
+            None,
+            Some(vec![media_trash_item("dog.jpg")]),
+        ));
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::PartialStagedUnavailable);
+        let status = trash_status(&view);
+        assert_eq!(status, "Recycle Bin: staged files could not be listed");
+        assert!(!status.contains("content://"), "{status}");
+        assert!(!status.contains("dog.jpg"), "{status}");
+
+        // Partial: media unavailable, staged items still list.
+        cache.record_listing(MobileTrashListing::assemble(
+            Some(vec![staged_trash_item("cat.jpg")]),
+            None,
+        ));
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::PartialMediaUnavailable);
+        assert_eq!(
+            trash_status(&view),
+            "Recycle Bin: media files could not be listed"
+        );
+
+        cache.record_listing(trash_listing_with(vec![
+            staged_trash_item("cat.jpg"),
+            media_trash_item("dog.jpg"),
+        ]));
+        let view = trash_view_for(&cache);
+        assert_eq!(view.state, TrashViewState::Ready);
+        assert_eq!(trash_status(&view), "Ready");
+
+        // A re-list in flight reads as loading, like the library
+        // retry (the cached page supersedes nothing yet).
+        cache.in_flight = Some(9);
+        let view = trash_view_for(&cache);
+        assert!(view.loading);
+        assert_eq!(trash_status(&view), "Loading Recycle Bin");
+        assert!(!trash_needs_query(&cache), "single flight");
+        cache.in_flight = None;
+        cache.stale = true;
+        assert!(trash_needs_query(&cache), "stale must re-list");
+    }
+
+    #[test]
+    fn trash_origin_detail_filter_and_row_projection() {
+        assert_eq!(
+            origin_document_name(
+                "content://com.android.providers.media.documents/document/primary%3APictures%2Fcat.jpg"
+            )
+            .as_deref(),
+            Some("cat.jpg")
+        );
+        assert_eq!(
+            origin_document_name("content://x/document/primary%3Acat.jpg").as_deref(),
+            Some("cat.jpg")
+        );
+        assert_eq!(
+            origin_document_name("content://x/tree/primary%3ADownload%2Fnotes.txt").as_deref(),
+            Some("notes.txt")
+        );
+        assert_eq!(
+            origin_document_name("content://x/document/name%20with%20spaces.txt").as_deref(),
+            Some("name with spaces.txt")
+        );
+        assert_eq!(origin_document_name(""), None);
+        assert_eq!(origin_document_name("content://x/document/%zz"), None);
+
+        // Staged subline: parsed origin name, else the kind label.
+        assert_eq!(
+            trash_item_detail(&staged_trash_item("cat.jpg")),
+            "cat.jpg"
+        );
+        let mut bare = staged_trash_item("mystery.bin");
+        if let MobileTrashItem::Staged { origin_uri, .. } = &mut bare {
+            origin_uri.clear();
+        }
+        assert_eq!(trash_item_detail(&bare), "Staged file");
+
+        // Media subline: DATA path, else the URI.
+        assert_eq!(
+            trash_item_detail(&media_trash_item("dog.jpg")),
+            "/storage/emulated/0/DCIM/dog.jpg"
+        );
+        let mut uri_only = media_trash_item("dog.jpg");
+        if let MobileTrashItem::Media { path, .. } = &mut uri_only {
+            *path = None;
+        }
+        assert_eq!(
+            trash_item_detail(&uri_only),
+            "content://media/external/images/media/42"
+        );
+
+        let listing = trash_listing_with(vec![
+            staged_trash_item("cat.jpg"),
+            media_trash_item("dog.jpg"),
+            bare,
+        ]);
+        let armed = TrashArm::DiscardStaged(String::from("stage-1-alpha"));
+        let rows = rows_for_trash_items(&listing.items, &listing, Some(&armed), 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name.as_str(), "cat.jpg");
+        assert_eq!(rows[0].detail.as_str(), "cat.jpg");
+        assert!(
+            rows[0].deleted.contains("2023-11-14"),
+            "deleted dates render when present: '{}'",
+            rows[0].deleted
+        );
+        assert_eq!(rows[0].size.as_str(), "2.0 KB");
+        assert!(rows[0].staged && rows[0].can_restore && rows[0].can_discard);
+        assert!(!rows[0].can_delete);
+        assert!(rows[0].discard_armed, "the armed row relabels");
+        assert!(rows[0].selected);
+        assert!(!rows[1].selected);
+        assert_eq!(rows[1].detail.as_str(), "/storage/emulated/0/DCIM/dog.jpg");
+        assert_eq!(rows[1].size.as_str(), "4.0 KB");
+        assert!(rows[1].can_restore && rows[1].can_delete && !rows[1].can_discard);
+        assert!(!rows[1].staged && !rows[1].delete_armed);
+        // Unknown date/size for the bare staged item render as the
+        // em dash, never a fabricated zero. (Its fixture carries a
+        // date/size, so clear them first via a fresh item.)
+        let mut unknown = staged_trash_item("unknown.bin");
+        if let MobileTrashItem::Staged {
+            deleted_at, size, ..
+        } = &mut unknown
+        {
+            *deleted_at = None;
+            *size = None;
+        }
+        let unknown_rows = rows_for_trash_items(&[unknown], &listing, None, 0);
+        assert_eq!(unknown_rows[0].deleted.as_str(), "—");
+        assert_eq!(unknown_rows[0].size.as_str(), "—");
+
+        // Search filters by name or subline, case-insensitively.
+        let by_name = trash_visible_items(&listing.items, "CAT");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].name(), "cat.jpg");
+        let by_subline = trash_visible_items(&listing.items, "dcim");
+        assert_eq!(by_subline.len(), 1);
+        assert_eq!(by_subline[0].name(), "dog.jpg");
+    }
+
+    #[test]
+    fn trash_action_decisions_by_kind_availability_and_arm() {
+        let staged = staged_trash_item("cat.jpg");
+        let media = media_trash_item("dog.jpg");
+        let listing = trash_listing_with(vec![staged.clone(), media.clone()]);
+        let items = listing.items.clone();
+        let discard_arm = TrashArm::DiscardStaged(String::from("stage-1-alpha"));
+        let delete_arm =
+            TrashArm::DeleteMedia(String::from("content://media/external/images/media/42"));
+
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Restore, 0),
+            TrashActionDecision::RunStaged(TrashMutation::RestoreStaged {
+                stage_id: String::from("stage-1-alpha"),
+                name: String::from("cat.jpg"),
+            })
+        );
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Discard, 0),
+            TrashActionDecision::Arm(discard_arm.clone())
+        );
+        assert_eq!(
+            trash_action_decision(
+                &items,
+                &listing,
+                Some(&discard_arm),
+                TrashRowAction::Discard,
+                0
+            ),
+            TrashActionDecision::RunStaged(TrashMutation::DiscardStaged {
+                stage_id: String::from("stage-1-alpha"),
+                name: String::from("cat.jpg"),
+            })
+        );
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Delete, 0),
+            TrashActionDecision::Unavailable,
+            "staged items have no media delete"
+        );
+
+        let uris = vec![String::from("content://media/external/images/media/42")];
+        assert!(crate::seams::consent_uris_csv(&uris).is_some());
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Restore, 1),
+            TrashActionDecision::LaunchConsent {
+                kind: crate::seams::CONSENT_RESTORE,
+                uris: uris.clone(),
+            }
+        );
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Discard, 1),
+            TrashActionDecision::Unavailable,
+            "media items are already trashed: no discard"
+        );
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Delete, 1),
+            TrashActionDecision::Arm(delete_arm.clone())
+        );
+        assert_eq!(
+            trash_action_decision(
+                &items,
+                &listing,
+                Some(&delete_arm),
+                TrashRowAction::Delete,
+                1
+            ),
+            TrashActionDecision::LaunchConsent {
+                kind: crate::seams::CONSENT_DELETE,
+                uris,
+            }
+        );
+
+        // An item from an unavailable source offers nothing.
+        let staged_down = MobileTrashListing {
+            items: items.clone(),
+            staged_available: false,
+            media_available: true,
+        };
+        assert_eq!(
+            trash_action_decision(
+                &staged_down.items.clone(),
+                &staged_down,
+                None,
+                TrashRowAction::Restore,
+                0
+            ),
+            TrashActionDecision::Unavailable
+        );
+        assert_eq!(
+            trash_action_decision(
+                &staged_down.items.clone(),
+                &staged_down,
+                None,
+                TrashRowAction::Restore,
+                1
+            ),
+            TrashActionDecision::LaunchConsent {
+                kind: crate::seams::CONSENT_RESTORE,
+                uris: vec![String::from("content://media/external/images/media/42")],
+            },
+            "the available source still acts"
+        );
+
+        // Consent-batch validation refuses non-content:// and
+        // comma-carrying URIs in the decision itself.
+        let mut bad_uri = media.clone();
+        if let MobileTrashItem::Media { uri, .. } = &mut bad_uri {
+            *uri = String::from("https://example.invalid/x");
+        }
+        let bad_listing = trash_listing_with(vec![bad_uri.clone()]);
+        assert_eq!(
+            trash_action_decision(
+                &bad_listing.items,
+                &bad_listing,
+                None,
+                TrashRowAction::Restore,
+                0
+            ),
+            TrashActionDecision::Unavailable
+        );
+        if let MobileTrashItem::Media { uri, .. } = &mut bad_uri {
+            *uri = String::from("content://media/a,b");
+        }
+        let bad_listing = trash_listing_with(vec![bad_uri]);
+        assert_eq!(
+            trash_action_decision(
+                &bad_listing.items,
+                &bad_listing,
+                None,
+                TrashRowAction::Delete,
+                0
+            ),
+            TrashActionDecision::Unavailable
+        );
+
+        // A malformed stage id can never act.
+        let mut bad_stage = staged.clone();
+        if let MobileTrashItem::Staged { stage_id, .. } = &mut bad_stage {
+            *stage_id = String::from("../evil");
+        }
+        let bad_listing = trash_listing_with(vec![bad_stage]);
+        assert_eq!(
+            trash_action_decision(
+                &bad_listing.items,
+                &bad_listing,
+                None,
+                TrashRowAction::Restore,
+                0
+            ),
+            TrashActionDecision::Unavailable
+        );
+
+        // Out-of-range display indices refuse cleanly.
+        assert_eq!(
+            trash_action_decision(&items, &listing, None, TrashRowAction::Restore, 9),
+            TrashActionDecision::Unavailable
+        );
+
+        // Header empty-staged: offered only with staged items from
+        // an available staged source; two-step like Discard.
+        assert_eq!(
+            trash_empty_staged_decision(&listing, None),
+            TrashActionDecision::Arm(TrashArm::EmptyStaged)
+        );
+        assert_eq!(
+            trash_empty_staged_decision(&listing, Some(&TrashArm::EmptyStaged)),
+            TrashActionDecision::RunStaged(TrashMutation::EmptyStaged)
+        );
+        let media_only = trash_listing_with(vec![media]);
+        assert_eq!(
+            trash_empty_staged_decision(&media_only, None),
+            TrashActionDecision::Unavailable
+        );
+        assert_eq!(
+            trash_empty_staged_decision(&staged_down, None),
+            TrashActionDecision::Unavailable
+        );
+    }
+
+    #[test]
+    fn trash_two_step_activation_arms_then_records_the_mutation() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        nav.local.trail.push(String::from("trash"));
+        let mut cache = TrashCache::new();
+        cache.listing = Some(trash_listing_with(vec![
+            staged_trash_item("cat.jpg"),
+            media_trash_item("dog.jpg"),
+        ]));
+
+        // First Discard tap arms only.
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Discard,
+            0,
+        );
+        assert_eq!(
+            cache.armed,
+            Some(TrashArm::DiscardStaged(String::from("stage-1-alpha")))
+        );
+        assert_eq!(cache.pending_op, None);
+        assert_eq!(app.snapshot_state().status, "Tap again to confirm");
+
+        // Second tap records the staged mutation for the worker
+        // `refresh` spawns (dispatch itself never blocks on it).
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Discard,
+            0,
+        );
+        assert_eq!(cache.armed, None);
+        assert_eq!(
+            cache.pending_op,
+            Some(TrashMutation::DiscardStaged {
+                stage_id: String::from("stage-1-alpha"),
+                name: String::from("cat.jpg"),
+            })
+        );
+        assert_eq!(app.snapshot_state().status, "Deleting cat.jpg…");
+        cache.pending_op = None; // the `refresh` spawn took it
+
+        // Arming a different destructive action disarms the first.
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Discard,
+            0,
+        );
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Delete,
+            1,
+        );
+        assert_eq!(
+            cache.armed,
+            Some(TrashArm::DeleteMedia(String::from(
+                "content://media/external/images/media/42"
+            )))
+        );
+
+        // Second Delete tap launches the consent dialog; on this
+        // host there is no facade, so the launch honestly fails
+        // and the arm clears either way.
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Delete,
+            1,
+        );
+        assert_eq!(cache.armed, None);
+        assert_eq!(cache.pending_op, None);
+        assert_eq!(
+            app.snapshot_state().status,
+            "Cannot start the system confirmation"
+        );
+
+        // Media Restore launches immediately (no arm: the system
+        // dialog is its confirmation) — same honest host failure.
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Restore,
+            1,
+        );
+        assert_eq!(
+            app.snapshot_state().status,
+            "Cannot start the system confirmation"
+        );
+
+        // Staged Restore records its mutation at once.
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Restore,
+            0,
+        );
+        assert_eq!(
+            cache.pending_op,
+            Some(TrashMutation::RestoreStaged {
+                stage_id: String::from("stage-1-alpha"),
+                name: String::from("cat.jpg"),
+            })
+        );
+        assert_eq!(app.snapshot_state().status, "Restoring cat.jpg…");
+        cache.pending_op = None;
+
+        // Header empty-staged is two-step too.
+        activate_trash_empty_staged(&mut app, &mut nav, &mut cache);
+        assert_eq!(cache.armed, Some(TrashArm::EmptyStaged));
+        assert_eq!(app.snapshot_state().status, "Tap again to confirm");
+        activate_trash_empty_staged(&mut app, &mut nav, &mut cache);
+        assert_eq!(cache.pending_op, Some(TrashMutation::EmptyStaged));
+        assert_eq!(app.snapshot_state().status, "Emptying staged files…");
+
+        // With no staged items the header action refuses.
+        cache.listing = Some(MobileTrashListing::assemble(
+            Some(vec![]),
+            Some(vec![media_trash_item("dog.jpg")]),
+        ));
+        cache.armed = None;
+        cache.pending_op = None;
+        activate_trash_empty_staged(&mut app, &mut nav, &mut cache);
+        assert_eq!(app.snapshot_state().status, "That item is not available");
+        assert_eq!(cache.pending_op, None);
+
+        // Outside the drill-in the row handler explains itself.
+        nav.active = MobileTab::Library;
+        activate_trash_row(
+            &mut app,
+            &mut nav,
+            &mut cache,
+            TrashRowAction::Restore,
+            0,
+        );
+        assert_eq!(app.snapshot_state().status, "That item is not available");
+    }
+
+    #[test]
+    fn trash_consent_outcomes_relist_only_on_trash_kind_success() {
+        for (kind, success, expected) in [
+            ("trash", true, true),
+            ("restore", true, true),
+            ("delete", true, true),
+            ("trash", false, false),
+            ("restore", false, false),
+            ("delete", false, false),
+            ("bogus", true, false),
+            ("", true, false),
+        ] {
+            assert_eq!(
+                trash_consent_relist_needed(kind, success),
+                expected,
+                "{kind}/{success}"
+            );
+        }
+
+        let mut cache = TrashCache::new();
+        cache.armed = Some(TrashArm::EmptyStaged);
+        note_trash_consent_in(&mut cache, "restore", true);
+        assert_eq!(cache.armed, None, "any trash-kind outcome disarms");
+        assert!(cache.stale, "a success marks the listing stale");
+
+        cache.armed = Some(TrashArm::DeleteMedia(String::from(
+            "content://media/external/images/media/42",
+        )));
+        cache.stale = false;
+        note_trash_consent_in(&mut cache, "delete", false);
+        assert_eq!(cache.armed, None);
+        assert!(!cache.stale, "a cancellation changes nothing");
+
+        cache.armed = Some(TrashArm::EmptyStaged);
+        note_trash_consent_in(&mut cache, "bogus", true);
+        assert_eq!(
+            cache.armed,
+            Some(TrashArm::EmptyStaged),
+            "unknown kinds touch nothing"
+        );
+        assert!(!cache.stale);
+    }
+
+    /// Fake staged-mutation operator for the seam, mirroring the
+    /// fake library provider: records each call by method and id
+    /// with no JNI/facade involvement.
+    struct FakeTrashOperator {
+        restore: bool,
+        discard: bool,
+        empty: bool,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl TrashOperator for FakeTrashOperator {
+        fn restore_staged(&self, stage_id: &str) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(format!("restore:{stage_id}"));
+            self.restore
+        }
+
+        fn discard_staged(&self, stage_id: &str) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(format!("discard:{stage_id}"));
+            self.discard
+        }
+
+        fn empty_staged(&self) -> bool {
+            self.calls.borrow_mut().push(String::from("empty"));
+            self.empty
+        }
+    }
+
+    #[test]
+    fn trash_fake_listing_and_mutation_operator_seams() {
+        let listing = trash_listing_with(vec![staged_trash_item("cat.jpg")]);
+        let fetched = run_trash_listing_with(|| listing.clone());
+        assert_eq!(fetched, listing);
+        assert_eq!(
+            run_trash_listing_with(run_trash_listing),
+            MobileTrashListing::unavailable(),
+            "the host seam honestly answers unavailable (no JNI here)"
+        );
+
+        let operator = FakeTrashOperator {
+            restore: true,
+            discard: false,
+            empty: true,
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let restore = TrashMutation::RestoreStaged {
+            stage_id: String::from("stage-1-alpha"),
+            name: String::from("cat.jpg"),
+        };
+        assert!(run_trash_mutation_with(&operator, &restore));
+        let discard = TrashMutation::DiscardStaged {
+            stage_id: String::from("stage-1-alpha"),
+            name: String::from("cat.jpg"),
+        };
+        assert!(!run_trash_mutation_with(&operator, &discard));
+        assert!(run_trash_mutation_with(
+            &operator,
+            &TrashMutation::EmptyStaged
+        ));
+        assert_eq!(
+            operator.calls.borrow().clone(),
+            vec![
+                String::from("restore:stage-1-alpha"),
+                String::from("discard:stage-1-alpha"),
+                String::from("empty"),
+            ]
+        );
+
+        // Honest completion sentences for both outcomes.
+        assert_eq!(trash_mutation_status(&restore, true), "Restored cat.jpg");
+        assert_eq!(
+            trash_mutation_status(&restore, false),
+            "cat.jpg could not be restored"
+        );
+        assert_eq!(
+            trash_mutation_status(&discard, true),
+            "Permanently deleted cat.jpg"
+        );
+        assert_eq!(
+            trash_mutation_status(&discard, false),
+            "cat.jpg could not be permanently deleted"
+        );
+        assert_eq!(
+            trash_mutation_status(&TrashMutation::EmptyStaged, true),
+            "Staged files emptied"
+        );
+        assert_eq!(
+            trash_mutation_status(&TrashMutation::EmptyStaged, false),
+            "Staged files could not be emptied"
+        );
+    }
+
+    #[test]
+    fn trash_dispatch_row_commands_route_and_guard() {
+        // The dispatch prefixes reach the row handler; with no
+        // listing landed (tests never spawn the worker) every row
+        // action refuses honestly instead of acting blind.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-trash-restore:0");
+        assert_eq!(app.snapshot_state().status, "That item is not available");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:trash");
+        for command in [
+            "mobile-trash-restore:0",
+            "mobile-trash-discard:0",
+            "mobile-trash-delete:0",
+            "mobile-trash-empty-staged",
+        ] {
+            dispatch(&mut app, &mut nav, &cat, command);
+            assert_eq!(
+                app.snapshot_state().status,
+                "That item is not available",
+                "{command} must refuse without a listing"
+            );
+            assert_eq!(nav.local.trail, vec![String::from("trash")]);
+        }
     }
 
     #[cfg(not(target_os = "android"))]

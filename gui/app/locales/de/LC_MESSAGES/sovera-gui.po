@@ -395,3 +395,15 @@ msgstr "Es werden die ersten {} Elemente angezeigt"
 
 msgid "Path"
 msgstr "Pfad"
+
+msgid "Recycle Bin is not available"
+msgstr "Papierkorb ist nicht verfügbar"
+
+msgid "Some deleted items could not be listed"
+msgstr "Einige gelöschte Elemente konnten nicht aufgelistet werden"
+
+msgid "Tap again to confirm"
+msgstr "Zum Bestätigen erneut tippen"
+
+msgid "Empty staged files"
+msgstr "Zwischengespeicherte Dateien leeren"

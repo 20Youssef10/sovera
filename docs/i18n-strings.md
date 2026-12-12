@@ -338,6 +338,44 @@ label values are unchanged.
     match.
   - Follow-up: host status sentences stay English-only until the M7
     Rust-face externalisation (ADR-0018 D1C).
+- **2026-12-12 — break-glass: Explorer mobile Recycle Bin slice (slice 8
+  frontend half) — 4 new msgids (catalogues 129 → 133), Rust-face counts
+  unchanged.**
+  - File(s): `gui/app/ui/app.slint` (MobileTrashRow/MobileTrashRowView,
+    MobileWindow trash drill-in branch + header/state properties),
+    `gui/android/src/mobile.rs` (trash activation/worker/decisions —
+    outside the counted `gui/app/src` tree, so check (c) is
+    unaffected), `gui/android/src/bridge.rs` (one-line consent-result
+    re-list hook into `mobile::note_trash_consent`),
+    `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Recycle Bin is not available`,
+    `Some deleted items could not be listed`, `Tap again to confirm`,
+    `Empty staged files` — en msgid == msgstr; de/fr/es/zh-CN authored
+    for all four. The Slint tree now carries 122 distinct `@tr` msgids
+    against 133 catalogue entries. Loading (`Loading Recycle Bin…`),
+    empty (`Recycle Bin is empty`), Restore/Discard/Delete buttons and
+    their qualified accessible labels reuse the slice-2 trash msgids.
+    Row sublines (origin document names, paths), partial-availability
+    source notes and the consent/mutation status sentences ("Waiting
+    for confirmation…", "Tap again to confirm" as a status, …) ride the
+    existing host-literal status/row projection in
+    `gui/android/src/mobile.rs`, counted separately per 03 §8.4 — that
+    tree is not counted by the freeze script.
+  - Justification: Explorer slice 8 frontend half replaces the mobile
+    Recycle Bin placeholder row with a real drill-in over the landed
+    unified trash listing — loading, both-sources-unavailable,
+    partial-availability and available-but-empty states must stay
+    distinct, the staged-only empty action needs its own honest label
+    (the existing `Empty trash` would claim the MediaStore items too),
+    and the two-step destructive confirmation needs its relabel copy;
+    no inventoried msgid expresses any of these. Counted with
+    `check_string_freeze.py`: checks (a)/(b) PASS at 122/133, (c)
+    unchanged (term 1212, tui 283, gui 665).
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); the Android system-back
+    JNI entry is the parallel slice (the header Back button exercises
+    the same `tab_back` chain today).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -481,6 +519,10 @@ label values are unchanged.
 | 127 | `{} is empty` | LibraryView empty state text | LibraryView |
 | 128 | `Showing first {} items` | LibraryView truncated-page note | LibraryView |
 | 129 | `Path` | LibraryView path column header | LibraryView |
+| 130 | `Recycle Bin is not available` | mobile trash both-sources-unavailable state text (added 2026-12-12 break-glass, Explorer mobile Recycle Bin slice) | MobileWindow trash branch |
+| 131 | `Some deleted items could not be listed` | mobile trash partial-availability note text | MobileWindow trash branch |
+| 132 | `Tap again to confirm` | mobile trash two-step destructive button armed label (row discard/delete + header empty-staged) | MobileTrashRowView, MobileWindow trash header |
+| 133 | `Empty staged files` | mobile trash header button text/label (staged-only empty; MediaStore items untouched) | MobileWindow trash header |
 
 ## Excluded (not msgids, with reasons)
 

@@ -395,3 +395,15 @@ msgstr "Showing first {} items"
 
 msgid "Path"
 msgstr "Path"
+
+msgid "Recycle Bin is not available"
+msgstr "Recycle Bin is not available"
+
+msgid "Some deleted items could not be listed"
+msgstr "Some deleted items could not be listed"
+
+msgid "Tap again to confirm"
+msgstr "Tap again to confirm"
+
+msgid "Empty staged files"
+msgstr "Empty staged files"
