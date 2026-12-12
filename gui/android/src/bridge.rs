@@ -170,12 +170,12 @@ pub(crate) struct FacadeState {
     /// by `mobile::run_mobile` right after it installs the facade handle
     /// and builds its `MobileNav` (the `FACADE` precedent in `mobile.rs`).
     ///
-    /// FRONTEND HOOK POINT: that registration — one
-    /// `bridge.set_back_handler(...)` call in `run_mobile`, capturing the
-    /// controller, nav and UI weak handle and adapting `tab_back` to
-    /// return "consumed" — is the only remaining wiring for system back;
-    /// until it lands, every press honestly answers `false` here and the
-    /// activity finishes, exactly as before this slice. A fresh
+    /// That registration has landed (the `system_back` seam in
+    /// `mobile::run_mobile`): the handler is registered there and answers
+    /// every press. `false` now means only "no handler registered"
+    /// (host build / pre-registration window) or a panicking handler
+    /// (caught in `run_back_handler`); Java then runs the default chain
+    /// and the activity finishes, exactly as before this slice. A fresh
     /// `FacadeState` is built per `bridge::install`, so a handler captured
     /// against a destroyed Activity's nav/UI can never survive recreation.
     back_handler: Mutex<Option<BackHandler>>,
@@ -864,9 +864,9 @@ impl FacadeState {
     /// Answers one synchronous system-back query: `true` only when a
     /// handler is registered *and* it consumed the press.
     ///
-    /// No handler (frontend registration not yet landed, or a host build)
-    /// is honestly `false` — Java then runs the default chain and the
-    /// activity finishes. There is deliberately no `UiCommand` variant for
+    /// No handler (host build / pre-registration window) is honestly
+    /// `false` — Java then runs the default chain and the activity
+    /// finishes. There is deliberately no `UiCommand` variant for
     /// this: an enqueue-only design would have to guess the answer before
     /// the UI thread ran, lying at the Local landing root. The handler
     /// `Arc` is cloned out from under the lock so the callback itself runs
