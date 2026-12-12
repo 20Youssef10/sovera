@@ -29,10 +29,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
 /// they are the only discriminator carried back through the Activity Result
@@ -167,6 +167,16 @@ pub trait JniFacade: Send + Sync + 'static {
     /// Library media permissions); implementations update their cached
     /// per-collection grant map on the UI thread, never here.
     fn on_permissions_result(&self, _permissions: &[String], _grant_results: &[i32]) {}
+
+    /// Java delivered a MediaStore consent-dialog outcome.
+    ///
+    /// `kind` is one of `"trash"`, `"restore"`, `"delete"` (the
+    /// `MediaBridge` consent launchers); `success` is `true` only when the
+    /// dialog returned `RESULT_OK`, at which point the requested operation
+    /// has completely finished (official `MediaStore.createTrashRequest`
+    /// reference). Delivered by `MediaBridge.nativeOnConsentResult`;
+    /// implementations update status/caches on the UI thread, never here.
+    fn on_consent_result(&self, _kind: &str, _success: bool) {}
 
     /// A SAF root was picked and its grant persisted. The facade calls
     /// `VfsPath::try_saf`, `SafBackend::register_root` and `persist_grant`
@@ -426,6 +436,10 @@ pub enum JniEvent {
         permissions: Vec<String>,
         grant_results: Vec<i32>,
     },
+    ConsentResult {
+        kind: String,
+        success: bool,
+    },
     A11yAction(A11yAction),
     A11yInjected(bool),
     SafRoot(SafRoot),
@@ -490,6 +504,16 @@ impl JniFacade for FakeJni {
             .push(JniEvent::PermissionsResult {
                 permissions: permissions.to_vec(),
                 grant_results: grant_results.to_vec(),
+            });
+    }
+
+    fn on_consent_result(&self, kind: &str, success: bool) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::ConsentResult {
+                kind: kind.to_owned(),
+                success,
             });
     }
 
@@ -650,6 +674,32 @@ mod tests {
         );
         assert_eq!(PERMISSION_GRANTED, 0);
         assert_eq!(PERMISSION_DENIED, -1);
+    }
+
+    #[test]
+    fn consent_result_is_recorded_with_kind_and_success() {
+        let fake = FakeJni::new();
+        fake.on_consent_result("trash", true);
+        fake.on_consent_result("restore", false);
+        fake.on_consent_result("delete", true);
+
+        assert_eq!(
+            fake.events(),
+            vec![
+                JniEvent::ConsentResult {
+                    kind: "trash".to_owned(),
+                    success: true,
+                },
+                JniEvent::ConsentResult {
+                    kind: "restore".to_owned(),
+                    success: false,
+                },
+                JniEvent::ConsentResult {
+                    kind: "delete".to_owned(),
+                    success: true,
+                },
+            ]
+        );
     }
 
     #[test]

@@ -69,7 +69,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
 use sovera_core::library::{
-    DEFAULT_LIBRARY_PAGE_LIMIT, LibraryCollection, LibraryItem, LibraryPage, LibraryProvider,
+    LibraryCollection, LibraryItem, LibraryPage, LibraryProvider, DEFAULT_LIBRARY_PAGE_LIMIT,
 };
 use sovera_vfs::VfsError;
 
@@ -269,6 +269,11 @@ struct RawItem {
     name: String,
     size: i64,
     modified: Option<i64>,
+    /// Set only on `MediaBridge.queryTrashed` pages (`"trashed":true`);
+    /// ordinary library pages parse it as `false`. Recorded here so the
+    /// Recycle Bin consumer (next slice) can rely on it instead of
+    /// re-deriving it from the collection name.
+    trashed: bool,
 }
 
 /// Depth cap for skipping unknown wire keys (payloads come from our own
@@ -386,6 +391,7 @@ impl<'a> MediaParser<'a> {
         let mut name = String::new();
         let mut size: i64 = 0;
         let mut modified: Option<i64> = None;
+        let mut trashed = false;
         self.skip_whitespace();
         if self.expect(b'}').is_none() {
             loop {
@@ -402,6 +408,17 @@ impl<'a> MediaParser<'a> {
                     "name" => name = self.parse_string_or_null()?.unwrap_or_default(),
                     "size" => size = self.parse_number_or_null()?.unwrap_or(0),
                     "modified" => modified = self.parse_number_or_null()?,
+                    // The Recycle Bin page marker. Any non-`true` value
+                    // (the key is ours and always emits a boolean) reads
+                    // as not trashed after skipping the value.
+                    "trashed" => {
+                        trashed = self.consume_literal(b"true").is_some();
+                        if !trashed {
+                            // Rewind attempt failed above consumed nothing
+                            // on mismatch, so skip whatever value follows.
+                            self.skip_value(0)?;
+                        }
+                    }
                     _ => self.skip_value(0)?,
                 }
                 self.skip_whitespace();
@@ -418,6 +435,7 @@ impl<'a> MediaParser<'a> {
             name,
             size,
             modified,
+            trashed,
         })
     }
 
@@ -702,6 +720,21 @@ mod tests {
         assert_eq!(page.items[0].name, "a\"b\nA.jpg");
         assert_eq!(page.items[0].size, Some(5));
         assert_eq!(page.items[0].modified, Some(7));
+    }
+
+    #[test]
+    fn trashed_marker_is_recorded_and_unknown_keys_still_tolerated() {
+        // The Recycle Bin page shape: the usual fields plus
+        // `"trashed":true`. The pre-existing parser skipped unknown keys
+        // via `skip_value`; the marker is now recorded on the raw item.
+        let payload = r#"[{"uri":"content://m/1","path":"/a/b.jpg","name":"b.jpg","size":5,"modified":7,"trashed":true},{"uri":"content://m/2","path":null,"name":"c.jpg","size":1,"modified":2}]"#;
+        let items = parse_media_array(payload).expect("trashed page parses");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].trashed);
+        assert!(!items[1].trashed, "ordinary rows default to not trashed");
+        // And the mapped library page is unaffected by the extra field.
+        let page = page(payload, LibraryCollection::Images, 512);
+        assert_eq!(page.items.len(), 2);
     }
 
     #[test]

@@ -23,9 +23,9 @@ use sovera_core::{RootEntry, discover_roots, merge_android_volumes};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
-    configure_a11y, default_root_path, jni_entry_points, media_permissions_json,
-    register_android_saf, request_media_permissions, request_open_tree, request_tree_grant,
-    set_facade, volumes_json,
+    configure_a11y, default_root_path, installed_apps_json, jni_entry_points,
+    media_permissions_json, register_android_saf, request_media_permissions, request_open_tree,
+    request_tree_grant, set_facade, system_entries_json, volumes_json,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -62,6 +62,11 @@ pub(crate) enum UiCommand {
         permissions: Vec<String>,
         grant_results: Vec<i32>,
     },
+    /// MediaStore consent-dialog outcome (`kind` is `trash`/`restore`/
+    /// `delete`, `success` is `RESULT_OK` only); status surface only in
+    /// this slice — consumer wiring (cache invalidation, recycle-bin
+    /// presentation) lands with the frontend slice.
+    ConsentResult { kind: String, success: bool },
     /// Navigate to an already-validated path.
     Open(String),
     /// Host-side status text to apply on the UI thread via
@@ -133,6 +138,13 @@ pub(crate) struct FacadeState {
     /// by SOVERA (grants change in system settings; the Java probe is the
     /// start-up truth — see `seams::MediaPermissions`).
     media_permissions: Mutex<seams::MediaPermissions>,
+    /// Installed-apps snapshot, fetched lazily on first `installed_apps()`
+    /// call and cached for the session (packages change rarely; a stale
+    /// list is refreshed by restarting the app — no TTL in this slice).
+    installed_apps: Mutex<Option<Vec<seams::InstalledApp>>>,
+    /// System catalogue snapshot, fetched lazily on first
+    /// `system_entries()` call and cached for the session.
+    system_entries: Mutex<Option<Vec<seams::SystemEntry>>>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -158,6 +170,8 @@ impl FacadeState {
             default_root: Mutex::new(None),
             catalogue_roots: Mutex::new(Vec::new()),
             media_permissions: Mutex::new(seams::MediaPermissions::none()),
+            installed_apps: Mutex::new(None),
+            system_entries: Mutex::new(None),
             tx,
         }
     }
@@ -335,6 +349,65 @@ impl FacadeState {
             self.note_auto_pick_requested();
         }
         launched
+    }
+
+    /// The installed-apps snapshot, fetched over JNI on first call and
+    /// cached for the session (see the `installed_apps` field).
+    ///
+    /// A JNI failure or a malformed payload caches the honest empty list
+    /// rather than re-probing Java on every call; the parse itself is the
+    /// host-tested `seams::parse_installed_apps_json`.
+    pub fn installed_apps(&self) -> Vec<seams::InstalledApp> {
+        {
+            let guard = self
+                .installed_apps
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let payload = installed_apps_json();
+        let parsed = match seams::parse_installed_apps_json(&payload) {
+            Some(apps) => apps,
+            None => {
+                eprintln!("sovera-gui-android: installed-apps snapshot malformed; treating as empty");
+                Vec::new()
+            }
+        };
+        *self
+            .installed_apps
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(parsed.clone());
+        parsed
+    }
+
+    /// The System catalogue snapshot, fetched over JNI on first call and
+    /// cached for the session (see the `system_entries` field). Same
+    /// failure discipline as [`FacadeState::installed_apps`].
+    pub fn system_entries(&self) -> Vec<seams::SystemEntry> {
+        {
+            let guard = self
+                .system_entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let payload = system_entries_json();
+        let parsed = match seams::parse_system_entries_json(&payload) {
+            Some(entries) => entries,
+            None => {
+                eprintln!("sovera-gui-android: system catalogue malformed; treating as empty");
+                Vec::new()
+            }
+        };
+        *self
+            .system_entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(parsed.clone());
+        parsed
     }
 
     fn roots(&self) -> BTreeSet<String> {
@@ -847,6 +920,12 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 app.set_status("Media access denied: library shows SOVERA's own files only");
             }
         }
+        UiCommand::ConsentResult { kind, success } => {
+            // Status surface only (this slice): the honest outcome line.
+            // Consumer wiring (recycle-bin cache invalidation, provider
+            // list refresh) is the next slice's work.
+            app.set_status(seams::consent_status(&kind, success));
+        }
         UiCommand::StatusHint(text) => app.set_status(text),
         UiCommand::SafPermissions {
             retained,
@@ -1032,6 +1111,16 @@ impl JniFacade for SoveraJniFacade {
         self.0.enqueue(UiCommand::PermissionsResult {
             permissions: permissions.to_vec(),
             grant_results: grant_results.to_vec(),
+        });
+    }
+
+    fn on_consent_result(&self, kind: &str, success: bool) {
+        // Pure-data enqueue only (SAF-5): the status text is computed on
+        // the UI thread in `apply_command`. The kind token is one of the
+        // fixed Java-side strings; no URI or path ever travels here.
+        self.0.enqueue(UiCommand::ConsentResult {
+            kind: kind.to_owned(),
+            success,
         });
     }
 

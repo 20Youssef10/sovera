@@ -475,6 +475,436 @@ impl MediaPermissions {
     }
 }
 
+/// One installed application as reported by
+/// `SoveraBridge.installedAppsJson()` (the Explorer Apps tab backend half).
+///
+/// `data_rel` is the <em>relative</em> path `Android/data/<package>`; the
+/// consumer prepends the primary volume path, so no absolute path travels
+/// over JNI. `label` already fell back to the package name on the Java side
+/// when no human label was available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct InstalledApp {
+    /// Application package name (stable identity of the row).
+    pub package: String,
+    /// Human-readable label, or the package name when none was available.
+    pub label: String,
+    /// Relative app-data path: `Android/data/<package>`.
+    pub data_rel: String,
+}
+
+/// Availability state of one System catalogue row, probed on the Java side
+/// (`exists` + `canRead`); see `SoveraBridge.systemEntriesJson()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub enum SystemEntryState {
+    /// The directory exists and was readable at probe time.
+    Ready,
+    /// The directory exists but is not readable by this app.
+    Denied,
+    /// The directory does not exist on this device.
+    Missing,
+}
+
+/// One curated System catalogue entry as reported by
+/// `SoveraBridge.systemEntriesJson()` (read-only; never a grantable root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct SystemEntry {
+    /// Display label (for example `"Internal data"`).
+    pub label: String,
+    /// Absolute directory path (for example `"/data"`).
+    pub path: String,
+    /// Probed availability state.
+    pub state: SystemEntryState,
+}
+
+/// Parses the `SoveraBridge.installedAppsJson()` payload
+/// `[{"package":String,"label":String,"data_rel":String}, ...]`.
+///
+/// All-or-nothing like the MediaStore payload parser in `library.rs`:
+/// `"[]"`/empty yields `Some(vec![])`, any malformation (missing required
+/// key, bad escape, trailing garbage) yields `None` so the caller keeps
+/// its previous cache instead of guessing rows. Unknown keys are skipped.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn parse_installed_apps_json(payload: &str) -> Option<Vec<InstalledApp>> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Some(Vec::new());
+    }
+    let mut parser = FlatParser::new(trimmed);
+    parser.skip_whitespace();
+    parser.expect(b'[')?;
+    parser.skip_whitespace();
+    let mut apps = Vec::new();
+    if parser.expect(b']').is_none() {
+        loop {
+            apps.push(parser.parse_installed_app()?);
+            parser.skip_whitespace();
+            if parser.expect(b',').is_some() {
+                continue;
+            }
+            parser.expect(b']')?;
+            break;
+        }
+    }
+    parser.skip_whitespace();
+    parser.at_end().then_some(apps)
+}
+
+/// Parses the `SoveraBridge.systemEntriesJson()` payload
+/// `[{"label":String,"path":String,"state":String}, ...]`.
+///
+/// Same all-or-nothing discipline as [`parse_installed_apps_json`]; an
+/// unrecognised state token is malformed (`None`), never guessed at.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn parse_system_entries_json(payload: &str) -> Option<Vec<SystemEntry>> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Some(Vec::new());
+    }
+    let mut parser = FlatParser::new(trimmed);
+    parser.skip_whitespace();
+    parser.expect(b'[')?;
+    parser.skip_whitespace();
+    let mut entries = Vec::new();
+    if parser.expect(b']').is_none() {
+        loop {
+            entries.push(parser.parse_system_entry()?);
+            parser.skip_whitespace();
+            if parser.expect(b',').is_some() {
+                continue;
+            }
+            parser.expect(b']')?;
+            break;
+        }
+    }
+    parser.skip_whitespace();
+    parser.at_end().then_some(entries)
+}
+
+impl SystemEntryState {
+    /// Maps the Java wire token (`ready`/`denied`/`missing`) to the typed
+    /// state; anything else is rejected rather than guessed.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn from_wire(token: &str) -> Option<Self> {
+        match token {
+            "ready" => Some(Self::Ready),
+            "denied" => Some(Self::Denied),
+            "missing" => Some(Self::Missing),
+            _ => None,
+        }
+    }
+}
+
+/// MediaStore consent kind: trash a batch (`createTrashRequest(..., true)`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const CONSENT_TRASH: &str = "trash";
+/// MediaStore consent kind: restore a batch (`createTrashRequest(..., false)`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const CONSENT_RESTORE: &str = "restore";
+/// MediaStore consent kind: permanently delete a batch
+/// (`createDeleteRequest`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const CONSENT_DELETE: &str = "delete";
+
+/// Honest status text for one MediaStore consent outcome.
+///
+/// `success` is only ever `true` when the system dialog returned
+/// `RESULT_OK`, at which point the requested operation has completely
+/// finished (official `MediaStore.createTrashRequest` reference); every
+/// other outcome (cancelled, refused, not launched) reads as such and
+/// never claims the items changed. Unknown kinds get a generic line.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn consent_status(kind: &str, success: bool) -> &'static str {
+    match (kind, success) {
+        (CONSENT_TRASH, true) => "Moved to trash",
+        (CONSENT_TRASH, false) => "Trash request was cancelled or refused",
+        (CONSENT_RESTORE, true) => "Restored from trash",
+        (CONSENT_RESTORE, false) => "Restore request was cancelled or refused",
+        (CONSENT_DELETE, true) => "Permanently deleted",
+        (CONSENT_DELETE, false) => "Delete request was cancelled or refused",
+        (_, true) => "System consent dialog finished",
+        (_, false) => "System consent request was cancelled or refused",
+    }
+}
+
+/// Minimal strict JSON cursor for the fixed Apps/System payload shapes,
+/// mirroring the MediaStore parser in `library.rs`: standard escapes
+/// including `\uXXXX` surrogate pairs, raw control characters are
+/// malformed, unknown keys are skipped with a depth cap.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct FlatParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl<'a> FlatParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> Option<()> {
+        let rest = self.bytes.get(self.pos..)?;
+        if rest.starts_with(literal) {
+            self.pos += literal.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_installed_app(&mut self) -> Option<InstalledApp> {
+        self.skip_whitespace();
+        self.expect(b'{')?;
+        let (mut package, mut label, mut data_rel) = (None, None, None);
+        self.skip_whitespace();
+        if self.expect(b'}').is_none() {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                match key.as_str() {
+                    "package" => package = Some(self.parse_string()?),
+                    "label" => label = Some(self.parse_string_or_null()?.unwrap_or_default()),
+                    "data_rel" => data_rel = Some(self.parse_string_or_null()?.unwrap_or_default()),
+                    _ => self.skip_value(0)?,
+                }
+                self.skip_whitespace();
+                if self.expect(b',').is_some() {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Some(InstalledApp {
+            package: package?,
+            label: label?,
+            data_rel: data_rel?,
+        })
+    }
+
+    fn parse_system_entry(&mut self) -> Option<SystemEntry> {
+        self.skip_whitespace();
+        self.expect(b'{')?;
+        let (mut label, mut path, mut state) = (None, None, None);
+        self.skip_whitespace();
+        if self.expect(b'}').is_none() {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                match key.as_str() {
+                    "label" => label = Some(self.parse_string()?),
+                    "path" => path = Some(self.parse_string()?),
+                    "state" => state = Some(self.parse_string()?),
+                    _ => self.skip_value(0)?,
+                }
+                self.skip_whitespace();
+                if self.expect(b',').is_some() {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Some(SystemEntry {
+            label: label?,
+            path: path?,
+            state: SystemEntryState::from_wire(&state?)?,
+        })
+    }
+
+    /// Parses a JSON string or `null`. Outer `None` = malformed; inner
+    /// `None` = explicit JSON `null`.
+    fn parse_string_or_null(&mut self) -> Option<Option<String>> {
+        self.skip_whitespace();
+        if self.peek() == Some(b'"') {
+            self.parse_string().map(Some)
+        } else {
+            self.consume_literal(b"null")?;
+            Some(None)
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut decoded: Vec<u8> = Vec::new();
+        loop {
+            let byte = self.peek()?;
+            self.pos += 1;
+            match byte {
+                b'"' => return String::from_utf8(decoded).ok(),
+                b'\\' => {
+                    let escape = self.peek()?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => decoded.push(b'"'),
+                        b'\\' => decoded.push(b'\\'),
+                        b'/' => decoded.push(b'/'),
+                        b'b' => decoded.push(0x08),
+                        b'f' => decoded.push(0x0C),
+                        b'n' => decoded.push(b'\n'),
+                        b'r' => decoded.push(b'\r'),
+                        b't' => decoded.push(b'\t'),
+                        b'u' => {
+                            let character = self.parse_unicode_escape()?;
+                            let mut buffer = [0u8; 4];
+                            decoded
+                                .extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => decoded.push(byte),
+            }
+        }
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        let first = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&first) {
+            self.expect(b'\\')?;
+            self.expect(b'u')?;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&second) {
+                return None;
+            }
+            let code_point = 0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(code_point)
+        } else if (0xDC00..=0xDFFF).contains(&first) {
+            None
+        } else {
+            char::from_u32(first)
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let byte = self.peek()?;
+            self.pos += 1;
+            value = value * 16 + (byte as char).to_digit(16)?;
+        }
+        Some(value)
+    }
+
+    /// Skips any JSON value (for unknown keys), depth-capped.
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        const MAX_SKIP_DEPTH: usize = 16;
+        if depth > MAX_SKIP_DEPTH {
+            return None;
+        }
+        self.skip_whitespace();
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b'}').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_whitespace();
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b'}')?;
+                    return Some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b']')?;
+                    return Some(());
+                }
+            }
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            _ => self.skip_number(),
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        saw_digit.then_some(())
+    }
+}
+
 /// Extracts `"key":true|false` from a flat JSON object string by scanning
 /// for the quoted key (the emitter is ours and fixed-shape; this parser
 /// only needs to tolerate key order and whitespace, and fails closed).
@@ -1074,6 +1504,73 @@ mod tests {
             None
         );
         assert_eq!(MediaPermissions::parse_has_permissions_json(""), None);
+    }
+
+    #[test]
+    fn installed_apps_json_parses_and_fails_closed() {
+        let parsed = parse_installed_apps_json(
+            r#"[{"package":"com.example.app","label":"Example \"App\"","data_rel":"Android/data/com.example.app","extra":[1,true]}]"#,
+        )
+        .expect("emitter shape");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].package, "com.example.app");
+        assert_eq!(parsed[0].label, "Example \"App\"");
+        assert_eq!(parsed[0].data_rel, "Android/data/com.example.app");
+
+        assert_eq!(parse_installed_apps_json("[]"), Some(Vec::new()));
+        assert_eq!(parse_installed_apps_json(""), Some(Vec::new()));
+        // Missing a required key, truncated, or garbage: never guessed.
+        assert_eq!(
+            parse_installed_apps_json(r#"[{"package":"com.x","label":"X"}]"#),
+            None
+        );
+        assert_eq!(parse_installed_apps_json("[{\"package\":"), None);
+        assert_eq!(parse_installed_apps_json("not json"), None);
+        assert_eq!(parse_installed_apps_json("{}"), None);
+    }
+
+    #[test]
+    fn system_entries_json_parses_states_and_fails_closed() {
+        let parsed = parse_system_entries_json(
+            r#"[{"label":"Root","path":"/","state":"ready"},{"label":"Internal data","path":"/data","state":"denied"},{"label":"Temporary","path":"/tmp","state":"missing"}]"#,
+        )
+        .expect("emitter shape");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].state, SystemEntryState::Ready);
+        assert_eq!(parsed[1].state, SystemEntryState::Denied);
+        assert_eq!(parsed[2].state, SystemEntryState::Missing);
+        assert_eq!(parsed[1].path, "/data");
+
+        assert_eq!(SystemEntryState::from_wire("bogus"), None);
+        assert_eq!(
+            parse_system_entries_json(
+                r#"[{"label":"X","path":"/x","state":"bogus"}]"#
+            ),
+            None,
+            "an unknown state token must not be guessed at"
+        );
+        assert_eq!(parse_system_entries_json("[]"), Some(Vec::new()));
+        assert_eq!(parse_system_entries_json("[{"), None);
+    }
+
+    #[test]
+    fn consent_status_never_claims_a_change_without_success() {
+        assert_eq!(consent_status(CONSENT_TRASH, true), "Moved to trash");
+        assert_eq!(
+            consent_status(CONSENT_TRASH, false),
+            "Trash request was cancelled or refused"
+        );
+        assert_eq!(consent_status(CONSENT_RESTORE, true), "Restored from trash");
+        assert_eq!(
+            consent_status(CONSENT_RESTORE, false),
+            "Restore request was cancelled or refused"
+        );
+        assert_eq!(consent_status(CONSENT_DELETE, true), "Permanently deleted");
+        assert_eq!(
+            consent_status(CONSENT_DELETE, false),
+            "Delete request was cancelled or refused"
+        );
+        assert!(!consent_status("bogus", false).contains("Moved"));
     }
 
     #[test]

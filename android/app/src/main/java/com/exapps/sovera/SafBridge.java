@@ -33,11 +33,19 @@ import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.LifecycleRegistry;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Storage Access Framework bridge (ADR-0016 D4, SAF-1..SAF-8).
@@ -1056,6 +1064,817 @@ public final class SafBridge {
             // partial target document behind at the requested name.
             deletePartialCopy(target);
             throw failure(ERR_IO, "copy stream failed");
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // SAF staging recycle bin (Explorer Android slices 7+8, 04 §5 Bin 2)
+    //
+    // A `.sovera-trash` directory inside our own app-specific files dir
+    // (writable with no permission on any supported API), holding one
+    // payload file (`<stageId>.bin`) plus one JSON sidecar
+    // (`<stageId>.meta`) per staged document. The sidecar carries
+    // {originUri, originParentUri, name, deletedAtSec, size, mimeType}:
+    // the task shape plus the origin parent and mime, which restore
+    // needs (SAF has no move — restore creates a fresh document under
+    // the recorded parent with the recorded name/mime, verifies its
+    // size, and only then deletes the staged payload). Staging is a
+    // pure copy: it never deletes the origin document. `SafBackend`
+    // deletes the origin only after a staged copy reports success, so
+    // a failed stage always leaves the original intact.
+    //
+    // Every method below returns ""/false/"[]" on failure and never
+    // throws across JNI; logs carry only an exception class name or a
+    // fixed phrase (never a URI, name or path — SAF-3).
+    // -----------------------------------------------------------------
+
+    private static final String STAGING_DIR_NAME = ".sovera-trash";
+
+    /** The staging directory, or {@code null} when neither app-specific base is writable. */
+    private static File stagingDir() {
+        Activity host = activity;
+        if (host == null) {
+            return null;
+        }
+        File[] bases = {host.getExternalFilesDir(null), host.getFilesDir()};
+        for (File base : bases) {
+            if (base == null) {
+                continue;
+            }
+            File dir = new File(base, STAGING_DIR_NAME);
+            if (dir.isDirectory()) {
+                return dir;
+            }
+            if (dir.mkdirs() && dir.isDirectory()) {
+                return dir;
+            }
+        }
+        return null;
+    }
+
+    /** Stage ids are ours (`stage-<millis>-<uuid>`); anything else is rejected before touching disk. */
+    private static boolean validStageId(String stageId) {
+        if (stageId == null || stageId.isEmpty() || stageId.length() > 128) {
+            return false;
+        }
+        if (stageId.contains("..") || stageId.contains("/") || stageId.contains("\\")) {
+            return false;
+        }
+        for (int i = 0; i < stageId.length(); i++) {
+            char c = stageId.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Copies one document's bytes into staging and writes its sidecar
+     * (only after the copy verifies against the provider-reported size,
+     * when one is known). The origin document is left untouched.
+     *
+     * @return the new stage id, or {@code ""} on any failure (partial
+     *         payloads are removed; directories are refused — staging
+     *         is file-only in this slice, so a directory trash degrades
+     *         at the Rust layer instead of half-staging a tree)
+     */
+    public static String stageForTrash(String docUriString) {
+        File payload = null;
+        File metaFile = null;
+        try {
+            File dir = stagingDir();
+            if (dir == null) {
+                Log.w("SoveraSaf", "stageForTrash: staging directory unavailable");
+                return "";
+            }
+            Uri uri = parse(docUriString);
+            requirePermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ContentResolver resolver = activity.getContentResolver();
+
+            String name = null;
+            String mime = null;
+            long knownSize = -1;
+            try (Cursor cursor = resolver.query(uri,
+                    new String[]{COL_DISPLAY_NAME, COL_MIME_TYPE, COL_SIZE}, null, null, null)) {
+                if (cursor != null && cursor.moveToNext()) {
+                    int nameCol = column(cursor, COL_DISPLAY_NAME);
+                    int mimeCol = column(cursor, COL_MIME_TYPE);
+                    int sizeCol = column(cursor, COL_SIZE);
+                    if (nameCol >= 0 && !cursor.isNull(nameCol)) {
+                        name = safeText(cursor.getString(nameCol));
+                    }
+                    if (mimeCol >= 0 && !cursor.isNull(mimeCol)) {
+                        mime = cursor.getString(mimeCol);
+                    }
+                    if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                        knownSize = cursor.getLong(sizeCol);
+                    }
+                }
+            }
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                return "";
+            }
+            if (name == null || name.isEmpty()) {
+                String docId = DocumentsContract.isTreeUri(uri)
+                        ? DocumentsContract.getTreeDocumentId(uri)
+                        : DocumentsContract.getDocumentId(uri);
+                int slash = docId == null ? -1 : docId.lastIndexOf('/');
+                name = safeText(slash >= 0 ? docId.substring(slash + 1) : docId);
+            }
+            // A display name is not a path: keep separators out of the
+            // recorded name so restore can never address a subdirectory.
+            name = name.replace('/', '_').replace('\\', '_');
+            if (name.isEmpty()) {
+                return "";
+            }
+
+            String stageId = null;
+            for (int attempt = 0; attempt < 8 && stageId == null; attempt++) {
+                String candidate = "stage-" + System.currentTimeMillis()
+                        + "-" + UUID.randomUUID().toString();
+                File candidatePayload = new File(dir, candidate + ".bin");
+                File candidateMeta = new File(dir, candidate + ".meta");
+                if (!candidatePayload.exists() && !candidateMeta.exists()) {
+                    stageId = candidate;
+                    payload = candidatePayload;
+                    metaFile = candidateMeta;
+                }
+            }
+            if (stageId == null) {
+                return "";
+            }
+
+            long copied;
+            try (InputStream input = resolver.openInputStream(uri);
+                 OutputStream output = new FileOutputStream(payload)) {
+                if (input == null) {
+                    deleteQuietly(payload);
+                    return "";
+                }
+                copied = streamCopy(input, output);
+                output.flush();
+            } catch (IOException copyFailure) {
+                deleteQuietly(payload);
+                Log.w("SoveraSaf", "stageForTrash: copy failed ("
+                        + copyFailure.getClass().getSimpleName() + ")");
+                return "";
+            }
+            if (knownSize >= 0 && copied != knownSize) {
+                deleteQuietly(payload);
+                Log.w("SoveraSaf", "stageForTrash: staged size mismatch; discarding copy");
+                return "";
+            }
+            Uri parent = parentUriOf(uri);
+            if (parent == null) {
+                deleteQuietly(payload);
+                return "";
+            }
+
+            StringBuilder metaJson = new StringBuilder();
+            metaJson.append('{');
+            appendStagedJsonKey(metaJson, "originUri");
+            appendStagedJsonValue(metaJson, uri.toString());
+            metaJson.append(',');
+            appendStagedJsonKey(metaJson, "originParentUri");
+            appendStagedJsonValue(metaJson, parent.toString());
+            metaJson.append(',');
+            appendStagedJsonKey(metaJson, "name");
+            appendStagedJsonValue(metaJson, name);
+            metaJson.append(',');
+            appendStagedJsonKey(metaJson, "deletedAtSec");
+            metaJson.append(System.currentTimeMillis() / 1000L);
+            metaJson.append(',');
+            appendStagedJsonKey(metaJson, "size");
+            metaJson.append(copied);
+            metaJson.append(',');
+            appendStagedJsonKey(metaJson, "mimeType");
+            appendStagedJsonValue(metaJson, mime == null || mime.isEmpty() ? "*/*" : mime);
+            metaJson.append('}');
+            if (!writeTextFile(metaFile, metaJson.toString())) {
+                deleteQuietly(payload);
+                return "";
+            }
+            return stageId;
+        } catch (Exception failure) {
+            deleteQuietly(payload);
+            deleteQuietly(metaFile);
+            Log.w("SoveraSaf", "stageForTrash failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return "";
+        }
+    }
+
+    /**
+     * Lists staged entries as JSON
+     * {@code [{"stageId","name","originUri","deletedAt","size"}, ...]}
+     * sorted by stage id. Corrupt sidecars are skipped (logged
+     * data-free); a missing staging dir is an honest {@code "[]"}.
+     */
+    public static String listStaging() {
+        try {
+            File dir = stagingDir();
+            if (dir == null) {
+                return "[]";
+            }
+            File[] metas = dir.listFiles((d, n) -> n.endsWith(".meta"));
+            if (metas == null || metas.length == 0) {
+                return "[]";
+            }
+            Arrays.sort(metas, Comparator.comparing(File::getName));
+            StringBuilder out = new StringBuilder();
+            out.append('[');
+            boolean first = true;
+            for (File metaFile : metas) {
+                Map<String, String> meta;
+                try {
+                    meta = parseMeta(readTextFile(metaFile));
+                } catch (IOException unreadable) {
+                    continue;
+                }
+                if (meta == null || meta.get("name") == null || meta.get("originUri") == null) {
+                    continue;
+                }
+                String fileName = metaFile.getName();
+                String stageId = fileName.substring(0, fileName.length() - ".meta".length());
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                out.append('{');
+                appendStagedJsonKey(out, "stageId");
+                appendStagedJsonValue(out, stageId);
+                out.append(',');
+                appendStagedJsonKey(out, "name");
+                appendStagedJsonValue(out, meta.get("name"));
+                out.append(',');
+                appendStagedJsonKey(out, "originUri");
+                appendStagedJsonValue(out, meta.get("originUri"));
+                out.append(',');
+                appendStagedJsonKey(out, "deletedAt");
+                out.append(parseMetaLong(meta.get("deletedAtSec"), 0L));
+                out.append(',');
+                appendStagedJsonKey(out, "size");
+                out.append(parseMetaLong(meta.get("size"), 0L));
+                out.append('}');
+            }
+            out.append(']');
+            return out.toString();
+        } catch (Exception failure) {
+            Log.w("SoveraSaf", "listStaging failed ("
+                    + failure.getClass().getSimpleName() + "); returning empty list");
+            return "[]";
+        }
+    }
+
+    /**
+     * Restores one staged entry: creates a fresh document under the
+     * recorded origin parent with the recorded name and MIME type
+     * (SAF has no move — this is {@link DocumentsContract#createDocument}
+     * plus a stream copy, the same semantics as {@link #copy}), verifies
+     * the landed size against the sidecar, and only then deletes the
+     * staged payload and sidecar.
+     *
+     * <p>On a name collision in the origin parent this returns
+     * {@code false} and keeps the staged entry untouched (typed failure
+     * at the Rust layer; the caller decides whether to retry after the
+     * collision clears). Any other failure likewise keeps staging.
+     */
+    public static boolean restoreStaging(String stageId) {
+        try {
+            if (!validStageId(stageId)) {
+                return false;
+            }
+            File dir = stagingDir();
+            if (dir == null) {
+                return false;
+            }
+            File payload = new File(dir, stageId + ".bin");
+            File metaFile = new File(dir, stageId + ".meta");
+            if (!payload.isFile() || !metaFile.isFile()) {
+                return false;
+            }
+            Map<String, String> meta = parseMeta(readTextFile(metaFile));
+            if (meta == null) {
+                return false;
+            }
+            String parentString = meta.get("originParentUri");
+            String name = meta.get("name");
+            String mime = meta.get("mimeType");
+            long expectedSize = parseMetaLong(meta.get("size"), -1L);
+            if (parentString == null || name == null || name.isEmpty()) {
+                return false;
+            }
+            if (mime == null || mime.isEmpty()) {
+                mime = "*/*";
+            }
+            Uri parent = parse(parentString);
+            requirePermission(parent, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if (nameExists(parent, name)) {
+                Log.w("SoveraSaf", "restoreStaging: name collision; staged entry kept");
+                return false;
+            }
+            ContentResolver resolver = activity.getContentResolver();
+            Uri parentDoc = DocumentsContract.isTreeUri(parent)
+                    ? DocumentsContract.buildDocumentUriUsingTree(
+                            parent, DocumentsContract.getTreeDocumentId(parent))
+                    : parent;
+            Uri created = null;
+            try {
+                // createDocument: parent must be a directory document
+                // (DocumentsContract reference); returns null on refusal.
+                created = DocumentsContract.createDocument(resolver, parentDoc, mime, name);
+                if (created == null) {
+                    return false;
+                }
+                try (InputStream input = new FileInputStream(payload);
+                     OutputStream output = resolver.openOutputStream(created)) {
+                    if (output == null) {
+                        deletePartialCopy(created);
+                        return false;
+                    }
+                    streamCopy(input, output);
+                    output.flush();
+                }
+            } catch (IOException | RuntimeException restoreFailure) {
+                deletePartialCopy(created);
+                Log.w("SoveraSaf", "restoreStaging: copy back failed ("
+                        + restoreFailure.getClass().getSimpleName()
+                        + "); staged entry kept");
+                return false;
+            }
+            if (expectedSize >= 0) {
+                long landed = sizeOf(created);
+                if (landed >= 0 && landed != expectedSize) {
+                    deletePartialCopy(created);
+                    Log.w("SoveraSaf", "restoreStaging: landed size mismatch; staged entry kept");
+                    return false;
+                }
+            }
+            if (!payload.delete() || !metaFile.delete()) {
+                Log.w("SoveraSaf", "restoreStaging: restored but staging cleanup failed");
+                return false;
+            }
+            return true;
+        } catch (Exception failure) {
+            Log.w("SoveraSaf", "restoreStaging failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return false;
+        }
+    }
+
+    /**
+     * Permanently deletes one staged payload + sidecar. Idempotent: an
+     * already-absent entry reports {@code true} (the purge goal state),
+     * so a retry after a partial cleanup still succeeds.
+     */
+    public static boolean discardStaging(String stageId) {
+        try {
+            if (!validStageId(stageId)) {
+                return false;
+            }
+            File dir = stagingDir();
+            if (dir == null) {
+                return false;
+            }
+            boolean ok = true;
+            File payload = new File(dir, stageId + ".bin");
+            File metaFile = new File(dir, stageId + ".meta");
+            if (payload.exists()) {
+                ok = payload.delete() && ok;
+            }
+            if (metaFile.exists()) {
+                ok = metaFile.delete() && ok;
+            }
+            return ok;
+        } catch (RuntimeException failure) {
+            Log.w("SoveraSaf", "discardStaging failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return false;
+        }
+    }
+
+    /** Purges every staged entry. {@code true} when nothing remains staged. */
+    public static boolean emptyStaging() {
+        try {
+            File dir = stagingDir();
+            if (dir == null) {
+                return true;
+            }
+            File[] metas = dir.listFiles((d, n) -> n.endsWith(".meta"));
+            if (metas == null || metas.length == 0) {
+                return true;
+            }
+            Arrays.sort(metas, Comparator.comparing(File::getName));
+            boolean all = true;
+            for (File metaFile : metas) {
+                String fileName = metaFile.getName();
+                String stageId = fileName.substring(0, fileName.length() - ".meta".length());
+                if (!discardStaging(stageId)) {
+                    all = false;
+                }
+            }
+            return all;
+        } catch (RuntimeException failure) {
+            Log.w("SoveraSaf", "emptyStaging failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return false;
+        }
+    }
+
+    /**
+     * The parent document URI of {@code uri}: the document id minus its
+     * last {@code /} segment, rebuilt as a document URI (or a
+     * using-tree document URI for tree inputs). {@code null} when the
+     * document has no parent segment to restore into.
+     */
+    private static Uri parentUriOf(Uri uri) {
+        try {
+            boolean tree = DocumentsContract.isTreeUri(uri);
+            String docId = tree
+                    ? DocumentsContract.getTreeDocumentId(uri)
+                    : DocumentsContract.getDocumentId(uri);
+            if (docId == null) {
+                return null;
+            }
+            int slash = docId.lastIndexOf('/');
+            if (slash <= 0) {
+                return null;
+            }
+            String parentId = docId.substring(0, slash);
+            if (parentId.isEmpty()) {
+                return null;
+            }
+            return tree
+                    ? DocumentsContract.buildDocumentUriUsingTree(uri, parentId)
+                    : DocumentsContract.buildDocumentUri(uri.getAuthority(), parentId);
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    /** Whether {@code parent} already lists a child named {@code name} (any duplicate counts). */
+    private static boolean nameExists(Uri parent, String name) {
+        try {
+            String parentId = DocumentsContract.isTreeUri(parent)
+                    ? DocumentsContract.getTreeDocumentId(parent)
+                    : DocumentsContract.getDocumentId(parent);
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, parentId);
+            try (Cursor cursor = activity.getContentResolver()
+                    .query(children, new String[]{COL_DISPLAY_NAME}, null, null, null)) {
+                if (cursor == null) {
+                    return true;
+                }
+                int nameCol = column(cursor, COL_DISPLAY_NAME);
+                if (nameCol < 0) {
+                    return true;
+                }
+                while (cursor.moveToNext()) {
+                    if (name.equals(cursor.getString(nameCol))) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        } catch (RuntimeException failure) {
+            // Unknown collision state is a collision: never overwrite.
+            return true;
+        }
+    }
+
+    /** Provider-reported size of one document, or -1 when unknown/unreadable. */
+    private static long sizeOf(Uri uri) {
+        try (Cursor cursor = activity.getContentResolver()
+                .query(uri, new String[]{COL_SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToNext()) {
+                int sizeCol = column(cursor, COL_SIZE);
+                if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                    return cursor.getLong(sizeCol);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Unknown size: the caller treats -1 as "not verifiable".
+        }
+        return -1;
+    }
+
+    private static long streamCopy(InputStream input, OutputStream output) throws IOException {
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            output.write(buffer, 0, read);
+            total += read;
+        }
+        return total;
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file != null) {
+            try {
+                file.delete();
+            } catch (RuntimeException ignored) {
+                // Best-effort cleanup of a partial stage.
+            }
+        }
+    }
+
+    private static String readTextFile(File file) throws IOException {
+        try (InputStream input = new FileInputStream(file)) {
+            java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = input.read(chunk)) != -1) {
+                buffer.write(chunk, 0, read);
+            }
+            return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static boolean writeTextFile(File file, String text) {
+        try (OutputStream output = new FileOutputStream(file)) {
+            output.write(text.getBytes(StandardCharsets.UTF_8));
+            output.flush();
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            Log.w("SoveraSaf", "staging sidecar write failed ("
+                    + failure.getClass().getSimpleName() + ")");
+            return false;
+        }
+    }
+
+    private static void appendStagedJsonKey(StringBuilder out, String key) {
+        appendStagedJsonValue(out, key);
+        out.append(':');
+    }
+
+    /** JSON string emission (same escaping discipline as MediaBridge/SoveraBridge). */
+    private static void appendStagedJsonValue(StringBuilder out, String value) {
+        if (value == null) {
+            out.append("null");
+            return;
+        }
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"':
+                    out.append("\\\"");
+                    break;
+                case '\\':
+                    out.append("\\\\");
+                    break;
+                case '\b':
+                    out.append("\\b");
+                    break;
+                case '\f':
+                    out.append("\\f");
+                    break;
+                case '\n':
+                    out.append("\\n");
+                    break;
+                case '\r':
+                    out.append("\\r");
+                    break;
+                case '\t':
+                    out.append("\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        out.append(String.format(java.util.Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                    break;
+            }
+        }
+        out.append('"');
+    }
+
+    private static long parseMetaLong(String raw, long fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException notANumber) {
+            return fallback;
+        }
+    }
+
+    /**
+     * Parses one staging sidecar object into a key → raw-value map
+     * (strings decoded, numbers as text). Sequential top-level parsing
+     * only — no regular-expression scanning, so a value that happens to
+     * contain a quoted key name can never be mistaken for a real key.
+     * {@code null} on any malformation.
+     */
+    private static Map<String, String> parseMeta(String json) {
+        if (json == null) {
+            return null;
+        }
+        MetaCursor cursor = new MetaCursor(json);
+        Map<String, String> values = new HashMap<>();
+        cursor.skipWhitespace();
+        if (!cursor.expect('{')) {
+            return null;
+        }
+        cursor.skipWhitespace();
+        if (cursor.expect('}')) {
+            cursor.skipWhitespace();
+            return cursor.atEnd() ? values : null;
+        }
+        while (true) {
+            cursor.skipWhitespace();
+            String key = cursor.parseString();
+            if (key == null) {
+                return null;
+            }
+            cursor.skipWhitespace();
+            if (!cursor.expect(':')) {
+                return null;
+            }
+            cursor.skipWhitespace();
+            String value;
+            if (cursor.peekIs('"')) {
+                value = cursor.parseString();
+            } else {
+                value = cursor.parseBareValue();
+            }
+            if (value == null) {
+                return null;
+            }
+            values.put(key, value);
+            cursor.skipWhitespace();
+            if (cursor.expect(',')) {
+                continue;
+            }
+            if (!cursor.expect('}')) {
+                return null;
+            }
+            break;
+        }
+        cursor.skipWhitespace();
+        return cursor.atEnd() ? values : null;
+    }
+
+    /** Minimal cursor for {@link #parseMeta(String)} (our own fixed-shape emitter). */
+    private static final class MetaCursor {
+        private final String text;
+        private int pos;
+
+        MetaCursor(String text) {
+            this.text = text;
+        }
+
+        boolean atEnd() {
+            return pos >= text.length();
+        }
+
+        boolean peekIs(char expected) {
+            return pos < text.length() && text.charAt(pos) == expected;
+        }
+
+        void skipWhitespace() {
+            while (pos < text.length()) {
+                char c = text.charAt(pos);
+                if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        boolean expect(char expected) {
+            if (peekIs(expected)) {
+                pos++;
+                return true;
+            }
+            return false;
+        }
+
+        /** Reads a bare token (number/true/false/null) up to the next delimiter. */
+        String parseBareValue() {
+            int start = pos;
+            while (pos < text.length()) {
+                char c = text.charAt(pos);
+                if (c == ',' || c == '}' || c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+                    break;
+                }
+                pos++;
+            }
+            if (pos == start) {
+                return null;
+            }
+            String token = text.substring(start, pos);
+            // Our sidecars hold only strings and integers; anything else
+            // is malformed for this shape (null reads back as empty).
+            if ("null".equals(token)) {
+                return "";
+            }
+            for (int i = 0; i < token.length(); i++) {
+                char c = token.charAt(i);
+                boolean ok = (c >= '0' && c <= '9') || (i == 0 && c == '-');
+                if (!ok) {
+                    return null;
+                }
+            }
+            return token;
+        }
+
+        String parseString() {
+            if (!expect('"')) {
+                return null;
+            }
+            StringBuilder decoded = new StringBuilder();
+            while (pos < text.length()) {
+                char c = text.charAt(pos++);
+                if (c == '"') {
+                    return decoded.toString();
+                }
+                if (c < 0x20) {
+                    return null;
+                }
+                if (c != '\\') {
+                    decoded.append(c);
+                    continue;
+                }
+                if (pos >= text.length()) {
+                    return null;
+                }
+                char escape = text.charAt(pos++);
+                switch (escape) {
+                    case '"':
+                        decoded.append('"');
+                        break;
+                    case '\\':
+                        decoded.append('\\');
+                        break;
+                    case '/':
+                        decoded.append('/');
+                        break;
+                    case 'b':
+                        decoded.append('\b');
+                        break;
+                    case 'f':
+                        decoded.append('\f');
+                        break;
+                    case 'n':
+                        decoded.append('\n');
+                        break;
+                    case 'r':
+                        decoded.append('\r');
+                        break;
+                    case 't':
+                        decoded.append('\t');
+                        break;
+                    case 'u': {
+                        Integer first = parseHex4Value();
+                        if (first == null) {
+                            return null;
+                        }
+                        int code = first;
+                        if (code >= 0xD800 && code <= 0xDBFF
+                                && pos + 1 < text.length()
+                                && text.charAt(pos) == '\\' && text.charAt(pos + 1) == 'u') {
+                            int saved = pos;
+                            pos += 2;
+                            Integer second = parseHex4Value();
+                            if (second != null && second >= 0xDC00 && second <= 0xDFFF) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (second - 0xDC00);
+                            } else {
+                                pos = saved;
+                            }
+                        }
+                        if (code > 0x10FFFF) {
+                            return null;
+                        }
+                        decoded.appendCodePoint(code);
+                        break;
+                    }
+                    default:
+                        return null;
+                }
+            }
+            return null;
+        }
+
+        private Integer parseHex4Value() {
+            if (pos + 4 > text.length()) {
+                return null;
+            }
+            int value = 0;
+            for (int i = 0; i < 4; i++) {
+                int digit = Character.digit(text.charAt(pos++), 16);
+                if (digit < 0) {
+                    return null;
+                }
+                value = value * 16 + digit;
+            }
+            return value;
         }
     }
 

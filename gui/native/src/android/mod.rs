@@ -31,28 +31,29 @@ mod jni;
 mod contract;
 
 pub use contract::{
-    A11yAction, A11yHost, AutoPickGuard, CountingA11yHost, DOCUMENT_FLAG_DIR,
-    DOCUMENT_FLAG_DIR_SUPPORTS_CREATE, DOCUMENT_FLAG_SUPPORTS_COPY, DOCUMENT_FLAG_SUPPORTS_DELETE,
-    DOCUMENT_FLAG_SUPPORTS_RENAME, DOCUMENT_FLAG_SUPPORTS_WRITE, DOCUMENT_FLAG_VIRTUAL_DOCUMENT,
-    FakeA11yHost, FakeJni, JniBridgeError, JniEvent, JniFacade, PERMISSION_DENIED,
-    PERMISSION_GRANTED, SAF_ERR_IO, SAF_ERR_NOT_FOUND, SAF_ERR_PERMISSION_DENIED,
-    SAF_ERR_UNSUPPORTED, SAF_GRANT_READ, SAF_GRANT_WRITE, SAF_KIND_DIR, SAF_KIND_FILE,
-    SAF_KIND_VIRTUAL, SAF_REQ_CREATE_DOCUMENT, SAF_REQ_OPEN_DOCUMENT, SAF_REQ_OPEN_TREE,
-    SafRequestKind, SafRoot, facade, select_default_root, set_facade, should_auto_pick,
+    facade, select_default_root, set_facade, should_auto_pick, A11yAction, A11yHost, AutoPickGuard,
+    CountingA11yHost, FakeA11yHost, FakeJni, JniBridgeError, JniEvent, JniFacade, SafRequestKind,
+    SafRoot, DOCUMENT_FLAG_DIR, DOCUMENT_FLAG_DIR_SUPPORTS_CREATE, DOCUMENT_FLAG_SUPPORTS_COPY,
+    DOCUMENT_FLAG_SUPPORTS_DELETE, DOCUMENT_FLAG_SUPPORTS_RENAME, DOCUMENT_FLAG_SUPPORTS_WRITE,
+    DOCUMENT_FLAG_VIRTUAL_DOCUMENT, PERMISSION_DENIED, PERMISSION_GRANTED, SAF_ERR_IO,
+    SAF_ERR_NOT_FOUND, SAF_ERR_PERMISSION_DENIED, SAF_ERR_UNSUPPORTED, SAF_GRANT_READ,
+    SAF_GRANT_WRITE, SAF_KIND_DIR, SAF_KIND_FILE, SAF_KIND_VIRTUAL, SAF_REQ_CREATE_DOCUMENT,
+    SAF_REQ_OPEN_DOCUMENT, SAF_REQ_OPEN_TREE,
 };
 
 #[cfg(target_os = "android")]
 pub use a11y::{
-    AndroidA11yHost, IntentSink, TreeSource, a11y_host, configure_a11y, release_a11y_host,
+    a11y_host, configure_a11y, release_a11y_host, AndroidA11yHost, IntentSink, TreeSource,
 };
 #[cfg(target_os = "android")]
 pub use jni::{
-    AndroidSafBridge, AndroidSafMount, JavaActivitySupplier, JavaBridgeAttacher, JniBridgeAttacher,
-    JniJavaActivitySupplier, attach_java_bridge, default_root_path, detach_java_vm,
-    dispose_java_bridge, install_java_vm, media_permissions_json, media_query,
-    reconcile_saf_permissions, register_android_saf, request_media_permissions, request_open_tree,
-    request_tree_grant, saf_bridge, set_java_activity, set_java_activity_from_ptr,
-    set_java_vm_from_ptr, volumes_json,
+    attach_java_bridge, default_root_path, detach_java_vm, dispose_java_bridge, install_java_vm,
+    installed_apps_json, media_delete_request, media_permissions_json, media_query,
+    media_query_trashed, media_trash_request, reconcile_saf_permissions, register_android_saf,
+    request_media_permissions, request_open_tree, request_tree_grant, saf_bridge,
+    set_java_activity, set_java_activity_from_ptr, set_java_vm_from_ptr, system_entries_json,
+    volumes_json, AndroidSafBridge, AndroidSafMount, JavaActivitySupplier, JavaBridgeAttacher,
+    JniBridgeAttacher, JniJavaActivitySupplier,
 };
 
 /// Pointers to every Java-called JNI entry point.
@@ -61,7 +62,7 @@ pub use jni::{
 /// retains the `#[unsafe(no_mangle)]` exports in the cdylib instead of
 /// garbage-collecting them as unreferenced dependency code.
 #[cfg(target_os = "android")]
-pub fn jni_entry_points() -> [*const (); 8] {
+pub fn jni_entry_points() -> [*const (); 9] {
     [
         jni::Java_com_exapps_sovera_SoveraBridge_nativeAttach as *const (),
         jni::Java_com_exapps_sovera_SoveraBridge_nativeDetach as *const (),
@@ -69,6 +70,7 @@ pub fn jni_entry_points() -> [*const (); 8] {
         jni::Java_com_exapps_sovera_SafBridge_nativeOnSafPermissions as *const (),
         jni::Java_com_exapps_sovera_SafBridge_nativeOnSafFailure as *const (),
         jni::Java_com_exapps_sovera_MediaBridge_nativeOnPermissionsResult as *const (),
+        jni::Java_com_exapps_sovera_MediaBridge_nativeOnConsentResult as *const (),
         a11y::Java_com_exapps_sovera_A11yBridge_nativeInjectA11y as *const (),
         a11y::Java_com_exapps_sovera_A11yBridge_nativeReleaseA11y as *const (),
     ]

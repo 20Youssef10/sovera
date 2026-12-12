@@ -4,12 +4,18 @@
 package com.exapps.sovera;
 
 import android.app.Activity;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.util.Log;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
@@ -211,6 +217,193 @@ public final class SoveraBridge {
             // Never throw across JNI and never log snapshot content: the
             // exception class name carries no paths or labels.
             Log.w("SoveraBridge", "volumesJson failed ("
+                    + failure.getClass().getSimpleName()
+                    + "); returning empty snapshot");
+            return "[]";
+        }
+    }
+
+    /**
+     * JSON snapshot of every installed application for the Explorer Apps tab.
+     *
+     * <p>Shape (fixed contract with {@code gui/android}'s
+     * {@code InstalledApp} parser): a JSON array of objects
+     * {@code {"package":String,"label":String,"data_rel":String}}, sorted by
+     * label (case-insensitive) then package name so the order is stable.
+     * {@code data_rel} is the <em>relative</em> path
+     * {@code "Android/data/<package>"}; Rust prepends the primary volume
+     * path when it routes the row, so no absolute path is baked in here.
+     * The label comes from {@link ApplicationInfo#loadLabel(PackageManager)}
+     * (sanitised like the SAF display names), falling back to the package
+     * name when blank.
+     *
+     * <p>Listing definition: <strong>all</strong> installed applications for
+     * the current user — no launchable-only or targetSdk filter. A file
+     * manager's Apps tab must not silently hide non-launchable packages
+     * (04-android-saf-design §3.4), and {@code QUERY_ALL_PACKAGES} is
+     * declared for exactly this enumeration (see AndroidManifest.xml).
+     * Flags are {@link PackageManager#MATCH_ALL} — per the official
+     * {@code PackageManager} reference, when set "the filtering will not
+     * happen" — on both branches below.
+     *
+     * <p>API branching (verified against the official reference):
+     * {@code getInstalledApplications(ApplicationInfoFlags)} and the
+     * {@link PackageManager.ApplicationInfoFlags} type
+     * ({@code ApplicationInfoFlags.of(long)}) were added in API 33, so on
+     * API 33+ this bridge calls the flags-object overload; below API 33 it
+     * calls the legacy {@code getInstalledApplications(int)} overload. The
+     * branch lives inside {@link #installedApplications(PackageManager)}
+     * (never in a ternary at a call site, which would still resolve the
+     * API-33-only method on an API 26 device), mirroring MediaBridge's
+     * collection-URI helpers. This app's minSdk is 26 and targetSdk 36, so
+     * both branches must stay correct for API 26–36.
+     *
+     * <p>Never throws across JNI: a missing host Activity or any runtime
+     * failure yields {@code "[]"} (logged data-free — no package names or
+     * labels are ever logged here). This is a Rust&nbsp;&rarr;&nbsp;Java call:
+     * {@code sovera_gui_native::android::installed_apps_json} invokes it
+     * through {@code call_static_method}, following the
+     * {@link #volumesJson()} pattern, so it needs no native entry point.
+     */
+    public static synchronized String installedAppsJson() {
+        Activity host = activity;
+        if (host == null) {
+            Log.w("SoveraBridge",
+                    "installedAppsJson: no host activity attached; returning empty snapshot");
+            return "[]";
+        }
+        try {
+            PackageManager manager = host.getPackageManager();
+            List<ApplicationInfo> apps = installedApplications(manager);
+            if (apps == null || apps.isEmpty()) {
+                return "[]";
+            }
+            List<String[]> rows = new ArrayList<>(apps.size());
+            for (ApplicationInfo info : apps) {
+                if (info == null || info.packageName == null || info.packageName.isEmpty()) {
+                    continue;
+                }
+                String label = "";
+                try {
+                    CharSequence loaded = info.loadLabel(manager);
+                    label = loaded == null ? "" : safeLabel(loaded.toString());
+                } catch (RuntimeException ignored) {
+                    // A broken label resource falls back to the package name.
+                }
+                if (label.isEmpty()) {
+                    label = info.packageName;
+                }
+                rows.add(new String[]{info.packageName, label});
+            }
+            Collections.sort(rows, Comparator
+                    .comparing((String[] row) -> row[1].toLowerCase(Locale.US))
+                    .thenComparing(row -> row[0]));
+            StringBuilder out = new StringBuilder();
+            out.append('[');
+            boolean first = true;
+            for (String[] row : rows) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                out.append('{');
+                appendJsonKey(out, "package");
+                appendJsonValue(out, row[0]);
+                out.append(',');
+                appendJsonKey(out, "label");
+                appendJsonValue(out, row[1]);
+                out.append(',');
+                appendJsonKey(out, "data_rel");
+                appendJsonValue(out, "Android/data/" + row[0]);
+                out.append('}');
+            }
+            out.append(']');
+            return out.toString();
+        } catch (RuntimeException failure) {
+            Log.w("SoveraBridge", "installedAppsJson failed ("
+                    + failure.getClass().getSimpleName()
+                    + "); returning empty snapshot");
+            return "[]";
+        }
+    }
+
+    /**
+     * All installed applications with the {@link PackageManager#MATCH_ALL}
+     * filtering bypass, branching on API 33 (see {@link #installedAppsJson()}).
+     */
+    private static List<ApplicationInfo> installedApplications(PackageManager manager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return manager.getInstalledApplications(
+                    PackageManager.ApplicationInfoFlags.of(PackageManager.MATCH_ALL));
+        }
+        return manager.getInstalledApplications(PackageManager.MATCH_ALL);
+    }
+
+    /**
+     * Curated read-only System catalogue for the Explorer System destination.
+     *
+     * <p>Shape (fixed contract with {@code gui/android}'s
+     * {@code SystemEntry} parser): a JSON array of objects
+     * {@code {"label":String,"path":String,"state":String}} in the fixed
+     * order below. The list is honest static data (04-android-saf-design
+     * §3.6): no SAF grant exists for these paths and no privileged API is
+     * used, so each row's {@code state} is simply probed here:
+     * exists&nbsp;+&nbsp;readable → {@code "ready"}; exists but not readable
+     * → {@code "denied"}; does not exist → {@code "missing"}. (On stock
+     * Android {@code /data} therefore reports {@code denied} and
+     * {@code /tmp} usually {@code missing} — both are the truth, not a
+     * bug.) {@code "ready"} means only that the directory itself was
+     * readable at probe time; it never implies write access, and the
+     * frontend keeps every System row read-only regardless.
+     *
+     * <p>Never throws across JNI (any runtime failure yields {@code "[]"},
+     * logged data-free). This is a Rust&nbsp;&rarr;&nbsp;Java call:
+     * {@code sovera_gui_native::android::system_entries_json} invokes it
+     * through {@code call_static_method}, following the
+     * {@link #volumesJson()} pattern.
+     */
+    public static synchronized String systemEntriesJson() {
+        String[][] entries = {
+                {"Root", "/"},
+                {"System", "/system"},
+                {"Vendor", "/vendor"},
+                {"Internal data", "/data"},
+                {"SD card", "/sdcard"},
+                {"Temporary", "/tmp"},
+        };
+        try {
+            StringBuilder out = new StringBuilder();
+            out.append('[');
+            boolean first = true;
+            for (String[] entry : entries) {
+                File dir = new File(entry[1]);
+                String state;
+                if (!dir.exists()) {
+                    state = "missing";
+                } else if (dir.canRead()) {
+                    state = "ready";
+                } else {
+                    state = "denied";
+                }
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                out.append('{');
+                appendJsonKey(out, "label");
+                appendJsonValue(out, entry[0]);
+                out.append(',');
+                appendJsonKey(out, "path");
+                appendJsonValue(out, entry[1]);
+                out.append(',');
+                appendJsonKey(out, "state");
+                appendJsonValue(out, state);
+                out.append('}');
+            }
+            out.append(']');
+            return out.toString();
+        } catch (RuntimeException failure) {
+            Log.w("SoveraBridge", "systemEntriesJson failed ("
                     + failure.getClass().getSimpleName()
                     + "); returning empty snapshot");
             return "[]";

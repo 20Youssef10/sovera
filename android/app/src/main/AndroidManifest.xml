@@ -34,6 +34,17 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Explorer Apps tab (04-android-saf-design §3.4/§6.1, synthesis D1
+         adopted): enumerate every installed package for the Apps list.
+         On API 30+ PackageManager results are package-visibility filtered
+         by default, and a <queries> declaration cannot enumerate unknown
+         future packages; QUERY_ALL_PACKAGES is the sanctioned declaration
+         for this use case (package-visibility guide). It is install-time
+         (no runtime dialog). The distribution is store-free per ADR-0010,
+         so there is no Play approval gate; a future Play listing would
+         need a policy justification for this declaration. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <application
         android:allowBackup="false"
         android:extractNativeLibs="false"

@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, SafRequestKind, SafRoot, SAF_GRANT_READ,
+    SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -567,6 +567,124 @@ impl SafJni for AndroidSafBridge {
             java_string(env, copied)
         })
     }
+
+    fn staging_available(&self) -> bool {
+        // The SafBridge staging statics ship in the same APK as this
+        // adapter, so availability is static truth: `trash_caps()` must
+        // answer without touching JNI. A detached bridge surfaces as a
+        // typed error from the staging calls themselves.
+        true
+    }
+
+    fn stage_for_trash(&self, uri: &str) -> Result<String, VfsError> {
+        with_jni(|env, class| {
+            let jni_uri = new_string(env, uri, "allocate URI")?;
+            let result = env.call_static_method(
+                class,
+                "stageForTrash",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&jni_uri).into()],
+            );
+            let value = match result {
+                Ok(value) => value,
+                Err(_) => return Err(pending_exception(env, "SafBridge.stageForTrash")),
+            };
+            let stage_id = JString::from(
+                value
+                    .l()
+                    .map_err(|_| pending_exception(env, "SafBridge.stageForTrash result"))?,
+            );
+            if stage_id.is_null() {
+                return Err(VfsError::Io(
+                    "SafBridge.stageForTrash returned no stage id".into(),
+                ));
+            }
+            let text = java_string(env, stage_id)?;
+            if text.is_empty() {
+                // Java never throws: an empty id is its typed refusal
+                // (the origin document is untouched in that case).
+                return Err(VfsError::Io(
+                    "SafBridge.stageForTrash refused the document".into(),
+                ));
+            }
+            Ok(text)
+        })
+    }
+
+    fn list_staging(&self) -> Result<String, VfsError> {
+        with_jni(|env, class| {
+            let result = env.call_static_method(class, "listStaging", "()Ljava/lang/String;", &[]);
+            let value = match result {
+                Ok(value) => value,
+                Err(_) => return Err(pending_exception(env, "SafBridge.listStaging")),
+            };
+            let object = match value.l() {
+                Ok(object) => object,
+                Err(_) => return Err(pending_exception(env, "SafBridge.listStaging result")),
+            };
+            if object.is_null() {
+                return Ok(String::from("[]"));
+            }
+            let text = java_string(env, JString::from(object))?;
+            if text.is_empty() {
+                Ok(String::from("[]"))
+            } else {
+                Ok(text)
+            }
+        })
+    }
+
+    fn restore_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+        staging_bool_call("restoreStaging", stage_id)
+    }
+
+    fn discard_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+        staging_bool_call("discardStaging", stage_id)
+    }
+
+    fn empty_staging(&self) -> Result<(), VfsError> {
+        with_jni(|env, class| {
+            let result = env.call_static_method(class, "emptyStaging", "()Z", &[]);
+            let value = match result {
+                Ok(value) => value,
+                Err(_) => return Err(pending_exception(env, "SafBridge.emptyStaging")),
+            };
+            let done = value
+                .z()
+                .map_err(|_| pending_exception(env, "SafBridge.emptyStaging result"))?;
+            if done {
+                Ok(())
+            } else {
+                Err(VfsError::Io(
+                    "SafBridge.emptyStaging reported remaining entries".into(),
+                ))
+            }
+        })
+    }
+}
+
+/// One `(String) -> boolean` SafBridge staging call (`restoreStaging` /
+/// `discardStaging`): Java reports every failure as `false` (it never
+/// throws), which maps here to a typed `Io` — the URIs and names behind
+/// the failure never cross this boundary in either direction.
+fn staging_bool_call(method: &str, stage_id: &str) -> Result<(), VfsError> {
+    with_jni(|env, class| {
+        let jni_id = new_string(env, stage_id, "allocate stage id")?;
+        let result =
+            env.call_static_method(class, method, "(Ljava/lang/String;)Z", &[(&jni_id).into()]);
+        let value = match result {
+            Ok(value) => value,
+            Err(_) => return Err(pending_exception(env, method)),
+        };
+        let done = value.z().map_err(|_| pending_exception(env, method))?;
+        if done {
+            Ok(())
+        } else {
+            Err(VfsError::Io(format!(
+                "SafBridge.{method} refused the staged entry"
+            )))
+        }
+    })
 }
 
 /// Typed backend-registration seam for `gui/android`.
@@ -1059,6 +1177,113 @@ pub fn volumes_json() -> Result<String, JniBridgeError> {
     })
 }
 
+/// Fetches the installed-apps snapshot via `SoveraBridge.installedAppsJson()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the [`volumes_json`]
+/// pattern, returning the JSON array string (`"[]"` on every failure,
+/// including no attached Activity). Parsing lives in `gui/android`'s
+/// `seams::parse_installed_apps_json`; this is not a Java&nbsp;&rarr;&nbsp;Rust
+/// native entry point, so it adds nothing to `jni_entry_points`.
+pub fn installed_apps_json() -> String {
+    match installed_apps_json_impl() {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("sovera JNI installed_apps_json unavailable: {error}");
+            String::from("[]")
+        }
+    }
+}
+
+fn installed_apps_json_impl() -> Result<String, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
+        let value =
+            match env.call_static_method(class, "installedAppsJson", "()Ljava/lang/String;", &[]) {
+                Ok(value) => value,
+                Err(_) => {
+                    let error = pending_exception(env, "SoveraBridge.installedAppsJson");
+                    return Err(JniBridgeError::Jni(error.to_string()));
+                }
+            };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "SoveraBridge.installedAppsJson result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from("[]"));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from("[]"))
+        } else {
+            Ok(text)
+        }
+    })
+}
+
+/// Fetches the System catalogue snapshot via
+/// `SoveraBridge.systemEntriesJson()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the [`volumes_json`]
+/// pattern, returning the JSON array string (`"[]"` on every failure).
+/// Parsing lives in `gui/android`'s `seams::parse_system_entries_json`.
+pub fn system_entries_json() -> String {
+    match system_entries_json_impl() {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("sovera JNI system_entries_json unavailable: {error}");
+            String::from("[]")
+        }
+    }
+}
+
+fn system_entries_json_impl() -> Result<String, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.SoveraBridge")?;
+        let value =
+            match env.call_static_method(class, "systemEntriesJson", "()Ljava/lang/String;", &[]) {
+                Ok(value) => value,
+                Err(_) => {
+                    let error = pending_exception(env, "SoveraBridge.systemEntriesJson");
+                    return Err(JniBridgeError::Jni(error.to_string()));
+                }
+            };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "SoveraBridge.systemEntriesJson result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from("[]"));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from("[]"))
+        } else {
+            Ok(text)
+        }
+    })
+}
+
 /// Fetches one MediaStore Library page via `MediaBridge.query(...)`.
 ///
 /// Rust&nbsp;&rarr;&nbsp;Java static call, following the [`volumes_json`]
@@ -1230,6 +1455,166 @@ fn request_media_permissions_impl() -> Result<bool, JniBridgeError> {
             JniBridgeError::Jni(format!(
                 "MediaBridge.requestMediaPermissions result: {error}"
             ))
+        })
+    })
+}
+
+/// Fetches the MediaStore trash page via `MediaBridge.queryTrashed(limit)`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the [`media_query`]
+/// pattern: the Java union query carries
+/// `QUERY_ARG_MATCH_TRASHED = MATCH_ONLY` (API 30+) and returns items in
+/// the same JSON shape as `media_query` plus a `"trashed":true` field
+/// (which the existing library payload parser already tolerates as an
+/// unknown key). Below API 30, or on any failure, the Java side returns
+/// `"[]"`; a `SecurityException` there still yields the
+/// `{"error":"security"}` marker. This is not a Java&nbsp;&rarr;&nbsp;Rust
+/// entry point, so it adds nothing to `jni_entry_points`.
+pub fn media_query_trashed(limit: i32) -> String {
+    match media_query_trashed_impl(limit) {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("sovera JNI media_query_trashed unavailable: {error}");
+            String::from("[]")
+        }
+    }
+}
+
+fn media_query_trashed_impl(limit: i32) -> Result<String, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let args: &[jni::objects::JValueGen<&JObject<'_>>] = &[limit.into()];
+        let value =
+            match env.call_static_method(class, "queryTrashed", "(I)Ljava/lang/String;", args) {
+                Ok(value) => value,
+                Err(_) => {
+                    let error = pending_exception(env, "MediaBridge.queryTrashed");
+                    return Err(JniBridgeError::Jni(error.to_string()));
+                }
+            };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.queryTrashed result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from("[]"));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from("[]"))
+        } else {
+            Ok(text)
+        }
+    })
+}
+
+/// Launches the MediaStore trash/restore consent dialog via
+/// `MediaBridge.createTrashRequest(urisCsv, trash)`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the
+/// [`request_media_permissions`] pattern. `uris_csv` is a comma-separated
+/// list of media item URIs (the Java side owns all `Uri`/`PendingIntent`
+/// construction); `trash = true` trashes, `false` restores — both are
+/// `MediaStore.createTrashRequest`, whose dialog returns `RESULT_OK`
+/// only after the operation has completely finished (official
+/// reference). Returns `true` only when the dialog was launched or
+/// posted; `false` below API 30, on invalid input, or while the Java
+/// launcher is not registered yet. The outcome arrives asynchronously
+/// through `nativeOnConsentResult` with kind `"trash"`/`"restore"`.
+pub fn media_trash_request(uris_csv: &str, trash: bool) -> bool {
+    match media_trash_request_impl(uris_csv, trash) {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("sovera JNI media_trash_request unavailable: {error}");
+            false
+        }
+    }
+}
+
+fn media_trash_request_impl(uris_csv: &str, trash: bool) -> Result<bool, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let jni_uris = new_string(env, uris_csv, "allocate media URIs")
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        let args: &[jni::objects::JValueGen<&JObject<'_>>] = &[(&jni_uris).into(), trash.into()];
+        let value = match env.call_static_method(
+            class,
+            "createTrashRequest",
+            "(Ljava/lang/String;Z)Z",
+            args,
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.createTrashRequest");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        value.z().map_err(|error| {
+            JniBridgeError::Jni(format!("MediaBridge.createTrashRequest result: {error}"))
+        })
+    })
+}
+
+/// Launches the MediaStore permanent-delete consent dialog via
+/// `MediaBridge.createDeleteRequest(urisCsv)`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the
+/// [`request_media_permissions`] pattern (`MediaStore.createDeleteRequest`,
+/// API 30+; on approval the provider deletes the items before the result
+/// is delivered). Returns `true` only when launched or posted. The
+/// outcome arrives through `nativeOnConsentResult` with kind `"delete"`.
+pub fn media_delete_request(uris_csv: &str) -> bool {
+    match media_delete_request_impl(uris_csv) {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("sovera JNI media_delete_request unavailable: {error}");
+            false
+        }
+    }
+}
+
+fn media_delete_request_impl(uris_csv: &str) -> Result<bool, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let jni_uris = new_string(env, uris_csv, "allocate media URIs")
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        let args: &[jni::objects::JValueGen<&JObject<'_>>] = &[(&jni_uris).into()];
+        let value = match env.call_static_method(
+            class,
+            "createDeleteRequest",
+            "(Ljava/lang/String;)Z",
+            args,
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.createDeleteRequest");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        value.z().map_err(|error| {
+            JniBridgeError::Jni(format!("MediaBridge.createDeleteRequest result: {error}"))
         })
     })
 }
@@ -1475,6 +1860,45 @@ pub extern "system" fn Java_com_exapps_sovera_MediaBridge_nativeOnPermissionsRes
 ) {
     run_guarded("nativeOnPermissionsResult", || {
         native_on_permissions_result_impl(env, permissions, grant_results)
+    });
+}
+
+fn native_on_consent_result_impl(
+    env: *mut jni::sys::JNIEnv,
+    kind: JString<'static>,
+    success: jni::sys::jboolean,
+) -> Result<(), JniBridgeError> {
+    let mut env = env_from_raw(env)?;
+    // A null kind (should not occur — Java always sends one of the three
+    // consent kinds from its registered launchers) is dropped rather than
+    // guessed at.
+    if kind.is_null() {
+        return Ok(());
+    }
+    let text =
+        java_string(&mut env, kind).map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+    if let Some(bridge) = facade() {
+        bridge.on_consent_result(&text, success != 0);
+    }
+    Ok(())
+}
+
+/// `MediaBridge.nativeOnConsentResult(String, boolean)`.
+///
+/// `kind` is `"trash"` / `"restore"` / `"delete"` (one registered
+/// `StartIntentSenderForResult` launcher per kind on the Java side, so
+/// process-death restore rebinds the right launcher automatically);
+/// `success` is `true` only on `RESULT_OK`, when the consented MediaStore
+/// operation has completely finished.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_exapps_sovera_MediaBridge_nativeOnConsentResult(
+    env: *mut jni::sys::JNIEnv,
+    _class: jclass,
+    kind: JString<'static>,
+    success: jni::sys::jboolean,
+) {
+    run_guarded("nativeOnConsentResult", || {
+        native_on_consent_result_impl(env, kind, success)
     });
 }
 

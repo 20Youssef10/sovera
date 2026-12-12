@@ -5,6 +5,7 @@ package com.exapps.sovera;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.pm.PackageManager;
@@ -16,6 +17,7 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Log;
 
+import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.ActivityResultRegistry;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -103,6 +105,22 @@ public final class MediaBridge {
 
     private static final String TAG = "SoveraMedia";
     private static final String KEY_PERMISSIONS = "sovera_media_permissions";
+    private static final String KEY_CONSENT_TRASH = "sovera_media_consent_trash";
+    private static final String KEY_CONSENT_RESTORE = "sovera_media_consent_restore";
+    private static final String KEY_CONSENT_DELETE = "sovera_media_consent_delete";
+
+    /** Consent kind tokens delivered to Rust (see {@code nativeOnConsentResult}). */
+    private static final String CONSENT_TRASH = "trash";
+    private static final String CONSENT_RESTORE = "restore";
+    private static final String CONSENT_DELETE = "delete";
+
+    /**
+     * Per-request URI cap for the batch consent APIs: when targeting
+     * API 36, at most 2,000 URIs may be sent per request (official
+     * {@code MediaStore.createTrashRequest} reference); larger selections
+     * are chunked by the caller, never silently truncated here.
+     */
+    private static final int MAX_CONSENT_URIS = 2000;
 
     /** Returned (instead of an array) when the provider refuses with a
      *  {@link SecurityException}: an empty array would be indistinguishable
@@ -132,6 +150,15 @@ public final class MediaBridge {
     private static volatile Activity activity;
     private static SafBridge.BridgeLifecycleOwner lifecycleOwner;
     private static volatile ActivityResultLauncher<String[]> permissionsLauncher;
+    // One launcher per consent kind: the Activity Result registry keys the
+    // pending result by launcher, so process-death restore rebinds the
+    // right kind without any volatile kind state surviving in this class.
+    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+            consentTrashLauncher;
+    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+            consentRestoreLauncher;
+    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+            consentDeleteLauncher;
     private static volatile boolean initialised;
 
     private MediaBridge() {
@@ -186,6 +213,20 @@ public final class MediaBridge {
                 permissionsLauncher = registry.register(KEY_PERMISSIONS, owner,
                         new ActivityResultContracts.RequestMultiplePermissions(),
                         MediaBridge::deliverPermissions);
+                // MediaStore consent dialogs (trash/restore/delete): the
+                // system shows its own dialog for a PendingIntent built by
+                // MediaStore.createTrashRequest/createDeleteRequest, and
+                // RESULT_OK means the operation has completely finished
+                // before the result is delivered (official reference).
+                consentTrashLauncher = registry.register(KEY_CONSENT_TRASH, owner,
+                        new ActivityResultContracts.StartIntentSenderForResult(),
+                        result -> deliverConsent(CONSENT_TRASH, result));
+                consentRestoreLauncher = registry.register(KEY_CONSENT_RESTORE, owner,
+                        new ActivityResultContracts.StartIntentSenderForResult(),
+                        result -> deliverConsent(CONSENT_RESTORE, result));
+                consentDeleteLauncher = registry.register(KEY_CONSENT_DELETE, owner,
+                        new ActivityResultContracts.StartIntentSenderForResult(),
+                        result -> deliverConsent(CONSENT_DELETE, result));
                 owner.markResumed();
             } catch (RuntimeException failure) {
                 Log.w(TAG, "media permission registration failed ("
@@ -203,6 +244,9 @@ public final class MediaBridge {
             lifecycleOwner = null;
         }
         permissionsLauncher = null;
+        consentTrashLauncher = null;
+        consentRestoreLauncher = null;
+        consentDeleteLauncher = null;
         activity = null;
         initialised = false;
     }
@@ -239,6 +283,19 @@ public final class MediaBridge {
         nativeOnPermissionsResult(permissions, grantResults);
     }
 
+    /**
+     * Consent dialog result, delivered on the UI thread by AndroidX and
+     * forwarded to Rust as {@code (kind, success)}: {@code success} is
+     * {@code true} only on {@link Activity#RESULT_OK}, at which point the
+     * consented MediaStore operation has completely finished (official
+     * {@code MediaStore.createTrashRequest} reference). A {@code null}
+     * result (should not occur) forwards as a refusal, never a success.
+     */
+    private static void deliverConsent(String kind, ActivityResult result) {
+        boolean success = result != null && result.getResultCode() == Activity.RESULT_OK;
+        nativeOnConsentResult(kind, success);
+    }
+
     // -----------------------------------------------------------------
     // Java -> Rust callback
     // -----------------------------------------------------------------
@@ -247,6 +304,10 @@ public final class MediaBridge {
     // by mangled name, so visibility changes nothing for Rust, but arbitrary
     // in-process Java should not be able to forge permission results.
     static native void nativeOnPermissionsResult(String[] permissions, int[] grantResults);
+
+    /** Consent outcome: {@code kind} is {@code "trash"} / {@code "restore"} /
+     *  {@code "delete"}; {@code success} is {@code true} only on RESULT_OK. */
+    static native void nativeOnConsentResult(String kind, boolean success);
 
     // -----------------------------------------------------------------
     // Rust -> Java: permission request and current grant state
@@ -470,6 +531,259 @@ public final class MediaBridge {
         }
     }
 
+    /**
+     * Queries trashed media items (the MediaStore half of the Recycle Bin).
+     *
+     * <p>Union of the three typed collections plus {@code Files}, each with
+     * {@code QUERY_ARG_MATCH_TRASHED = MATCH_ONLY} in the query Bundle
+     * (official {@code MediaStore} reference: "By default, trashed items
+     * are filtered away from operations"; {@code IS_TRASHED = 1} marks a
+     * trashed row). Deduped first by item URI and then by non-null
+     * {@code DATA} path (the same file appears under a typed URI and a
+     * {@code Files} URI), keeping the typed row, ordered
+     * modified-descending with URI ascending as tie-break — the
+     * {@link #query} recent-merge rule.
+     *
+     * <p>Items carry the usual {@code query} JSON fields plus
+     * {@code "trashed":true}; the Rust payload parser tolerates (and
+     * records) the extra key, so ordinary library pages are unaffected.
+     * Media trash exists only from API 30 (Android 11): below that this
+     * returns {@code "[]"} — an honest empty bin, never a guessed listing.
+     * The system auto-expires trashed items after a system-defined period
+     * (media guide); no expiry is promised or simulated here.
+     *
+     * <p>Failure contract mirrors {@link #query}: no host / any runtime
+     * failure yields {@code "[]"}; a {@link SecurityException} from every
+     * sub-collection yields {@code {"error":"security"}}. Never throws
+     * across JNI; runs on the caller's (Rust worker) thread.
+     */
+    public static String queryTrashed(int limit) {
+        Activity host = host();
+        if (host == null) {
+            Log.w(TAG, "queryTrashed: no host activity attached; returning empty page");
+            return "[]";
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Log.w(TAG, "queryTrashed: media trash needs API 30+; returning empty page");
+            return "[]";
+        }
+        int effectiveLimit = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        try {
+            ContentResolver resolver = host.getContentResolver();
+            Uri[] collections = {
+                    imagesUri(),
+                    videoUri(),
+                    audioUri(),
+                    filesCollectionUri(),
+            };
+            String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
+            Map<String, MediaItem> byUri = new LinkedHashMap<>();
+            HashSet<String> seenPaths = new HashSet<>();
+            boolean anySuccess = false;
+            boolean anySecurityRefusal = false;
+            for (Uri collectionUri : collections) {
+                List<MediaItem> items;
+                try {
+                    items = queryOne(resolver, collectionUri, effectiveLimit,
+                            null, null, sortOrder, true);
+                    anySuccess = true;
+                } catch (SecurityException denied) {
+                    anySecurityRefusal = true;
+                    Log.w(TAG, "queryTrashed: one collection refused access; merging the rest");
+                    continue;
+                } catch (RuntimeException failure) {
+                    Log.w(TAG, "queryTrashed: one collection failed ("
+                            + failure.getClass().getSimpleName() + "); merging the rest");
+                    continue;
+                }
+                for (MediaItem item : items) {
+                    if (byUri.containsKey(item.uri)) {
+                        continue;
+                    }
+                    if (item.path != null && seenPaths.contains(item.path)) {
+                        continue;
+                    }
+                    byUri.put(item.uri, item);
+                    if (item.path != null) {
+                        seenPaths.add(item.path);
+                    }
+                }
+            }
+            if (!anySuccess) {
+                return anySecurityRefusal ? ERR_SECURITY_JSON : "[]";
+            }
+            List<MediaItem> merged = new ArrayList<>(byUri.values());
+            merged.sort((left, right) -> {
+                int byModified = compareModifiedDesc(left.modified, right.modified);
+                return byModified != 0 ? byModified : left.uri.compareTo(right.uri);
+            });
+            if (merged.size() > effectiveLimit) {
+                merged = new ArrayList<>(merged.subList(0, effectiveLimit));
+            }
+            return itemsToJson(merged, true);
+        } catch (SecurityException denied) {
+            Log.w(TAG, "queryTrashed: media provider refused access (SecurityException)");
+            return ERR_SECURITY_JSON;
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "queryTrashed failed (" + failure.getClass().getSimpleName()
+                    + "); returning empty page");
+            return "[]";
+        }
+    }
+
+    /**
+     * Builds and launches the system MediaStore trash/restore consent
+     * dialog for a batch of item URIs.
+     *
+     * <p>{@code urisCsv} is a comma-separated list of media item URI
+     * strings; {@code trash = true} trashes them, {@code false} restores
+     * them — both are {@link MediaStore#createTrashRequest}: on approval
+     * {@code IS_TRASHED} is set to {@code value}, and "the requested
+     * operation will have completely finished before this activity result
+     * is delivered" (official reference). The {@link PendingIntent} is
+     * launched as an {@code IntentSenderRequest} through the matching
+     * per-kind {@code StartIntentSenderForResult} launcher registered in
+     * {@link #init} (the SafBridge registry/fragment pattern, process-
+     * death safe by launcher key). API 30+ only: below that, {@code false}.
+     * Batches over {@link #MAX_CONSENT_URIS} are refused ({@code false})
+     * rather than truncated — the caller chunks.
+     *
+     * @return {@code true} when the dialog was launched or posted to the
+     *         UI thread; {@code false} for no host/launcher, invalid or
+     *         oversized input, pre-API-30, or any runtime failure (logged
+     *         data-free — URIs are never logged). The outcome arrives
+     *         asynchronously through {@link #deliverConsent} →
+     *         {@code nativeOnConsentResult} with kind {@code "trash"} or
+     *         {@code "restore"}.
+     */
+    public static boolean createTrashRequest(String urisCsv, boolean trash) {
+        Activity host = host();
+        if (host == null) {
+            Log.w(TAG, "createTrashRequest: no host activity attached; not launched");
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Log.w(TAG, "createTrashRequest: batch media consent needs API 30+; not launched");
+            return false;
+        }
+        List<Uri> uris = parseUriCsv(urisCsv);
+        if (uris == null) {
+            return false;
+        }
+        try {
+            PendingIntent request = MediaStore.createTrashRequest(
+                    host.getContentResolver(), uris, trash);
+            if (request == null) {
+                Log.w(TAG, "createTrashRequest: provider returned no request; not launched");
+                return false;
+            }
+            ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+                    launcher = trash ? consentTrashLauncher : consentRestoreLauncher;
+            if (launcher == null) {
+                Log.w(TAG, "createTrashRequest: consent launcher not registered; not launched");
+                return false;
+            }
+            ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest senderRequest =
+                    new ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest
+                            .Builder(request.getIntentSender())
+                            .build();
+            return postToUi(host, () -> launcher.launch(senderRequest));
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "createTrashRequest failed ("
+                    + failure.getClass().getSimpleName() + "); not launched");
+            return false;
+        }
+    }
+
+    /**
+     * Builds and launches the system MediaStore permanent-delete consent
+     * dialog for a batch of item URIs ({@link MediaStore#createDeleteRequest},
+     * API 30+; on approval {@code ContentResolver.delete} has run before
+     * the result is delivered). Same contract and failure rules as
+     * {@link #createTrashRequest}; the outcome kind is {@code "delete"}.
+     */
+    public static boolean createDeleteRequest(String urisCsv) {
+        Activity host = host();
+        if (host == null) {
+            Log.w(TAG, "createDeleteRequest: no host activity attached; not launched");
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Log.w(TAG, "createDeleteRequest: batch media consent needs API 30+; not launched");
+            return false;
+        }
+        List<Uri> uris = parseUriCsv(urisCsv);
+        if (uris == null) {
+            return false;
+        }
+        try {
+            PendingIntent request = MediaStore.createDeleteRequest(
+                    host.getContentResolver(), uris);
+            if (request == null) {
+                Log.w(TAG, "createDeleteRequest: provider returned no request; not launched");
+                return false;
+            }
+            ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+                    launcher = consentDeleteLauncher;
+            if (launcher == null) {
+                Log.w(TAG, "createDeleteRequest: consent launcher not registered; not launched");
+                return false;
+            }
+            ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest senderRequest =
+                    new ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest
+                            .Builder(request.getIntentSender())
+                            .build();
+            return postToUi(host, () -> launcher.launch(senderRequest));
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "createDeleteRequest failed ("
+                    + failure.getClass().getSimpleName() + "); not launched");
+            return false;
+        }
+    }
+
+    /**
+     * Parses the comma-separated consent URI list, or {@code null} (logged
+     * data-free, counts only) when the list is empty, contains an invalid
+     * or non-{@code content} URI, or exceeds {@link #MAX_CONSENT_URIS}.
+     * URIs are opaque tokens here and are never logged.
+     */
+    private static List<Uri> parseUriCsv(String urisCsv) {
+        if (urisCsv == null || urisCsv.trim().isEmpty()) {
+            Log.w(TAG, "consent request: empty URI list; not launched");
+            return null;
+        }
+        String[] parts = urisCsv.split(",");
+        List<Uri> uris = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String token = part.trim();
+            if (token.isEmpty()) {
+                continue;
+            }
+            Uri uri;
+            try {
+                uri = Uri.parse(token);
+            } catch (RuntimeException invalid) {
+                Log.w(TAG, "consent request: invalid URI in list; not launched");
+                return null;
+            }
+            if (uri == null || !"content".equals(uri.getScheme())) {
+                Log.w(TAG, "consent request: non-content URI in list; not launched");
+                return null;
+            }
+            uris.add(uri);
+        }
+        if (uris.isEmpty()) {
+            Log.w(TAG, "consent request: empty URI list; not launched");
+            return null;
+        }
+        if (uris.size() > MAX_CONSENT_URIS) {
+            Log.w(TAG, "consent request: " + uris.size()
+                    + " URIs exceeds the per-request cap; not launched (caller chunks)");
+            return null;
+        }
+        return uris;
+    }
+
     /** One typed collection in its {@code DEFAULT_SORT_ORDER}. */
     private static String querySingle(ContentResolver resolver, String collection,
                                       int limit) {
@@ -489,7 +803,7 @@ public final class MediaBridge {
                 sortOrder = MediaStore.Audio.Media.DEFAULT_SORT_ORDER;
                 break;
         }
-        List<MediaItem> items = queryOne(resolver, collectionUri, limit, null, null, sortOrder);
+        List<MediaItem> items = queryOne(resolver, collectionUri, limit, null, null, sortOrder, false);
         return itemsToJson(items);
     }
 
@@ -511,7 +825,7 @@ public final class MediaBridge {
                 + mime + " NOT LIKE 'audio/%'";
         String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
         List<MediaItem> items = queryOne(resolver, filesCollectionUri(), limit,
-                selection, null, sortOrder);
+                selection, null, sortOrder, false);
         return itemsToJson(items);
     }
 
@@ -536,7 +850,7 @@ public final class MediaBridge {
             List<MediaItem> items;
             try {
                 items = queryOne(resolver, collectionUri, limit,
-                        selection, selectionArgs, sortOrder);
+                        selection, selectionArgs, sortOrder, false);
                 anySuccess = true;
             } catch (SecurityException denied) {
                 // One refused collection (e.g. no READ_MEDIA_AUDIO yet) must
@@ -602,9 +916,18 @@ public final class MediaBridge {
      */
     private static List<MediaItem> queryOne(ContentResolver resolver, Uri collectionUri,
                                             int limit, String selection,
-                                            String[] selectionArgs, String sortOrder) {
+                                            String[] selectionArgs, String sortOrder,
+                                            boolean matchTrashedOnly) {
         Bundle queryArgs = new Bundle();
         queryArgs.putInt(ContentResolver.QUERY_ARG_LIMIT, limit);
+        if (matchTrashedOnly) {
+            // Official MediaStore reference: QUERY_ARG_MATCH_TRASHED
+            // specifies how MediaColumns.IS_TRASHED items are filtered;
+            // trashed items are filtered away by default, MATCH_ONLY keeps
+            // exactly the trashed rows. API 30+ (callers guard on it, so
+            // this branch never runs below API 30).
+            queryArgs.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY);
+        }
         if (selection != null) {
             queryArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection);
             if (selectionArgs != null) {
@@ -710,6 +1033,15 @@ public final class MediaBridge {
     // -----------------------------------------------------------------
 
     private static String itemsToJson(List<MediaItem> items) {
+        return itemsToJson(items, false);
+    }
+
+    /**
+     * As {@link #itemsToJson(List)}, appending {@code "trashed":true} per
+     * item when {@code trashed} — the marker the Recycle Bin page carries
+     * (the Rust parser tolerates and records the extra key).
+     */
+    private static String itemsToJson(List<MediaItem> items, boolean trashed) {
         StringBuilder out = new StringBuilder();
         out.append('[');
         boolean first = true;
@@ -736,6 +1068,11 @@ public final class MediaBridge {
                 out.append("null");
             } else {
                 out.append(item.modified.longValue());
+            }
+            if (trashed) {
+                out.append(',');
+                appendJsonKey(out, "trashed");
+                out.append("true");
             }
             out.append('}');
         }

@@ -39,7 +39,8 @@ pub use conformance::{
 pub use memory::MemoryVfs;
 pub use scripted::{OperationScripts, Script, ScriptedVfs};
 pub use write_conformance::{
-    WriteContractOptions, assert_write_contract, assert_write_contract_with_options,
+    WriteContractOptions, assert_trash_contract, assert_trash_degradation_contract,
+    assert_write_contract, assert_write_contract_with_options,
 };
 
 /// SAF conformance fixtures, available only with the `saf` feature.
@@ -59,7 +60,7 @@ pub mod saf_fixture {
 
     use sovera_vfs::VfsBackend;
     use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
-    use sovera_vfs::{ConflictPolicy, Entry, RemoveMode, VfsError, VfsPath};
+    use sovera_vfs::{ConflictPolicy, Entry, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsError, VfsPath};
     use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
     use crate::FixtureWriter;
@@ -208,6 +209,26 @@ pub mod saf_fixture {
             }
             self.inner.open_write(path).await
         }
+
+        fn trash_caps(&self) -> TrashCaps {
+            VfsBackend::trash_caps(&self.inner)
+        }
+
+        async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+            VfsBackend::list_trash(&self.inner).await
+        }
+
+        async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
+            VfsBackend::restore_trash(&self.inner, id).await
+        }
+
+        async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
+            VfsBackend::discard_trash(&self.inner, ids).await
+        }
+
+        async fn empty_trash(&self) -> Result<(), VfsError> {
+            VfsBackend::empty_trash(&self.inner).await
+        }
     }
 
     /// One fake SAF document.
@@ -228,6 +249,11 @@ pub mod saf_fixture {
         children: BTreeMap<String, Vec<String>>,
         next_id: u64,
         next_modified: i64,
+        /// Staged recycle-bin entries by stage id. This is the fake's
+        /// model of SafBridge's on-disk `.sovera-trash` staging dir:
+        /// payload bytes plus the origin URI/name sidecar.
+        staged: BTreeMap<String, Staged>,
+        next_stage: u64,
         /// Documents opened for writing whose temp bytes are not yet synced
         /// back. Tracking them keeps `list` from re-reading every child's
         /// temp file on every listing (the bulk conformance seed lists a
@@ -251,6 +277,39 @@ pub mod saf_fixture {
 
     fn io_error(error: std::io::Error) -> VfsError {
         VfsError::Io(error.to_string())
+    }
+
+    /// One staged document in the fake's staging bin (payload bytes
+    /// plus the origin sidecar fields restore needs).
+    #[derive(Clone)]
+    struct Staged {
+        name: String,
+        origin_uri: String,
+        deleted_at: Option<i64>,
+        content: Vec<u8>,
+    }
+
+    fn json_escape(value: &str) -> String {
+        let mut out = String::new();
+        for c in value.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Fake parent derivation: child URIs are `<parent>/doc/<n>`.
+    fn fake_parent_uri(uri: &str) -> Option<String> {
+        uri.rsplit_once("/doc/").map(|(parent, _)| parent.to_owned())
     }
 
     fn safe_file_name(uri: &str) -> String {
@@ -567,6 +626,113 @@ pub mod saf_fixture {
                 node.content.clone()
             };
             Ok(self.insert(target_parent, name, SafKind::File, &content, true, true))
+        }
+
+        fn staging_available(&self) -> bool {
+            true
+        }
+
+        fn stage_for_trash(&self, uri: &str) -> Result<String, VfsError> {
+            let mut state = self.state.lock().expect("state lock");
+            self.sync_node(&mut state, uri);
+            let node = state
+                .nodes
+                .get(uri)
+                .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?;
+            if node.kind != SafKind::File {
+                return Err(VfsError::Unsupported(format!(
+                    "{uri}: only regular files can be staged"
+                )));
+            }
+            let staged = Staged {
+                name: node.name.clone(),
+                origin_uri: uri.to_owned(),
+                deleted_at: node.modified,
+                content: node.content.clone(),
+            };
+            state.next_stage += 1;
+            let stage_id = format!("stage-{}", state.next_stage);
+            state.staged.insert(stage_id.clone(), staged);
+            Ok(stage_id)
+        }
+
+        fn list_staging(&self) -> Result<String, VfsError> {
+            let state = self.state.lock().expect("state lock");
+            let parts: Vec<String> = state
+                .staged
+                .iter()
+                .map(|(stage_id, entry)| {
+                    let deleted_at = entry
+                        .deleted_at
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_owned());
+                    format!(
+                        "{{\"stageId\":\"{}\",\"name\":\"{}\",\"originUri\":\"{}\",\"deletedAt\":{},\"size\":{}}}",
+                        json_escape(stage_id),
+                        json_escape(&entry.name),
+                        json_escape(&entry.origin_uri),
+                        deleted_at,
+                        entry.content.len(),
+                    )
+                })
+                .collect();
+            Ok(format!("[{}]", parts.join(",")))
+        }
+
+        fn restore_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+            let staged = {
+                let state = self.state.lock().expect("state lock");
+                state
+                    .staged
+                    .get(stage_id)
+                    .cloned()
+                    .ok_or_else(|| VfsError::NotFound(stage_id.to_owned()))?
+            };
+            let parent = fake_parent_uri(&staged.origin_uri).ok_or_else(|| {
+                VfsError::Io(format!("{stage_id}: cannot derive the origin parent"))
+            })?;
+            {
+                let state = self.state.lock().expect("state lock");
+                if let Some(children) = state.children.get(&parent) {
+                    for child_uri in children {
+                        if let Some(node) = state.nodes.get(child_uri)
+                            && node.name == staged.name
+                        {
+                            return Err(VfsError::Io(format!(
+                                "{stage_id}: name collision in the origin parent"
+                            )));
+                        }
+                    }
+                }
+            }
+            self.insert(
+                &parent,
+                &staged.name,
+                SafKind::File,
+                &staged.content,
+                true,
+                true,
+            );
+            self.state
+                .lock()
+                .expect("state lock")
+                .staged
+                .remove(stage_id);
+            Ok(())
+        }
+
+        fn discard_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+            self.state
+                .lock()
+                .expect("state lock")
+                .staged
+                .remove(stage_id);
+            Ok(())
+        }
+
+        fn empty_staging(&self) -> Result<(), VfsError> {
+            self.state.lock().expect("state lock").staged.clear();
+            Ok(())
         }
     }
 }

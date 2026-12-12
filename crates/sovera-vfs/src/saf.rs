@@ -50,6 +50,11 @@
 //! | [`SafJni::create`] | `static String create(String parent, String name, String kind)` | `DocumentsContract.createDocument(resolver, parent, mime, name)` with `kind` = `"dir"` → `Document.MIME_TYPE_DIR`, else `"*/*"` (the Java signature carries no caller MIME type) |
 //! | [`SafJni::rename`] | `static String rename(String uri, String name)` | `DocumentsContract.renameDocument(resolver, uri, name)`; return the (possibly updated) URI. Same-parent only: the Rust backend rejects cross-parent moves instead of silently landing in the source directory |
 //! | [`SafJni::copy`] | `static String copy(String source, String parent, String name)` | `createDocument` under `parent`, then stream `openInputStream(source)` → `openOutputStream(target)`; return the new document URI |
+//! | [`SafJni::stage_for_trash`] | `static String stageForTrash(String uri)` | copy the document bytes into the app-private `.sovera-trash` staging dir plus a JSON sidecar; return the stage id (`""` on failure). Never deletes the origin |
+//! | [`SafJni::list_staging`] | `static String listStaging()` | JSON array `[{stageId,name,originUri,deletedAt,size}]` read from the sidecars (`"[]"` when empty/unavailable) |
+//! | [`SafJni::restore_staging`] | `static boolean restoreStaging(String stageId)` | `createDocument` under the recorded origin parent with the recorded name/mime, stream the staged bytes in, verify the landed size, then delete payload + sidecar; a name collision refuses and keeps staging |
+//! | [`SafJni::discard_staging`] | `static boolean discardStaging(String stageId)` | delete payload + sidecar (idempotent) |
+//! | [`SafJni::empty_staging`] | `static boolean emptyStaging()` | purge every staged entry |
 //!
 //! `list` returns a tagged, flattened array. Success is
 //! `["ok", name, childUri, kind, size, modified, writable, deletable, ...]`
@@ -94,7 +99,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::entry::{BackendCaps, Entry, EntryKind, WatchLevel};
 use crate::error::VfsError;
 use crate::path::{SAF_URI_PREFIX, VfsPath, valid_saf_uri};
-use crate::{ConflictPolicy, RemoveMode, VfsBackend};
+use crate::{ConflictPolicy, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsBackend};
 
 const SAF_SCHEME: &str = "saf";
 const MAX_RENAME_CANDIDATES: u32 = 10_000;
@@ -194,6 +199,24 @@ pub struct SafMeta {
     pub deletable: bool,
 }
 
+/// One entry of the app-private SAF staging bin, as parsed from the
+/// `SafBridge.listStaging()` JSON sidecars (see [`SafJni::list_staging`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafStagedEntry {
+    /// Stage id issued by `stageForTrash` (the payload/sidecar file stem).
+    pub stage_id: String,
+    /// Display name recorded at staging time.
+    pub name: String,
+    /// Opaque `content://` URI of the origin document. Internal only:
+    /// it is never logged and never surfaced as a `VfsPath` (restore
+    /// routes by stage id, never by a reconstructed path).
+    pub origin_uri: String,
+    /// Deletion time as Unix seconds, when the sidecar carried one.
+    pub deleted_at: Option<i64>,
+    /// Staged size in bytes as recorded at staging time.
+    pub size: Option<u64>,
+}
+
 /// Capability envelope supplied by the picked root (ADR-0016 §D4).
 ///
 /// The Java side knows these from the grant flags and the cursor's
@@ -277,6 +300,67 @@ pub trait SafJni: Send + Sync {
     /// The caller chooses the destination name and handles conflicts; this
     /// method must create a new document and return its URI.
     fn copy(&self, source: &str, target_parent: &str, name: &str) -> Result<String, VfsError>;
+
+    /// Whether this adapter offers the app-private staging bin
+    /// (`SafBridge.stageForTrash` and friends, present in the shipped
+    /// Java). The default is `false`, so adapters predating staging keep
+    /// compiling and `SafBackend` reports unsupported trash caps and
+    /// keeps the documented permanent-delete degradation. This is a
+    /// cheap static probe (no JNI call): `trash_caps()` is synchronous,
+    /// and a detached bridge surfaces as a typed error from the staging
+    /// calls themselves instead.
+    fn staging_available(&self) -> bool {
+        false
+    }
+
+    /// Copies the document at `uri` into staging (payload + sidecar) and
+    /// returns its stage id. Must never delete the origin: the caller
+    /// deletes it only after this succeeds (copy-verify-delete order).
+    /// The default reports [`VfsError::Unsupported`] (see
+    /// [`Self::staging_available`]).
+    fn stage_for_trash(&self, _uri: &str) -> Result<String, VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter has no staging recycle bin".to_owned(),
+        ))
+    }
+
+    /// Returns the staging listing as the raw JSON array string emitted
+    /// by `SafBridge.listStaging()`
+    /// (`[{stageId,name,originUri,deletedAt,size}]`, `"[]"` when empty).
+    /// [`SafBackend`] parses it with `parse_staging_json` — the same
+    /// "Java emits JSON, Rust parses" split as the volumes snapshot.
+    /// The default reports [`VfsError::Unsupported`].
+    fn list_staging(&self) -> Result<String, VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter has no staging recycle bin".to_owned(),
+        ))
+    }
+
+    /// Restores the staged entry `stage_id` to its recorded origin
+    /// parent/name (create + copy + size-verify + staging cleanup). A
+    /// name collision must refuse and keep the staged entry. The
+    /// default reports [`VfsError::Unsupported`].
+    fn restore_staging(&self, _stage_id: &str) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter has no staging recycle bin".to_owned(),
+        ))
+    }
+
+    /// Permanently purges the staged entry `stage_id` (payload +
+    /// sidecar). The default reports [`VfsError::Unsupported`].
+    fn discard_staging(&self, _stage_id: &str) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter has no staging recycle bin".to_owned(),
+        ))
+    }
+
+    /// Permanently purges every staged entry. The default reports
+    /// [`VfsError::Unsupported`].
+    fn empty_staging(&self) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(
+            "this SAF adapter has no staging recycle bin".to_owned(),
+        ))
+    }
 }
 
 /// Wraps a detached `jint` fd from [`SafJni::open`] in [`OwnedFd`].
@@ -347,10 +431,18 @@ pub unsafe fn owned_fd_from_jint(fd: i32) -> Result<OwnedFd, VfsError> {
 /// registered root subtree, and roots are recorded only by the explicit
 /// [`SafBackend::register_root`] call from the Activity Result callback path.
 ///
-/// Documented degradations (WS2 M-15): SAF has no recycle bin, so
-/// [`RemoveMode::Trash`] degrades to a permanent `deleteDocument` — callers
-/// honouring a trash-by-default preference must not assume recoverability
-/// through this backend. [`SafBackend::rename`] replaces nothing: it
+/// Documented degradations (WS2 M-15, Explorer slices 7+8): SAF itself
+/// has no recycle bin. When the JNI facade offers app-private staging
+/// ([`SafJni::staging_available`]), [`RemoveMode::Trash`] on a regular
+/// file first copies it into staging (copy-verify-delete: the origin is
+/// deleted only after the staged copy succeeds, and a failed delete
+/// rolls the staged copy back), `trash_caps()` reports full support,
+/// and list/restore/discard/empty delegate to the staging bin with
+/// `TrashId`s of the form `staging:<stageId>`. Directories and virtual
+/// documents are not stageable (staging is file-only), and adapters
+/// without staging keep the original behaviour: both remove modes
+/// degrade to a permanent `deleteDocument`, reported honestly by
+/// unsupported trash caps. [`SafBackend::rename`] replaces nothing: it
 /// refuses destination collisions and cross-parent moves (see its docs)
 /// rather than silently overwriting or landing in the wrong directory.
 #[derive(Clone)]
@@ -859,8 +951,45 @@ impl VfsBackend for SafBackend {
                 "{path}: cannot remove a SAF root"
             )));
         }
+        // Trash with staging available: regular files are copied into
+        // the app-private staging bin first, and the origin is deleted
+        // only after the staged copy succeeds. If that delete then
+        // fails, the staged copy is discarded again (best effort) so
+        // the user is never left with a silent duplicate. Directories
+        // and virtual documents cannot be staged (file-only bin) and
+        // keep the permanent degradation below, as does every remove
+        // through an adapter without staging.
+        if mode == RemoveMode::Trash && self.jni.staging_available() {
+            let (uri, child) = self.resolve_final(&location).await?;
+            if child.kind == SafKind::File {
+                let staged = self
+                    .call("stage_for_trash", {
+                        let uri = uri.clone();
+                        move |jni| jni.stage_for_trash(&uri)
+                    })
+                    .await?;
+                let deleted = self
+                    .call("delete", {
+                        let uri = uri.clone();
+                        move |jni| jni.delete(&uri)
+                    })
+                    .await;
+                return match deleted {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = self
+                            .call("discard_staging", move |jni| jni.discard_staging(&staged))
+                            .await;
+                        Err(error)
+                    }
+                };
+            }
+            // Directory/virtual: permanent degradation (documented above).
+            return self.call("delete", move |jni| jni.delete(&uri)).await;
+        }
         let uri = self.resolve(&location, location.names.len()).await?;
-        // SAF has no recycle bin. Both modes degrade to a permanent
+        // SAF has no provider recycle bin. Without staging (or for
+        // Permanent) both modes are a permanent
         // DocumentsContract.deleteDocument; document the choice for callers.
         let _ = mode;
         self.call("delete", move |jni| jni.delete(&uri)).await
@@ -1120,6 +1249,91 @@ impl VfsBackend for SafBackend {
         let file = std::fs::File::from(owned);
         Ok(Box::new(tokio::fs::File::from_std(file)))
     }
+
+    fn trash_caps(&self) -> TrashCaps {
+        // The staging bin is app-private: it needs no root grant, so the
+        // caps key on adapter staging availability alone. Operations
+        // that touch a root stay gated by `require_write` and the
+        // Java-side live permission probes regardless.
+        if self.jni.staging_available() {
+            TrashCaps::full()
+        } else {
+            TrashCaps::unsupported()
+        }
+    }
+
+    async fn list_trash(&self) -> Result<Vec<TrashEntry>, VfsError> {
+        let payload = self
+            .call("list_staging", move |jni| jni.list_staging())
+            .await?;
+        let staged = parse_staging_json(&payload)?;
+        Ok(staged
+            .into_iter()
+            .map(|entry| TrashEntry {
+                id: TrashId::new(format!("staging:{}", entry.stage_id)),
+                name: entry.name,
+                // The sidecar's origin is an opaque content URI, not a
+                // display-name trail this backend could honestly
+                // reconstruct as a VfsPath without listing the parent
+                // chain — restore routes by id alone (see TrashEntry).
+                original_path: None,
+                // Unnormalisable (pre-epoch) times never reach a face.
+                deleted_at: entry.deleted_at.filter(|value| *value >= 0),
+                size: entry.size,
+                backend_scheme: SAF_SCHEME,
+            })
+            .collect())
+    }
+
+    async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
+        let stage_id = staging_stage_id(id)?.to_owned();
+        self.call("restore_staging", move |jni| {
+            jni.restore_staging(&stage_id)
+        })
+        .await
+    }
+
+    async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
+        // Validate every id before discarding anything: a foreign id
+        // fails the batch up front instead of half-purging it.
+        let mut stage_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            stage_ids.push(staging_stage_id(id)?.to_owned());
+        }
+        let mut first_error: Option<VfsError> = None;
+        for stage_id in stage_ids {
+            if let Err(error) = self
+                .call("discard_staging", move |jni| jni.discard_staging(&stage_id))
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn empty_trash(&self) -> Result<(), VfsError> {
+        self.call("empty_staging", move |jni| jni.empty_staging())
+            .await
+    }
+}
+
+/// Extracts the stage id from a `staging:<stageId>` trash id.
+///
+/// Any other shape (foreign backend id, empty stage id) is `NotFound`:
+/// the id simply does not name an entry in this bin.
+fn staging_stage_id(id: &TrashId) -> Result<&str, VfsError> {
+    match id.as_str().strip_prefix("staging:") {
+        Some(stage_id) if !stage_id.is_empty() => Ok(stage_id),
+        _ => Err(VfsError::NotFound(format!(
+            "{id}: not a SAF staging entry"
+        ))),
+    }
 }
 
 impl SafBackend {
@@ -1264,6 +1478,313 @@ fn location_of(path: &VfsPath) -> Result<SafLocation, VfsError> {
     Ok(SafLocation { uri, names })
 }
 
+/// Parses the `SafBridge.listStaging()` JSON array
+/// `[{"stageId":String,"name":String,"originUri":String,
+///   "deletedAt":number|null,"size":number|null}, ...]`.
+///
+/// All-or-nothing (the library payload parser's discipline): `"[]"` or
+/// empty is an empty bin; any malformation — a missing required key, a
+/// bad escape, trailing garbage — is [`VfsError::Io`]. Unknown keys are
+/// skipped with a depth cap. A negative `size` reads as unknown
+/// (`None`); `deletedAt` passes through raw (the `list_trash` mapping
+/// filters pre-epoch values to `None`).
+fn parse_staging_json(payload: &str) -> Result<Vec<SafStagedEntry>, VfsError> {
+    fn malformed() -> VfsError {
+        VfsError::Io("malformed SAF staging payload".to_owned())
+    }
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let mut parser = StagingParser::new(trimmed);
+    parser.skip_whitespace();
+    parser.expect(b'[').ok_or_else(malformed)?;
+    parser.skip_whitespace();
+    let mut entries = Vec::new();
+    if parser.expect(b']').is_none() {
+        loop {
+            entries.push(parser.parse_entry().ok_or_else(malformed)?);
+            parser.skip_whitespace();
+            if parser.expect(b',').is_some() {
+                continue;
+            }
+            parser.expect(b']').ok_or_else(malformed)?;
+            break;
+        }
+    }
+    parser.skip_whitespace();
+    if !parser.at_end() {
+        return Err(malformed());
+    }
+    Ok(entries)
+}
+
+/// Minimal strict JSON cursor for the fixed staging payload shape,
+/// mirroring the MediaStore payload parser in `gui/android`.
+struct StagingParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StagingParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> Option<()> {
+        let rest = self.bytes.get(self.pos..)?;
+        if rest.starts_with(literal) {
+            self.pos += literal.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_entry(&mut self) -> Option<SafStagedEntry> {
+        self.skip_whitespace();
+        self.expect(b'{')?;
+        let (mut stage_id, mut name, mut origin_uri) = (None, None, None);
+        let mut deleted_at: Option<i64> = None;
+        let mut size: Option<u64> = None;
+        self.skip_whitespace();
+        if self.expect(b'}').is_none() {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                match key.as_str() {
+                    "stageId" => stage_id = Some(self.parse_string()?),
+                    "name" => name = Some(self.parse_string()?),
+                    "originUri" => origin_uri = Some(self.parse_string()?),
+                    "deletedAt" => {
+                        deleted_at = self.parse_number_or_null()?;
+                    }
+                    "size" => {
+                        size = self
+                            .parse_number_or_null()?
+                            .filter(|value| *value >= 0)
+                            .map(|value| value as u64);
+                    }
+                    _ => self.skip_value(0)?,
+                }
+                self.skip_whitespace();
+                if self.expect(b',').is_some() {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Some(SafStagedEntry {
+            stage_id: stage_id?,
+            name: name?,
+            origin_uri: origin_uri?,
+            deleted_at,
+            size,
+        })
+    }
+
+    /// Parses a JSON integer or `null`. Outer `None` = malformed; inner
+    /// `None` = explicit JSON `null`.
+    fn parse_number_or_null(&mut self) -> Option<Option<i64>> {
+        self.skip_whitespace();
+        if self.peek() == Some(b'n') {
+            self.consume_literal(b"null")?;
+            return Some(None);
+        }
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        std::str::from_utf8(self.bytes.get(start..self.pos)?)
+            .ok()?
+            .parse::<i64>()
+            .ok()
+            .map(Some)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut decoded: Vec<u8> = Vec::new();
+        loop {
+            let byte = self.peek()?;
+            self.pos += 1;
+            match byte {
+                b'"' => return String::from_utf8(decoded).ok(),
+                b'\\' => {
+                    let escape = self.peek()?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => decoded.push(b'"'),
+                        b'\\' => decoded.push(b'\\'),
+                        b'/' => decoded.push(b'/'),
+                        b'b' => decoded.push(0x08),
+                        b'f' => decoded.push(0x0C),
+                        b'n' => decoded.push(b'\n'),
+                        b'r' => decoded.push(b'\r'),
+                        b't' => decoded.push(b'\t'),
+                        b'u' => {
+                            let character = self.parse_unicode_escape()?;
+                            let mut buffer = [0u8; 4];
+                            decoded
+                                .extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => decoded.push(byte),
+            }
+        }
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        let first = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&first) {
+            self.expect(b'\\')?;
+            self.expect(b'u')?;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&second) {
+                return None;
+            }
+            let code_point = 0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(code_point)
+        } else if (0xDC00..=0xDFFF).contains(&first) {
+            None
+        } else {
+            char::from_u32(first)
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let byte = self.peek()?;
+            self.pos += 1;
+            value = value * 16 + (byte as char).to_digit(16)?;
+        }
+        Some(value)
+    }
+
+    /// Skips any JSON value (for unknown keys), depth-capped.
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        const MAX_SKIP_DEPTH: usize = 16;
+        if depth > MAX_SKIP_DEPTH {
+            return None;
+        }
+        self.skip_whitespace();
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b'}').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_whitespace();
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b'}')?;
+                    return Some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.expect(b']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.expect(b',').is_some() {
+                        continue;
+                    }
+                    self.expect(b']')?;
+                    return Some(());
+                }
+            }
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            _ => self.skip_number(),
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        saw_digit.then_some(())
+    }
+}
+
 /// Finds the first free `name (n).ext` sibling not present in `taken`.
 fn free_numbered_name(name: &str, taken: &BTreeSet<String>) -> Result<String, VfsError> {
     let path = std::path::Path::new(name);
@@ -1296,12 +1817,12 @@ mod tests {
         SafMode, fd_flags, owned_fd_from_jint,
     };
     use crate::entry::{EntryKind, WatchLevel};
-    use crate::{ConflictPolicy, RemoveMode, VfsBackend, VfsError, VfsPath};
+    use crate::{ConflictPolicy, RemoveMode, TrashCaps, TrashId, VfsBackend, VfsError, VfsPath};
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::fd::{AsRawFd, IntoRawFd};
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ROOT: &str = "content://fake/tree/root";
@@ -1322,6 +1843,16 @@ mod tests {
         nodes: BTreeMap<String, Node>,
         children: BTreeMap<String, Vec<String>>,
         next: u64,
+        staged: BTreeMap<String, Staged>,
+        next_stage: u64,
+    }
+
+    #[derive(Clone)]
+    struct Staged {
+        name: String,
+        origin_uri: String,
+        deleted_at: Option<i64>,
+        content: Vec<u8>,
     }
 
     #[derive(Default)]
@@ -1338,10 +1869,34 @@ mod tests {
         temp: tempfile::TempDir,
         open_calls: AtomicUsize,
         released: Mutex<Vec<String>>,
+        staging_enabled: AtomicBool,
     }
 
     fn io_error(error: std::io::Error) -> VfsError {
         VfsError::Io(error.to_string())
+    }
+
+    fn json_escape(value: &str) -> String {
+        let mut out = String::new();
+        for c in value.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Fake parent derivation: fake child URIs are `<parent>/doc/<n>`.
+    fn fake_parent_uri(uri: &str) -> Option<String> {
+        uri.rsplit_once("/doc/").map(|(parent, _)| parent.to_owned())
     }
 
     fn safe_file_name(uri: &str) -> String {
@@ -1364,6 +1919,7 @@ mod tests {
                 temp: tempfile::tempdir().expect("temp directory"),
                 open_calls: AtomicUsize::new(0),
                 released: Mutex::new(Vec::new()),
+                staging_enabled: AtomicBool::new(true),
             };
             // The tree root is a document in its own right, not a child row
             // of itself. Register it at ROOT with an empty child list: listing
@@ -1475,6 +2031,12 @@ mod tests {
 
         fn clear_faults(&self) {
             *self.faults.lock().expect("fault lock") = Faults::default();
+        }
+
+        /// Simulates an adapter without the staging bin (the documented
+        /// permanent-delete degradation path).
+        fn disable_staging(&self) {
+            self.staging_enabled.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1639,6 +2201,139 @@ mod tests {
             let uri = self.insert(target_parent, name, SafKind::File, &content, true, true);
             Ok(uri)
         }
+
+        fn staging_available(&self) -> bool {
+            self.staging_enabled.load(Ordering::SeqCst)
+        }
+
+        fn stage_for_trash(&self, uri: &str) -> Result<String, VfsError> {
+            if !self.staging_available() {
+                return Err(VfsError::Unsupported(
+                    "staging disabled in this fake".to_owned(),
+                ));
+            }
+            self.check("stage_for_trash", Some(uri))?;
+            let mut state = self.state.lock().expect("state lock");
+            let node = state
+                .nodes
+                .get(uri)
+                .ok_or_else(|| VfsError::NotFound(uri.to_owned()))?;
+            if node.kind != SafKind::File {
+                return Err(VfsError::Unsupported(format!(
+                    "{uri}: only regular files can be staged"
+                )));
+            }
+            let staged = Staged {
+                name: node.name.clone(),
+                origin_uri: uri.to_owned(),
+                deleted_at: node.modified,
+                content: node.content.clone(),
+            };
+            state.next_stage += 1;
+            let stage_id = format!("stage-{}", state.next_stage);
+            state.staged.insert(stage_id.clone(), staged);
+            Ok(stage_id)
+        }
+
+        fn list_staging(&self) -> Result<String, VfsError> {
+            if !self.staging_available() {
+                return Err(VfsError::Unsupported(
+                    "staging disabled in this fake".to_owned(),
+                ));
+            }
+            let state = self.state.lock().expect("state lock");
+            let parts: Vec<String> = state
+                .staged
+                .iter()
+                .map(|(stage_id, entry)| {
+                    let deleted_at = entry
+                        .deleted_at
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_owned());
+                    format!(
+                        "{{\"stageId\":\"{}\",\"name\":\"{}\",\"originUri\":\"{}\",\"deletedAt\":{},\"size\":{}}}",
+                        json_escape(stage_id),
+                        json_escape(&entry.name),
+                        json_escape(&entry.origin_uri),
+                        deleted_at,
+                        entry.content.len(),
+                    )
+                })
+                .collect();
+            Ok(format!("[{}]", parts.join(",")))
+        }
+
+        fn restore_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+            if !self.staging_available() {
+                return Err(VfsError::Unsupported(
+                    "staging disabled in this fake".to_owned(),
+                ));
+            }
+            self.check("restore_staging", None)?;
+            let staged = {
+                let state = self.state.lock().expect("state lock");
+                state
+                    .staged
+                    .get(stage_id)
+                    .cloned()
+                    .ok_or_else(|| VfsError::NotFound(stage_id.to_owned()))?
+            };
+            let parent = fake_parent_uri(&staged.origin_uri).ok_or_else(|| {
+                VfsError::Io(format!("{stage_id}: cannot derive the origin parent"))
+            })?;
+            {
+                let state = self.state.lock().expect("state lock");
+                if let Some(children) = state.children.get(&parent) {
+                    for child_uri in children {
+                        if let Some(node) = state.nodes.get(child_uri)
+                            && node.name == staged.name
+                        {
+                            return Err(VfsError::Io(format!(
+                                "{stage_id}: name collision in the origin parent"
+                            )));
+                        }
+                    }
+                }
+            }
+            self.insert(
+                &parent,
+                &staged.name,
+                SafKind::File,
+                &staged.content,
+                true,
+                true,
+            );
+            self.state
+                .lock()
+                .expect("state lock")
+                .staged
+                .remove(stage_id);
+            Ok(())
+        }
+
+        fn discard_staging(&self, stage_id: &str) -> Result<(), VfsError> {
+            if !self.staging_available() {
+                return Err(VfsError::Unsupported(
+                    "staging disabled in this fake".to_owned(),
+                ));
+            }
+            self.state
+                .lock()
+                .expect("state lock")
+                .staged
+                .remove(stage_id);
+            Ok(())
+        }
+
+        fn empty_staging(&self) -> Result<(), VfsError> {
+            if !self.staging_available() {
+                return Err(VfsError::Unsupported(
+                    "staging disabled in this fake".to_owned(),
+                ));
+            }
+            self.state.lock().expect("state lock").staged.clear();
+            Ok(())
+        }
     }
 
     fn backend(jni: Arc<MemoryJni>) -> SafBackend {
@@ -1754,13 +2449,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_degrades_trash_to_delete_and_propagates_unsupported() {
+    async fn remove_trash_stages_files_and_propagates_unsupported() {
         let jni = Arc::new(MemoryJni::new());
         let backend = backend(jni.clone());
+        // Regular file + Trash: staged copy first, origin deleted after.
         backend
             .remove(&saf("alpha.txt"), RemoveMode::Trash)
             .await
-            .expect("trash degrades to SAF delete");
+            .expect("trash stages the file then deletes the origin");
+        assert!(matches!(
+            backend.metadata(&saf("alpha.txt")).await,
+            Err(VfsError::NotFound(_))
+        ));
+        let entries = backend.list_trash().await.expect("staging listing");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alpha.txt");
+        assert!(
+            entries[0].id.as_str().starts_with("staging:"),
+            "trash id must carry the staging prefix: {}",
+            entries[0].id
+        );
+        assert_eq!(entries[0].size, Some(5));
+        assert_eq!(entries[0].deleted_at, Some(1_700_000_000));
+        assert_eq!(entries[0].backend_scheme, "saf");
+
         backend
             .remove(&saf("beta"), RemoveMode::Permanent)
             .await
@@ -1779,6 +2491,126 @@ mod tests {
             backend.remove(&saf("virtual"), RemoveMode::Permanent).await,
             Err(VfsError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn staging_trash_round_trip_restores_bytes_and_discards() {
+        let backend = backend(Arc::new(MemoryJni::new()));
+        assert_eq!(backend.trash_caps(), TrashCaps::full());
+
+        backend
+            .remove(&saf("alpha.txt"), RemoveMode::Trash)
+            .await
+            .expect("stage alpha");
+        let entries = backend.list_trash().await.expect("list staging");
+        let entry = entries.first().expect("one staged entry").clone();
+
+        backend
+            .restore_trash(&entry.id)
+            .await
+            .expect("restore staged alpha");
+        let mut reader = backend
+            .open_read(&saf("alpha.txt"))
+            .await
+            .expect("restored file opens");
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).await.expect("read restored");
+        assert_eq!(content.as_slice(), b"alpha");
+        assert!(backend.list_trash().await.expect("list").is_empty());
+
+        // Trash again, then discard for good.
+        backend
+            .remove(&saf("alpha.txt"), RemoveMode::Trash)
+            .await
+            .expect("stage alpha again");
+        let entries = backend.list_trash().await.expect("list staging");
+        backend
+            .discard_trash(std::slice::from_ref(&entries[0].id))
+            .await
+            .expect("discard staged alpha");
+        assert!(backend.list_trash().await.expect("list").is_empty());
+        assert!(matches!(
+            backend.metadata(&saf("alpha.txt")).await,
+            Err(VfsError::NotFound(_))
+        ));
+
+        // Empty slice is a no-op; unknown staging ids restore as
+        // NotFound and discard idempotently; foreign ids are NotFound
+        // before anything is discarded.
+        backend
+            .discard_trash(&[])
+            .await
+            .expect("empty discard is a no-op");
+        let ghost = TrashId::new("staging:stage-ghost");
+        assert!(matches!(
+            backend.restore_trash(&ghost).await,
+            Err(VfsError::NotFound(_))
+        ));
+        backend
+            .discard_trash(std::slice::from_ref(&ghost))
+            .await
+            .expect("discard of an absent entry is idempotent");
+        assert!(matches!(
+            backend
+                .discard_trash(std::slice::from_ref(&TrashId::new("memory-trash-1")))
+                .await,
+            Err(VfsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn staging_unavailable_degrades_trash_to_permanent_delete() {
+        let jni = Arc::new(MemoryJni::new());
+        jni.disable_staging();
+        let backend = backend(jni);
+        assert_eq!(backend.trash_caps(), TrashCaps::unsupported());
+        assert!(matches!(
+            backend.list_trash().await,
+            Err(VfsError::Unsupported(_))
+        ));
+        // The documented degradation: Trash is a permanent delete, and
+        // nothing is recoverable afterwards.
+        backend
+            .remove(&saf("alpha.txt"), RemoveMode::Trash)
+            .await
+            .expect("trash degrades to permanent delete without staging");
+        assert!(matches!(
+            backend.metadata(&saf("alpha.txt")).await,
+            Err(VfsError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn staging_json_parses_strictly_and_tolerates_unknown_keys() {
+        use super::parse_staging_json;
+        let parsed = parse_staging_json(
+            r#"[{"stageId":"stage-1","name":"a \"quoted\" name.txt","originUri":"content://fake/tree/root/doc/1","deletedAt":1700000000,"size":5,"extra":[1,true]}]"#,
+        )
+        .expect("emitter shape");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].stage_id, "stage-1");
+        assert_eq!(parsed[0].name, "a \"quoted\" name.txt");
+        assert_eq!(parsed[0].deleted_at, Some(1_700_000_000));
+        assert_eq!(parsed[0].size, Some(5));
+
+        let nulls =
+            parse_staging_json(r#"[{"stageId":"s","name":"n","originUri":"u","deletedAt":null,"size":null}]"#)
+                .expect("nulls parse");
+        assert_eq!(nulls[0].deleted_at, None);
+        assert_eq!(nulls[0].size, None);
+
+        assert!(parse_staging_json("[]").expect("empty").is_empty());
+        for bad in [
+            "not json",
+            r#"[{"stageId":"s"}]"#,          // missing required keys
+            r#"[{"stageId":"s","name":"n","originUri":"u"}] trailing"#,
+            r#"[{"stageId":"s","name":}]"#,  // malformed value
+        ] {
+            assert!(
+                matches!(parse_staging_json(bad), Err(VfsError::Io(_))),
+                "payload {bad:?} must be malformed"
+            );
+        }
     }
 
     #[tokio::test]
