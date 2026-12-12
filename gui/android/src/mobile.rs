@@ -6007,10 +6007,7 @@ mod tests {
             name: String::from("cat.jpg"),
         };
         assert!(!run_trash_mutation_with(&operator, &discard));
-        assert!(run_trash_mutation_with(
-            &operator,
-            &TrashMutation::Empty
-        ));
+        assert!(run_trash_mutation_with(&operator, &TrashMutation::Empty));
         assert_eq!(
             operator.calls.borrow().clone(),
             vec![
