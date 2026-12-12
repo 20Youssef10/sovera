@@ -3086,6 +3086,11 @@ fn apply_cached_mobile(
             LocalSentinel::System => {
                 system_entry_rows(&catalogue.system, app.search(), saved_selected)
             }
+            // Unreachable: the Trash arm returned above after
+            // rendering from `TRASH_CACHE` into the trash-rows
+            // model. Trash items are never `RootRow` entries, so
+            // the only honest entries-model value here is empty.
+            LocalSentinel::Trash => Vec::new(),
         };
         let count = entries.len();
         ui.set_entries(ModelRc::new(VecModel::from(entries)));
