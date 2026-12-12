@@ -60,7 +60,9 @@ pub mod saf_fixture {
 
     use sovera_vfs::VfsBackend;
     use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
-    use sovera_vfs::{ConflictPolicy, Entry, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsError, VfsPath};
+    use sovera_vfs::{
+        ConflictPolicy, Entry, RemoveMode, TrashCaps, TrashEntry, TrashId, VfsError, VfsPath,
+    };
     use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
     use crate::FixtureWriter;
@@ -309,7 +311,8 @@ pub mod saf_fixture {
 
     /// Fake parent derivation: child URIs are `<parent>/doc/<n>`.
     fn fake_parent_uri(uri: &str) -> Option<String> {
-        uri.rsplit_once("/doc/").map(|(parent, _)| parent.to_owned())
+        uri.rsplit_once("/doc/")
+            .map(|(parent, _)| parent.to_owned())
     }
 
     fn safe_file_name(uri: &str) -> String {

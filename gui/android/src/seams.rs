@@ -1543,9 +1543,7 @@ mod tests {
 
         assert_eq!(SystemEntryState::from_wire("bogus"), None);
         assert_eq!(
-            parse_system_entries_json(
-                r#"[{"label":"X","path":"/x","state":"bogus"}]"#
-            ),
+            parse_system_entries_json(r#"[{"label":"X","path":"/x","state":"bogus"}]"#),
             None,
             "an unknown state token must not be guessed at"
         );

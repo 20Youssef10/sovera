@@ -23,12 +23,12 @@ pub use library::MediaLibraryProvider;
 
 pub use mobile::{apply_mobile_snapshot, create_mobile_ui, run_mobile};
 pub use seams::{
-    A11yActionWire, A11yHostView, A11yInjector, A11yIntentSink, JavaActivityHandle,
+    A11yActionWire, A11yHostView, A11yInjector, A11yIntentSink, InstalledApp, JavaActivityHandle,
     JavaActivitySupplier, JavaBridgeAttacher, SafHostBridge, SafMode, SafRequest, SafResult,
-    SafResultSink, SeamError, attach_java_bridge, inject_a11y, install_a11y_injector,
-    install_java_activity_supplier, install_java_bridge_attacher, install_saf_host_bridge,
-    map_a11y_intent, register_saf_host, request_saf, row_index_from_node_id, set_java_activity,
-    validated_a11y_action,
+    SafResultSink, SeamError, SystemEntry, SystemEntryState, attach_java_bridge, inject_a11y,
+    install_a11y_injector, install_java_activity_supplier, install_java_bridge_attacher,
+    install_saf_host_bridge, map_a11y_intent, register_saf_host, request_saf,
+    row_index_from_node_id, set_java_activity, validated_a11y_action,
 };
 
 slint::include_modules!();

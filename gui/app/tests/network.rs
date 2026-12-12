@@ -15,11 +15,11 @@
 
 use std::path::PathBuf;
 
-use sovera_core::roots::{
-    merge_network_locations, NetworkLocation, RootAvailability, RootEntry, RootId,
-};
 use sovera_core::Store;
-use sovera_gui::{root_id_key, GuiAction, GuiApp, NetworkCommand, NetworkRemoveConfirm};
+use sovera_core::roots::{
+    NetworkLocation, RootAvailability, RootEntry, RootId, merge_network_locations,
+};
+use sovera_gui::{GuiAction, GuiApp, NetworkCommand, NetworkRemoveConfirm, root_id_key};
 
 fn entry(id: RootId, label: &str, path: Option<&str>, availability: RootAvailability) -> RootEntry {
     RootEntry {
@@ -330,9 +330,10 @@ fn remove_is_two_step_and_confirming_removes_from_store_and_catalogue() {
     app.handle_action(GuiAction::CancelRemoveNetworkLocation);
     assert!(app.network_remove_confirm().is_none());
     assert_eq!(store.list_network_locations().unwrap().len(), 1);
-    assert!(app
-        .home_root_ids()
-        .contains(&location_id("smb://server/share")));
+    assert!(
+        app.home_root_ids()
+            .contains(&location_id("smb://server/share"))
+    );
 
     // Re-arming and confirming removes it from the store and, after
     // the drain merges the fresh list, from the catalogue too.

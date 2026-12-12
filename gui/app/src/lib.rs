@@ -192,7 +192,10 @@ pub enum GuiAction {
     /// Saves one network location from the dialog's URI and label
     /// fields. Validation lives in the state machine; the store
     /// effect is queued as a [`NetworkCommand`] for the face wiring.
-    SaveNetworkLocation { uri: String, label: String },
+    SaveNetworkLocation {
+        uri: String,
+        label: String,
+    },
     /// Closes the "Add network location" dialog, queueing nothing.
     CancelNetworkAdd,
     /// Arms the removal confirmation for the saved location with
@@ -797,20 +800,16 @@ fn drain_network_commands(app: &mut GuiApp) {
             None => (Err(String::from("store unavailable")), Vec::new()),
             Some(store) => {
                 let operation = match command {
-                    NetworkCommand::Add { uri, label } => {
-                        store.add_network_location(uri, label)
-                    }
+                    NetworkCommand::Add { uri, label } => store.add_network_location(uri, label),
                     NetworkCommand::Remove { uri } => {
                         store.remove_network_location(uri).map(|_| ())
                     }
                 };
-                match operation
-                    .map_err(|error| error.to_string())
-                    .and_then(|()| {
-                        store
-                            .list_network_locations()
-                            .map_err(|error| error.to_string())
-                    }) {
+                match operation.map_err(|error| error.to_string()).and_then(|()| {
+                    store
+                        .list_network_locations()
+                        .map_err(|error| error.to_string())
+                }) {
                     Ok(locations) => (Ok(()), locations),
                     Err(error) => (Err(error), Vec::new()),
                 }
@@ -1146,9 +1145,7 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
     // that one prefix recovers the URI verbatim, colons and all.
     if let Some(key) = command.strip_prefix("network-remove:") {
         match key.strip_prefix("network:") {
-            Some(uri) => {
-                app.handle_action(GuiAction::RequestRemoveNetworkLocation(uri.to_owned()))
-            }
+            Some(uri) => app.handle_action(GuiAction::RequestRemoveNetworkLocation(uri.to_owned())),
             None => eprintln!("sovera-gui: malformed network remove command '{command}'"),
         }
         return;

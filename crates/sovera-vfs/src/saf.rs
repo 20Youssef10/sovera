@@ -1287,10 +1287,8 @@ impl VfsBackend for SafBackend {
 
     async fn restore_trash(&self, id: &TrashId) -> Result<(), VfsError> {
         let stage_id = staging_stage_id(id)?.to_owned();
-        self.call("restore_staging", move |jni| {
-            jni.restore_staging(&stage_id)
-        })
-        .await
+        self.call("restore_staging", move |jni| jni.restore_staging(&stage_id))
+            .await
     }
 
     async fn discard_trash(&self, ids: &[TrashId]) -> Result<(), VfsError> {
@@ -1330,9 +1328,7 @@ impl VfsBackend for SafBackend {
 fn staging_stage_id(id: &TrashId) -> Result<&str, VfsError> {
     match id.as_str().strip_prefix("staging:") {
         Some(stage_id) if !stage_id.is_empty() => Ok(stage_id),
-        _ => Err(VfsError::NotFound(format!(
-            "{id}: not a SAF staging entry"
-        ))),
+        _ => Err(VfsError::NotFound(format!("{id}: not a SAF staging entry"))),
     }
 }
 
@@ -1896,7 +1892,8 @@ mod tests {
 
     /// Fake parent derivation: fake child URIs are `<parent>/doc/<n>`.
     fn fake_parent_uri(uri: &str) -> Option<String> {
-        uri.rsplit_once("/doc/").map(|(parent, _)| parent.to_owned())
+        uri.rsplit_once("/doc/")
+            .map(|(parent, _)| parent.to_owned())
     }
 
     fn safe_file_name(uri: &str) -> String {
@@ -2514,7 +2511,10 @@ mod tests {
             .await
             .expect("restored file opens");
         let mut content = Vec::new();
-        reader.read_to_end(&mut content).await.expect("read restored");
+        reader
+            .read_to_end(&mut content)
+            .await
+            .expect("read restored");
         assert_eq!(content.as_slice(), b"alpha");
         assert!(backend.list_trash().await.expect("list").is_empty());
 
@@ -2593,18 +2593,19 @@ mod tests {
         assert_eq!(parsed[0].deleted_at, Some(1_700_000_000));
         assert_eq!(parsed[0].size, Some(5));
 
-        let nulls =
-            parse_staging_json(r#"[{"stageId":"s","name":"n","originUri":"u","deletedAt":null,"size":null}]"#)
-                .expect("nulls parse");
+        let nulls = parse_staging_json(
+            r#"[{"stageId":"s","name":"n","originUri":"u","deletedAt":null,"size":null}]"#,
+        )
+        .expect("nulls parse");
         assert_eq!(nulls[0].deleted_at, None);
         assert_eq!(nulls[0].size, None);
 
         assert!(parse_staging_json("[]").expect("empty").is_empty());
         for bad in [
             "not json",
-            r#"[{"stageId":"s"}]"#,          // missing required keys
+            r#"[{"stageId":"s"}]"#, // missing required keys
             r#"[{"stageId":"s","name":"n","originUri":"u"}] trailing"#,
-            r#"[{"stageId":"s","name":}]"#,  // malformed value
+            r#"[{"stageId":"s","name":}]"#, // malformed value
         ] {
             assert!(
                 matches!(parse_staging_json(bad), Err(VfsError::Io(_))),

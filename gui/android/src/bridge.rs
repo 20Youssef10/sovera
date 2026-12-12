@@ -371,7 +371,9 @@ impl FacadeState {
         let parsed = match seams::parse_installed_apps_json(&payload) {
             Some(apps) => apps,
             None => {
-                eprintln!("sovera-gui-android: installed-apps snapshot malformed; treating as empty");
+                eprintln!(
+                    "sovera-gui-android: installed-apps snapshot malformed; treating as empty"
+                );
                 Vec::new()
             }
         };
