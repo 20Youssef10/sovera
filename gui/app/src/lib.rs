@@ -1315,7 +1315,7 @@ fn apply_trash_op_result(
     trash_state: &SharedTrashState,
     cache: &SharedDirectoryCache,
     command: TrashCommand,
-    result: (Result<(), String>, TrashListingResult),
+    result: preview::TrashOpOutcome,
 ) {
     let Some(ui) = weak.upgrade() else {
         return;

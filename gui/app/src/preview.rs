@@ -337,17 +337,18 @@ pub fn trash_listing() -> Result<(Vec<TrashEntryView>, TrashCaps), String> {
     Ok((entries.iter().map(TrashEntryView::from).collect(), caps))
 }
 
+/// Outcome of one queued trash operation plus the re-listing taken
+/// after it: `(operation result, listing result)`. Named so neither
+/// the worker nor its UI-thread handler annotates the nested tuple
+/// inline (`clippy::type_complexity`).
+pub type TrashOpOutcome = (Result<(), String>, Result<(Vec<TrashEntryView>, TrashCaps), String>);
+
 /// Runs one queued trash command against the backend, then re-lists.
 ///
 /// Must be called from a worker thread: it blocks on the shared runtime.
 /// The operation result and the listing result travel together so a
 /// failed operation still refreshes the mirror from backend truth.
-pub fn trash_op_and_list(
-    command: &TrashCommand,
-) -> (
-    Result<(), String>,
-    Result<(Vec<TrashEntryView>, TrashCaps), String>,
-) {
+pub fn trash_op_and_list(command: &TrashCommand) -> TrashOpOutcome {
     let result = trash_op(command);
     (result, trash_listing())
 }
