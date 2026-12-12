@@ -3556,7 +3556,8 @@ mod tests {
     }
 
     fn android_backend(jni: &Arc<MemoryJni>, roots: &[&str]) -> SafBackend {
-        let backend = SafBackend::new(Arc::clone(jni), SafCaps::all());
+        let jni: Arc<MemoryJni> = Arc::clone(jni);
+        let backend = SafBackend::new(jni, SafCaps::all());
         for root in roots {
             backend.register_root(root).expect("register android root");
         }
