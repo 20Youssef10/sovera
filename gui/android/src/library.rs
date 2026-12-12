@@ -69,7 +69,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
 use sovera_core::library::{
-    LibraryCollection, LibraryItem, LibraryPage, LibraryProvider, DEFAULT_LIBRARY_PAGE_LIMIT,
+    DEFAULT_LIBRARY_PAGE_LIMIT, LibraryCollection, LibraryItem, LibraryPage, LibraryProvider,
 };
 use sovera_vfs::VfsError;
 
