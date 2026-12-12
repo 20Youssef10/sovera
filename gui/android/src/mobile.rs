@@ -1007,7 +1007,7 @@ fn glyph_for_root(id: &RootId) -> &'static str {
         RootId::Music => "♪",
         RootId::Videos => "▶",
         RootId::Trash => "♺",
-        RootId::Network => "◎",
+        RootId::Network | RootId::NetworkLocation { .. } => "◎",
         RootId::Volume { .. } => "▦",
         RootId::AndroidPrimary => "▦",
         RootId::AndroidAppStorage => "▥",
@@ -1027,6 +1027,7 @@ fn availability_detail(entry: &RootEntry) -> String {
         RootAvailability::Revoked => String::from("Grant revoked"),
         RootAvailability::Missing => String::from("Not found"),
         RootAvailability::Unmounted => String::from("Not mounted"),
+        RootAvailability::UnsupportedProtocol => String::from("Unsupported protocol"),
     }
 }
 
@@ -2655,6 +2656,27 @@ mod tests {
         assert_eq!(rows[6].label.as_str(), "System");
         assert_eq!(rows[6].detail_text.as_str(), "Not available yet");
         assert_eq!(rows[8].detail_text.as_str(), "Not available yet");
+    }
+
+    #[test]
+    fn network_location_rows_use_network_glyph_and_protocol_detail() {
+        // Saved network locations (core `NetworkLocation`) share the
+        // Network singleton's glyph, and an unsupported scheme says
+        // so in its subline instead of reading as an empty folder.
+        let location = RootId::NetworkLocation {
+            uri: String::from("smb://server/share"),
+        };
+        assert_eq!(glyph_for_root(&location), glyph_for_root(&RootId::Network));
+        let entry = fixture_entry(
+            location,
+            "Share",
+            None,
+            RootAvailability::UnsupportedProtocol,
+        );
+        assert_eq!(availability_detail(&entry), "Unsupported protocol");
+        let row = catalogue_row(&entry, None);
+        assert_eq!(row.detail_text.as_str(), "Unsupported protocol");
+        assert_eq!(row.glyph.as_str(), glyph_for_root(&RootId::Network));
     }
 
     #[test]

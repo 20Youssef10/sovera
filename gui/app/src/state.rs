@@ -61,6 +61,7 @@ fn primary_folder_order(id: &RootId) -> Option<usize> {
         RootId::Videos => Some(6),
         RootId::Trash
         | RootId::Network
+        | RootId::NetworkLocation { .. }
         | RootId::Volume { .. }
         | RootId::AndroidPrimary
         | RootId::AndroidAppStorage
@@ -82,6 +83,11 @@ fn root_label(id: &RootId) -> String {
         RootId::Videos => String::from("Videos"),
         RootId::Trash => String::from("Recycle Bin"),
         RootId::Network => String::from("Network"),
+        // Saved network locations have no catalogue entry in the
+        // not-found path that uses this label, so the stored URI is
+        // the label verbatim (core uses the same fallback); the
+        // entry-carried label wins whenever an entry exists.
+        RootId::NetworkLocation { uri } => uri.clone(),
         RootId::Volume { mount_point } => mount_point.clone(),
         // Android entries never appear in the desktop catalogue; these
         // labels only keep the match exhaustive for the Android slice.

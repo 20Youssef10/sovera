@@ -314,7 +314,7 @@ fn glyph_for(id: &RootId) -> &'static str {
         RootId::Music => "♪",
         RootId::Videos => "▶",
         RootId::Trash => "♺",
-        RootId::Network => "◎",
+        RootId::Network | RootId::NetworkLocation { .. } => "◎",
         RootId::Volume { .. } => "▦",
         // Android entries never appear in the desktop catalogue; these
         // glyphs only keep the match exhaustive for the Android slice.
