@@ -24,10 +24,11 @@ use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
     configure_a11y, default_root_path, installed_apps_json, jni_entry_points,
-    media_permissions_json, register_android_saf, request_media_permissions, request_open_tree,
-    request_tree_grant, set_facade, system_entries_json, volumes_json,
+    media_delete_request, media_permissions_json, media_trash_request, register_android_saf,
+    request_media_permissions, request_open_tree, request_tree_grant, set_facade,
+    system_entries_json, volumes_json,
 };
-use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
+use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsBackend, VfsError, VfsPath};
 
 use crate::{mobile, seams};
 
@@ -63,9 +64,11 @@ pub(crate) enum UiCommand {
         grant_results: Vec<i32>,
     },
     /// MediaStore consent-dialog outcome (`kind` is `trash`/`restore`/
-    /// `delete`, `success` is `RESULT_OK` only); status surface only in
-    /// this slice — consumer wiring (cache invalidation, recycle-bin
-    /// presentation) lands with the frontend slice.
+    /// `delete`, `success` is `RESULT_OK` only); status surface here.
+    /// Backend consumers re-list through `FacadeState::trash_listing`
+    /// after a success (on `RESULT_OK` the consented operation has
+    /// completely finished, per the official `MediaStore` reference);
+    /// Recycle Bin presentation lands with the frontend slice.
     ConsentResult { kind: String, success: bool },
     /// Navigate to an already-validated path.
     Open(String),
@@ -89,6 +92,14 @@ const NO_FOLDER_HINT: &str = "No folder picked: browsing the app folder only";
 /// one. SAF grants need no manifest permission, so nothing here changes
 /// the permission surface.
 const SAF_PERSISTED_GRANT_BUDGET: usize = 512;
+
+/// Row cap for the MediaStore half of [`FacadeState::trash_listing`]:
+/// the Java side defaults `limit <= 0` to 512 (`MediaBridge`
+/// `DEFAULT_LIMIT`, mirroring the core library page default) and
+/// clamps to its own hard bound, so 512 here keeps the listing page
+/// sized like a library page. The Java `queryTrashed` merge truncates
+/// to the same limit after its modified-descending sort.
+const TRASH_MEDIA_LIMIT: i32 = 512;
 
 /// Send + Sync state behind [`SoveraJniFacade`]. No Slint types live here.
 pub(crate) struct FacadeState {
@@ -410,6 +421,215 @@ impl FacadeState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(parsed.clone());
         parsed
+    }
+
+    /// The unified mobile Recycle Bin listing: SAF staging entries
+    /// merged with MediaStore trashed items, newest first.
+    ///
+    /// Each source fails independently and is reported honestly in
+    /// [`seams::MobileTrashListing`]: a failing source leaves the
+    /// other source's items in place with its own `available` flag
+    /// `false`, so "unavailable" is never presented as "empty bin".
+    /// This method therefore has no `Err` case — partial failure is
+    /// data, not an error.
+    ///
+    /// The staged half reads through the synchronous
+    /// [`SafJni::list_staging`] call this facade already owns
+    /// (`self.saf_jni`, the same adapter `SafBackend::list_trash`
+    /// wraps): the trait's `TrashEntry` drops the sidecar's
+    /// `originUri` and hides the stage id behind the `TrashId`, both
+    /// of which [`seams::MobileTrashItem::Staged`] carries, so the
+    /// listing parses the staging JSON directly (pure parser:
+    /// `seams::parse_staging_json`). The media half runs the Java
+    /// `queryTrashed` union (`QUERY_ARG_MATCH_TRASHED = MATCH_ONLY`,
+    /// API 30+; below that the Java side returns an honest empty
+    /// page — as does the JNI wrapper while detached, so a pre-attach
+    /// listing may report the media source available-but-empty) through
+    /// the library payload parser, which keeps only rows recorded as
+    /// trashed.
+    ///
+    /// Blocking JNI/provider work: call off the UI thread (the
+    /// listing workers in `mobile` are the intended callers). URIs
+    /// and paths never reach the log (SAF-3) — failures are logged as
+    /// fixed phrases only.
+    pub fn trash_listing(&self) -> seams::MobileTrashListing {
+        let staged = self.staged_trash_items();
+        let media = self.trashed_media_items(TRASH_MEDIA_LIMIT);
+        seams::MobileTrashListing::assemble(staged, media)
+    }
+
+    /// The staged half of [`FacadeState::trash_listing`]: `Some`
+    /// items for an available source (possibly an empty bin),
+    /// `None` when the staging call or its parsing failed.
+    fn staged_trash_items(&self) -> Option<Vec<seams::MobileTrashItem>> {
+        let payload = match self.saf_jni.list_staging() {
+            Ok(payload) => payload,
+            Err(_) => {
+                eprintln!("sovera-gui-android: staged trash listing unavailable");
+                return None;
+            }
+        };
+        match seams::parse_staging_json(&payload) {
+            Some(items) => Some(items),
+            None => {
+                eprintln!(
+                    "sovera-gui-android: staged trash listing malformed; \
+                     treating the staged source as unavailable"
+                );
+                None
+            }
+        }
+    }
+
+    /// The MediaStore half of [`FacadeState::trash_listing`]: `Some`
+    /// items for an available source (possibly an empty bin),
+    /// `None` on a security refusal or a malformed payload.
+    fn trashed_media_items(&self, limit: i32) -> Option<Vec<seams::MobileTrashItem>> {
+        let payload = crate::library::fetch_media_trashed(limit);
+        match crate::library::trashed_items_from_payload(&payload) {
+            crate::library::TrashedPayload::Items(items) => Some(items),
+            crate::library::TrashedPayload::SecurityRefused => {
+                eprintln!(
+                    "sovera-gui-android: media trash listing refused (permission); \
+                     treating the media source as unavailable"
+                );
+                None
+            }
+            crate::library::TrashedPayload::Malformed => {
+                eprintln!(
+                    "sovera-gui-android: media trash listing malformed; \
+                     treating the media source as unavailable"
+                );
+                None
+            }
+        }
+    }
+
+    /// Launches the MediaStore trash consent dialog for `uris`
+    /// (`MediaStore.createTrashRequest(resolver, uris, true)` on the
+    /// Java side).
+    ///
+    /// The batch is validated by `seams::consent_uris_csv` (non-empty,
+    /// plain `content://` URIs only, at most
+    /// [`seams::MAX_CONSENT_URIS`] — the API 36 per-request cap the
+    /// Java side enforces again) and refused without launching when
+    /// invalid; larger selections are the caller's to chunk, never
+    /// silently truncated here.
+    ///
+    /// Returns `true` only when the dialog was launched or posted.
+    /// The outcome arrives asynchronously as
+    /// `UiCommand::ConsentResult { kind: "trash", success }`: on
+    /// `RESULT_OK` the items are already trashed (the official
+    /// reference: the operation has completely finished before the
+    /// result is delivered), so callers re-list via
+    /// [`FacadeState::trash_listing`] after a success status. URIs
+    /// are never logged.
+    pub fn trash_media(&self, uris: &[String]) -> bool {
+        self.launch_trash_consent(uris, true)
+    }
+
+    /// Launches the MediaStore restore consent dialog for `uris`
+    /// (the same `createTrashRequest` with `value = false`: on
+    /// approval `IS_TRASHED` is cleared). Same validation, return
+    /// value and asynchronous `ConsentResult { kind: "restore" }`
+    /// contract as [`FacadeState::trash_media`].
+    pub fn restore_media(&self, uris: &[String]) -> bool {
+        self.launch_trash_consent(uris, false)
+    }
+
+    /// Launches the MediaStore permanent-delete consent dialog for
+    /// `uris` (`MediaStore.createDeleteRequest(resolver, uris)`; on
+    /// approval the provider deletes the items before the result is
+    /// delivered). Same validation and return-value contract as
+    /// [`FacadeState::trash_media`]; the outcome kind is `"delete"`.
+    pub fn delete_media(&self, uris: &[String]) -> bool {
+        let Some(csv) = seams::consent_uris_csv(uris) else {
+            eprintln!(
+                "sovera-gui-android: media delete request refused \
+                 (empty, invalid or oversized URI list)"
+            );
+            return false;
+        };
+        media_delete_request(&csv)
+    }
+
+    /// Shared trash/restore launcher behind
+    /// [`FacadeState::trash_media`] / [`FacadeState::restore_media`].
+    fn launch_trash_consent(&self, uris: &[String], trash: bool) -> bool {
+        let Some(csv) = seams::consent_uris_csv(uris) else {
+            eprintln!(
+                "sovera-gui-android: media trash/restore request refused \
+                 (empty, invalid or oversized URI list)"
+            );
+            return false;
+        };
+        media_trash_request(&csv, trash)
+    }
+
+    /// Restores one staged entry to its recorded origin (create +
+    /// copy + size-verify + staging cleanup on the Java side),
+    /// delegating to the `SafBackend` trash trait with the exact
+    /// `staging:<stageId>` `TrashId` encoding `saf.rs` defines
+    /// (built by `seams::staged_trash_id`).
+    ///
+    /// Returns `true` only when the restore completed; `false` for
+    /// a malformed stage id, a missing backend, or any backend
+    /// refusal (a name collision at the origin keeps the staged
+    /// entry). Blocking: the restore streams the staged payload, so
+    /// call off the UI thread and outside any Tokio runtime (a fresh
+    /// current-thread runtime is built per call, as in
+    /// `release_dropped_roots`). The stage id is never logged.
+    pub fn restore_staged(&self, stage_id: &str) -> bool {
+        let Some(id) = seams::staged_trash_id(stage_id) else {
+            eprintln!("sovera-gui-android: staged restore refused (invalid stage id)");
+            return false;
+        };
+        let Some(backend) = self.backend() else {
+            eprintln!("sovera-gui-android: staged restore unavailable (no SAF backend)");
+            return false;
+        };
+        let done = block_on_trash_operation(backend.restore_trash(&id));
+        if !done {
+            eprintln!("sovera-gui-android: restoring a staged entry failed");
+        }
+        done
+    }
+
+    /// Permanently purges one staged entry (payload + sidecar),
+    /// delegating to `SafBackend::discard_trash` with the `staging:`
+    /// `TrashId` encoding. Same validation, blocking and logging
+    /// contract as [`FacadeState::restore_staged`].
+    pub fn discard_staged(&self, stage_id: &str) -> bool {
+        let Some(id) = seams::staged_trash_id(stage_id) else {
+            eprintln!("sovera-gui-android: staged discard refused (invalid stage id)");
+            return false;
+        };
+        let Some(backend) = self.backend() else {
+            eprintln!("sovera-gui-android: staged discard unavailable (no SAF backend)");
+            return false;
+        };
+        let done = block_on_trash_operation(backend.discard_trash(std::slice::from_ref(&id)));
+        if !done {
+            eprintln!("sovera-gui-android: discarding a staged entry failed");
+        }
+        done
+    }
+
+    /// Permanently purges every staged entry, delegating to
+    /// `SafBackend::empty_trash`. Same blocking contract as
+    /// [`FacadeState::restore_staged`]; `true` only when the staging
+    /// bin is empty afterwards. MediaStore trash is untouched (the
+    /// system owns its expiry and its consent-gated deletes).
+    pub fn empty_staged(&self) -> bool {
+        let Some(backend) = self.backend() else {
+            eprintln!("sovera-gui-android: emptying staged trash unavailable (no SAF backend)");
+            return false;
+        };
+        let done = block_on_trash_operation(backend.empty_trash());
+        if !done {
+            eprintln!("sovera-gui-android: emptying the staged trash failed");
+        }
+        done
     }
 
     fn roots(&self) -> BTreeSet<String> {
@@ -808,6 +1028,28 @@ fn release_dropped_roots(backend: SafBackend, dropped: Vec<String>) {
     });
 }
 
+/// Drives one `SafBackend` trash operation to completion on a fresh
+/// current-thread runtime, mirroring `release_dropped_roots`'s
+/// block-on pattern. The staged-action APIs are synchronous by
+/// contract (their `bool` means "completed"), so this blocks the
+/// calling thread — callers must be worker threads, never the Slint
+/// UI thread (a restore streams a whole staged payload). Any
+/// failure — runtime build or backend refusal — reads as `false`;
+/// the caller logs a fixed phrase, never the stage id or an error
+/// string that might carry a URI (SAF-3).
+fn block_on_trash_operation<Fut>(operation: Fut) -> bool
+where
+    Fut: std::future::Future<Output = Result<(), VfsError>>,
+{
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(operation).is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Applies one queued command. Called only on the Slint UI thread.
 pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCommand) {
     match command {
@@ -923,9 +1165,11 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
             }
         }
         UiCommand::ConsentResult { kind, success } => {
-            // Status surface only (this slice): the honest outcome line.
-            // Consumer wiring (recycle-bin cache invalidation, provider
-            // list refresh) is the next slice's work.
+            // Status surface: the honest outcome line. Backend
+            // consumers re-list through `FacadeState::trash_listing`
+            // after a success (RESULT_OK means the consented
+            // operation has already finished); Recycle Bin
+            // presentation/cache wiring is the frontend slice.
             app.set_status(seams::consent_status(&kind, success));
         }
         UiCommand::StatusHint(text) => app.set_status(text),

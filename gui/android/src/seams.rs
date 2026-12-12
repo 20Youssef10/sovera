@@ -33,7 +33,7 @@ use sovera_a11y::{
 };
 use sovera_core::RootId;
 use sovera_gui::{GuiAction, a11y_intent_for_gui_action};
-use sovera_vfs::SafCaps;
+use sovera_vfs::{SafCaps, TrashId};
 
 /// Opaque, safe handle for the Android host `View` supplied by `A11yBridge`.
 ///
@@ -629,6 +629,305 @@ pub fn consent_status(kind: &str, success: bool) -> &'static str {
     }
 }
 
+/// Per-request URI cap for the MediaStore batch consent APIs.
+///
+/// Official `MediaStore.createTrashRequest` / `createDeleteRequest`
+/// reference (developer.android.com, re-verified for this slice): when
+/// targeting API 36 (`Build.VERSION_CODES.BAKLAVA`) and above, at most
+/// 2,000 URIs may be sent per request, and sending more raises
+/// `IllegalArgumentException`. The Java `MediaBridge` enforces the same
+/// cap in `parseUriCsv` (`MAX_CONSENT_URIS`); this Rust-side check is the
+/// double guard so an oversized batch is refused here rather than
+/// silently truncated — callers chunk larger selections themselves.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const MAX_CONSENT_URIS: usize = 2000;
+
+/// One item in the unified mobile Recycle Bin listing (04 §5: the
+/// MediaStore bin and the SAF staging bin presented as one destination).
+///
+/// The two kinds stay distinct variants because their actions differ:
+/// [`Staged`](MobileTrashItem::Staged) items restore/discard through the
+/// `SafBackend` staging bin by stage id, while
+/// [`Media`](MobileTrashItem::Media) items restore/delete only through
+/// the system MediaStore consent dialog (see `FacadeState` in
+/// `bridge.rs`). URIs and paths carried here are opaque tokens for the
+/// owning backend: they are never logged (SAF-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub enum MobileTrashItem {
+    /// An item in the app-private SAF staging bin (Bin 2: payload plus
+    /// JSON sidecar under `.sovera-trash`, listed by
+    /// `SafBridge.listStaging()`).
+    Staged {
+        /// Stage id issued at staging time (the payload/sidecar stem).
+        stage_id: String,
+        /// Display name recorded at staging time.
+        name: String,
+        /// Opaque `content://` URI of the origin document, recorded in
+        /// the sidecar at staging time. Internal only: restore routes
+        /// by stage id, never by a reconstructed path.
+        origin_uri: String,
+        /// Deletion time as Unix seconds, when the sidecar carried a
+        /// normalisable one (pre-epoch values read as unknown, matching
+        /// `SafBackend::list_trash`).
+        deleted_at: Option<i64>,
+        /// Staged size in bytes as recorded at staging time; `None`
+        /// means unknown, never zero.
+        size: Option<u64>,
+    },
+    /// A trashed media item (Bin 1: `MediaColumns.IS_TRASHED = 1`,
+    /// queried by the Java `MediaBridge.queryTrashed` with
+    /// `QUERY_ARG_MATCH_TRASHED = MATCH_ONLY` — official reference:
+    /// trashed items are filtered away by default and `MATCH_ONLY`
+    /// keeps exactly the trashed rows; API 30+ only).
+    Media {
+        /// Content URI of the media item (the consent-dialog token).
+        uri: String,
+        /// The verbatim `DATA` path, when the provider reported one.
+        path: Option<String>,
+        /// Display name (`DISPLAY_NAME`); falls back to the last path
+        /// segment when the provider sent an empty name (the library
+        /// mapping rule in `library.rs`).
+        name: String,
+        /// Size in bytes (0 when the provider column was null).
+        size: u64,
+        /// `DATE_MODIFIED` in Unix seconds, when reported.
+        modified: Option<i64>,
+    },
+}
+
+impl MobileTrashItem {
+    /// The timestamp the merged listing sorts by: `deleted_at` for
+    /// staged items, `modified` for media items. `None` (unknown)
+    /// sorts last.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn timestamp(&self) -> Option<i64> {
+        match self {
+            Self::Staged { deleted_at, .. } => *deleted_at,
+            Self::Media { modified, .. } => *modified,
+        }
+    }
+
+    /// The display name of the item.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Staged { name, .. } => name,
+            Self::Media { name, .. } => name,
+        }
+    }
+
+    /// Stable identity used only as the final sort tie-break: the
+    /// stage id for staged items, the content URI for media items.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn sort_id(&self) -> &str {
+        match self {
+            Self::Staged { stage_id, .. } => stage_id,
+            Self::Media { uri, .. } => uri,
+        }
+    }
+
+    /// Source rank for sort tie-breaks: staged items before media
+    /// items when timestamp and name are equal.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn source_rank(&self) -> u8 {
+        match self {
+            Self::Staged { .. } => 0,
+            Self::Media { .. } => 1,
+        }
+    }
+}
+
+/// The unified mobile Recycle Bin listing with honest per-source
+/// availability.
+///
+/// Either source may fail independently (staging detached, media
+/// permission refused, malformed payload): the other source's items
+/// are still returned and the failing source reports `available ==
+/// false`, so the face can show a partial listing labelled as such
+/// instead of confusing "unavailable" with "empty bin". On host
+/// builds (no JNI bridge) the honest answer is [`Self::unavailable`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct MobileTrashListing {
+    /// Merged items, newest first (see [`merge_mobile_trash`]).
+    pub items: Vec<MobileTrashItem>,
+    /// Whether the SAF staging source produced a listing (an empty
+    /// bin counts as available; a detached or malformed source does
+    /// not).
+    pub staged_available: bool,
+    /// Whether the MediaStore source produced a listing (the
+    /// `{"error":"security"}` marker and malformed payloads count as
+    /// unavailable, never as an empty bin).
+    pub media_available: bool,
+}
+
+impl MobileTrashListing {
+    /// Assembles a listing from the two source results: `Some` is an
+    /// available source (possibly empty), `None` an unavailable one.
+    /// Items are merged newest-first by [`merge_mobile_trash`].
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn assemble(
+        staged: Option<Vec<MobileTrashItem>>,
+        media: Option<Vec<MobileTrashItem>>,
+    ) -> Self {
+        let staged_available = staged.is_some();
+        let media_available = media.is_some();
+        Self {
+            items: merge_mobile_trash(staged.unwrap_or_default(), media.unwrap_or_default()),
+            staged_available,
+            media_available,
+        }
+    }
+
+    /// The no-source answer: no JNI bridge (host builds), or every
+    /// source unavailable. Empty and unavailable, never a claim that
+    /// either bin is empty.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn unavailable() -> Self {
+        Self {
+            items: Vec::new(),
+            staged_available: false,
+            media_available: false,
+        }
+    }
+}
+
+/// Merges the staged and media trash items into one newest-first list
+/// (pure; the ordering the Recycle Bin face renders).
+///
+/// Primary key: timestamp descending (`deleted_at` / `modified`),
+/// with unknown timestamps last. Ties break deterministically by
+/// name ascending, then staged before media, then stage id / content
+/// URI ascending, so equal-timestamp items never swap between
+/// listings.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn merge_mobile_trash(
+    staged: Vec<MobileTrashItem>,
+    media: Vec<MobileTrashItem>,
+) -> Vec<MobileTrashItem> {
+    let mut items = staged;
+    items.extend(media);
+    items.sort_by(|left, right| {
+        right
+            .timestamp()
+            .cmp(&left.timestamp())
+            .then_with(|| left.name().cmp(right.name()))
+            .then_with(|| left.source_rank().cmp(&right.source_rank()))
+            .then_with(|| left.sort_id().cmp(right.sort_id()))
+    });
+    items
+}
+
+/// Whether `uri` may travel in a MediaStore consent batch: a non-trivial
+/// `content://` URI with no comma (the CSV separator) and no whitespace
+/// or control characters. Provider item URIs never contain those; a
+/// comma would smuggle a second URI into the Java-side CSV split.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn consent_uri_valid(uri: &str) -> bool {
+    uri.strip_prefix("content://")
+        .is_some_and(|rest| !rest.is_empty())
+        && !uri.contains(',')
+        && !uri
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+/// Validates a consent batch and joins it into the comma-separated form
+/// the Java `MediaBridge.createTrashRequest` / `createDeleteRequest`
+/// statics consume.
+///
+/// Returns `None` — the caller must refuse without launching — when the
+/// batch is empty, exceeds [`MAX_CONSENT_URIS`], or contains any URI
+/// that is not a plain `content://` URI (see `consent_uri_valid`). The
+/// Java side re-validates identically (scheme, cap); this is the
+/// Rust-side double guard, and neither layer logs a URI.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn consent_uris_csv(uris: &[String]) -> Option<String> {
+    if uris.is_empty() || uris.len() > MAX_CONSENT_URIS {
+        return None;
+    }
+    if !uris.iter().all(|uri| consent_uri_valid(uri)) {
+        return None;
+    }
+    Some(uris.join(","))
+}
+
+/// TrashId prefix for SAF staging entries, exactly as `SafBackend`
+/// mints them in `crates/sovera-vfs/src/saf.rs` (`list_trash` builds
+/// `TrashId::new(format!("staging:{}", entry.stage_id))` and
+/// `staging_stage_id` strips the same prefix). This consumer reuses
+/// that encoding; it must never invent a second one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const SAF_STAGING_TRASH_ID_PREFIX: &str = "staging:";
+
+/// Whether `stage_id` has the shape `SafBridge` issues and accepts
+/// (`stage-<millis>-<uuid>`; see `SafBridge.validStageId`): 1–128
+/// characters from `[A-Za-z0-9._-]`, never containing `..` (hence
+/// never a path separator or parent reference). Anything else cannot
+/// name a staged entry and is refused before any backend call.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn is_valid_stage_id(stage_id: &str) -> bool {
+    !stage_id.is_empty()
+        && stage_id.len() <= 128
+        && !stage_id.contains("..")
+        && stage_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+}
+
+/// Builds the `SafBackend` [`TrashId`] for one staged entry, using the
+/// exact `staging:<stageId>` encoding `saf.rs` defines (see
+/// [`SAF_STAGING_TRASH_ID_PREFIX`]).
+///
+/// Returns `None` unless `stage_id` passes [`is_valid_stage_id`]: a
+/// malformed id can never name a staged entry, so the caller refuses
+/// instead of handing the backend a foreign-shaped id.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn staged_trash_id(stage_id: &str) -> Option<TrashId> {
+    is_valid_stage_id(stage_id)
+        .then(|| TrashId::new(format!("{SAF_STAGING_TRASH_ID_PREFIX}{stage_id}")))
+}
+
+/// Parses the `SafJni::list_staging()` payload
+/// `[{"stageId":String,"name":String,"originUri":String,"deletedAt":number|null,"size":number|null}, ...]`
+/// (the `SafBridge.listStaging()` JSON sidecars) into staged
+/// [`MobileTrashItem`]s.
+///
+/// All-or-nothing, mirroring `parse_installed_apps_json` here and
+/// `parse_staging_json` in `saf.rs` (same emitter shape): `"[]"`/empty
+/// yields `Some(vec![])`; any malformation (missing required key, bad
+/// escape, trailing garbage) yields `None` so the caller marks the
+/// staged source unavailable instead of guessing rows. Unknown keys
+/// are skipped. A negative `size` reads as unknown (`None`, never a
+/// fabricated zero) and a pre-epoch `deletedAt` likewise — the same
+/// normalisation `SafBackend::list_trash` applies to `TrashEntry`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn parse_staging_json(payload: &str) -> Option<Vec<MobileTrashItem>> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Some(Vec::new());
+    }
+    let mut parser = FlatParser::new(trimmed);
+    parser.skip_whitespace();
+    parser.expect(b'[')?;
+    parser.skip_whitespace();
+    let mut items = Vec::new();
+    if parser.expect(b']').is_none() {
+        loop {
+            items.push(parser.parse_staged_entry()?);
+            parser.skip_whitespace();
+            if parser.expect(b',').is_some() {
+                continue;
+            }
+            parser.expect(b']')?;
+            break;
+        }
+    }
+    parser.skip_whitespace();
+    parser.at_end().then_some(items)
+}
+
 /// Minimal strict JSON cursor for the fixed Apps/System payload shapes,
 /// mirroring the MediaStore parser in `library.rs`: standard escapes
 /// including `\uXXXX` surrogate pairs, raw control characters are
@@ -745,6 +1044,86 @@ impl<'a> FlatParser<'a> {
             path: path?,
             state: SystemEntryState::from_wire(&state?)?,
         })
+    }
+
+    fn parse_staged_entry(&mut self) -> Option<MobileTrashItem> {
+        self.skip_whitespace();
+        self.expect(b'{')?;
+        let (mut stage_id, mut name, mut origin_uri) = (None, None, None);
+        let mut deleted_at: Option<i64> = None;
+        let mut size: Option<u64> = None;
+        self.skip_whitespace();
+        if self.expect(b'}').is_none() {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                match key.as_str() {
+                    // The three identity fields are required: without
+                    // them the row cannot be restored or labelled, so
+                    // the whole payload is malformed (the Java listing
+                    // already skips sidecars missing name/origin).
+                    "stageId" => stage_id = Some(self.parse_string()?),
+                    "name" => name = Some(self.parse_string()?),
+                    "originUri" => origin_uri = Some(self.parse_string()?),
+                    // Raw pass-through here; the pre-epoch filter is
+                    // applied when the item is built below (mirroring
+                    // `SafBackend::list_trash`).
+                    "deletedAt" => {
+                        deleted_at = self.parse_number_or_null()?;
+                    }
+                    "size" => {
+                        size = self
+                            .parse_number_or_null()?
+                            .filter(|value| *value >= 0)
+                            .map(|value| value as u64);
+                    }
+                    _ => self.skip_value(0)?,
+                }
+                self.skip_whitespace();
+                if self.expect(b',').is_some() {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Some(MobileTrashItem::Staged {
+            stage_id: stage_id?,
+            name: name?,
+            origin_uri: origin_uri?,
+            deleted_at: deleted_at.filter(|value| *value >= 0),
+            size,
+        })
+    }
+
+    /// Parses a JSON integer or `null`. Outer `None` = malformed;
+    /// inner `None` = explicit JSON `null`. Fractions/exponents are
+    /// malformed here (the Java emitters write integers).
+    fn parse_number_or_null(&mut self) -> Option<Option<i64>> {
+        self.skip_whitespace();
+        if self.peek() == Some(b'n') {
+            self.consume_literal(b"null")?;
+            return Some(None);
+        }
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        std::str::from_utf8(self.bytes.get(start..self.pos)?)
+            .ok()?
+            .parse::<i64>()
+            .ok()
+            .map(Some)
     }
 
     /// Parses a JSON string or `null`. Outer `None` = malformed; inner
@@ -1569,6 +1948,203 @@ mod tests {
             "Delete request was cancelled or refused"
         );
         assert!(!consent_status("bogus", false).contains("Moved"));
+    }
+
+    #[test]
+    fn merge_mobile_trash_sorts_newest_first_with_none_last_and_stable_ties() {
+        let staged = |stage_id: &str, name: &str, deleted_at: Option<i64>| MobileTrashItem::Staged {
+            stage_id: stage_id.to_owned(),
+            name: name.to_owned(),
+            origin_uri: format!("content://docs/document/{stage_id}"),
+            deleted_at,
+            size: Some(1),
+        };
+        let media = |uri: &str, name: &str, modified: Option<i64>| MobileTrashItem::Media {
+            uri: uri.to_owned(),
+            path: None,
+            name: name.to_owned(),
+            size: 1,
+            modified,
+        };
+
+        // Newest first across both sources; unknown timestamps last.
+        let merged = merge_mobile_trash(
+            vec![
+                staged("stage-2", "b.txt", Some(200)),
+                staged("stage-1", "a.txt", None),
+            ],
+            vec![
+                media("content://m/2", "z.txt", Some(300)),
+                media("content://m/1", "a.txt", Some(200)),
+            ],
+        );
+        let order: Vec<&str> = merged.iter().map(MobileTrashItem::name).collect();
+        assert_eq!(order, ["z.txt", "a.txt", "b.txt", "a.txt"]);
+
+        // Equal timestamp and name: staged before media, then stage
+        // id ascending — a total, deterministic order.
+        let merged = merge_mobile_trash(
+            vec![
+                staged("stage-2", "x.txt", Some(5)),
+                staged("stage-1", "x.txt", Some(5)),
+            ],
+            vec![media("content://m/1", "x.txt", Some(5))],
+        );
+        let kinds: Vec<&str> = merged
+            .iter()
+            .map(|item| match item {
+                MobileTrashItem::Staged { stage_id, .. } => stage_id.as_str(),
+                MobileTrashItem::Media { uri, .. } => uri.as_str(),
+            })
+            .collect();
+        assert_eq!(kinds, ["stage-1", "stage-2", "content://m/1"]);
+    }
+
+    #[test]
+    fn trash_listing_assemble_reports_partial_availability_honestly() {
+        let staged_item = MobileTrashItem::Staged {
+            stage_id: "stage-1".to_owned(),
+            name: "a.txt".to_owned(),
+            origin_uri: "content://docs/document/1".to_owned(),
+            deleted_at: Some(10),
+            size: Some(3),
+        };
+
+        // One source available: its items survive, the other is
+        // flagged unavailable rather than claimed empty.
+        let listing = MobileTrashListing::assemble(Some(vec![staged_item.clone()]), None);
+        assert!(listing.staged_available);
+        assert!(!listing.media_available);
+        assert_eq!(listing.items, vec![staged_item]);
+
+        // An available-but-empty source is distinct from unavailable.
+        let listing = MobileTrashListing::assemble(None, Some(Vec::new()));
+        assert!(!listing.staged_available);
+        assert!(listing.media_available);
+        assert!(listing.items.is_empty());
+
+        // The host/no-bridge answer.
+        assert_eq!(
+            MobileTrashListing::assemble(None, None),
+            MobileTrashListing::unavailable()
+        );
+        assert_eq!(
+            MobileTrashListing::unavailable(),
+            MobileTrashListing {
+                items: Vec::new(),
+                staged_available: false,
+                media_available: false,
+            }
+        );
+    }
+
+    #[test]
+    fn consent_uris_csv_validates_scheme_batch_and_separators() {
+        let valid = vec![
+            "content://media/external/images/media/1".to_owned(),
+            "content://media/external/video/media/2".to_owned(),
+        ];
+        assert_eq!(
+            consent_uris_csv(&valid),
+            Some(
+                "content://media/external/images/media/1,content://media/external/video/media/2"
+                    .to_owned()
+            )
+        );
+
+        // Empty batches launch nothing.
+        assert_eq!(consent_uris_csv(&[]), None);
+        assert_eq!(consent_uris_csv(&[String::new()]), None);
+
+        // Only plain content:// URIs may travel in a consent batch.
+        for uri in [
+            "file:///storage/emulated/0/a.jpg",
+            "content://",
+            "Content://media/external/images/media/1",
+            "content://media/external/images/media/1 ",
+            "content://media/external/images/media/1,content://media/external/video/media/2",
+        ] {
+            assert_eq!(
+                consent_uris_csv(&[uri.to_owned()]),
+                None,
+                "uri {uri:?} must be refused"
+            );
+        }
+
+        // The 2,000 cap is inclusive here and exclusive above it (the
+        // Java side enforces the same bound again).
+        let one = "content://media/external/images/media/1".to_owned();
+        let at_cap = vec![one.clone(); MAX_CONSENT_URIS];
+        assert!(consent_uris_csv(&at_cap).is_some());
+        let over_cap = vec![one; MAX_CONSENT_URIS + 1];
+        assert_eq!(consent_uris_csv(&over_cap), None);
+        assert_eq!(MAX_CONSENT_URIS, 2000);
+    }
+
+    #[test]
+    fn staged_trash_id_reuses_the_saf_encoding_and_refuses_foreign_ids() {
+        // Exactly the encoding `SafBackend::list_trash` mints in
+        // saf.rs: TrashId::new(format!("staging:{stage_id}")).
+        let id = staged_trash_id("stage-1730000000000-abc").expect("well-formed stage id");
+        assert_eq!(id, TrashId::new("staging:stage-1730000000000-abc"));
+        assert_eq!(
+            id.as_str(),
+            format!("{SAF_STAGING_TRASH_ID_PREFIX}stage-1730000000000-abc")
+        );
+
+        // Shapes `SafBridge.validStageId` refuses never become ids.
+        for stage_id in ["", "a/b", "a\\b", "..", "a..b", "stage id", "stage:1"] {
+            assert_eq!(staged_trash_id(stage_id), None, "stage id {stage_id:?}");
+            assert!(!is_valid_stage_id(stage_id));
+        }
+        assert_eq!(staged_trash_id(&"a".repeat(129)), None);
+        assert!(staged_trash_id(&"a".repeat(128)).is_some());
+    }
+
+    #[test]
+    fn staging_json_parses_entries_and_fails_closed() {
+        let payload = r#"[{"stageId":"stage-1","name":"a.txt","originUri":"content://docs/document/1","deletedAt":1700000000,"size":42,"mime":"text/plain"},{"stageId":"stage-2","name":"b.txt","originUri":"content://docs/document/2","deletedAt":null,"size":-1},{"stageId":"stage-3","name":"c.txt","originUri":"content://docs/document/3","deletedAt":-5,"size":null}]"#;
+        let items = parse_staging_json(payload).expect("emitter shape");
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0],
+            MobileTrashItem::Staged {
+                stage_id: "stage-1".to_owned(),
+                name: "a.txt".to_owned(),
+                origin_uri: "content://docs/document/1".to_owned(),
+                deleted_at: Some(1_700_000_000),
+                size: Some(42),
+            }
+        );
+        // Null deletion time and negative size read as unknown, never
+        // as a fabricated zero / pre-epoch instant.
+        assert_eq!(items[1].timestamp(), None);
+        assert_eq!(
+            items[1],
+            MobileTrashItem::Staged {
+                stage_id: "stage-2".to_owned(),
+                name: "b.txt".to_owned(),
+                origin_uri: "content://docs/document/2".to_owned(),
+                deleted_at: None,
+                size: None,
+            }
+        );
+        assert_eq!(items[2].timestamp(), None, "pre-epoch deletedAt is unknown");
+
+        assert_eq!(parse_staging_json("[]"), Some(Vec::new()));
+        assert_eq!(parse_staging_json(""), Some(Vec::new()));
+        // Missing a required key, wrong types, truncation, trailing
+        // garbage: the whole payload is malformed, never half-guessed.
+        for bad in [
+            r#"[{"stageId":"s","name":"a.txt"}]"#,
+            r#"[{"stageId":"s","name":"a.txt","originUri":"content://d/1","deletedAt":"soon","size":1}]"#,
+            r#"[{"stageId":"s","name":"a.txt","originUri":"content://d/1","deletedAt":1,"size":1}]trailing"#,
+            "[{\"stageId\":",
+            "not json",
+            "{}",
+        ] {
+            assert_eq!(parse_staging_json(bad), None, "payload {bad:?}");
+        }
     }
 
     #[test]

@@ -69,9 +69,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
 use sovera_core::library::{
-    DEFAULT_LIBRARY_PAGE_LIMIT, LibraryCollection, LibraryItem, LibraryPage, LibraryProvider,
+    LibraryCollection, LibraryItem, LibraryPage, LibraryProvider, DEFAULT_LIBRARY_PAGE_LIMIT,
 };
 use sovera_vfs::VfsError;
+
+use crate::seams::MobileTrashItem;
 
 /// The Android MediaStore library provider.
 ///
@@ -196,6 +198,93 @@ fn fetch_media(_collection: &str, _limit: i32, _since_sec: i64) -> String {
     String::from("[]")
 }
 
+/// Runs the JNI trash query on Android; off-device there is no bridge, so
+/// the honest host answer is the empty page `"[]"` (host tests pin the
+/// pure payload mapping in `trashed_items_from_payload` instead).
+#[cfg(target_os = "android")]
+pub(crate) fn fetch_media_trashed(limit: i32) -> String {
+    sovera_gui_native::android::media_query_trashed(limit)
+}
+
+/// See the Android variant: no JNI exists on host targets. Only the
+/// Android bridge calls this, so the host stub is test scaffolding.
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub(crate) fn fetch_media_trashed(_limit: i32) -> String {
+    String::from("[]")
+}
+
+/// Outcome of parsing one `MediaBridge.queryTrashed` payload.
+///
+/// The three states are kept distinct so the unified listing can mark
+/// the media source unavailable honestly: a security refusal or a
+/// malformed payload is never presented as an empty bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) enum TrashedPayload {
+    /// A well-formed page (possibly empty): the trashed items only.
+    Items(Vec<MobileTrashItem>),
+    /// The provider refused access (`{"error":"security"}`).
+    SecurityRefused,
+    /// Anything else (malformed array, unexpected object): no page
+    /// could be produced.
+    Malformed,
+}
+
+/// Maps one `queryTrashed` payload onto media trash items (pure;
+/// host-testable), reusing the library payload parser's discipline.
+///
+/// Only items the parser recorded as trashed (`"trashed":true` — the
+/// Java trash page marks every row) are kept, so an ordinary library
+/// page can never leak into the Recycle Bin. Field mapping mirrors
+/// `page_from_payload`: `path` is the verbatim `DATA` column (empty
+/// reads as `None`), `name` falls back to the last segment of the
+/// mapped path (`path`, else the URI) when empty, `size` is
+/// `max(size, 0)` (the Java side emits 0 for a null column) and
+/// `modified` passes through (`null` → `None`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn trashed_items_from_payload(payload: &str) -> TrashedPayload {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return TrashedPayload::Items(Vec::new());
+    }
+    if trimmed.starts_with('{') {
+        return match parse_error_object(trimmed) {
+            Some(Some(code)) if code == "security" => TrashedPayload::SecurityRefused,
+            _ => TrashedPayload::Malformed,
+        };
+    }
+    let Some(raw_items) = parse_media_array(trimmed) else {
+        return TrashedPayload::Malformed;
+    };
+    let items = raw_items
+        .into_iter()
+        .filter(|raw| raw.trashed)
+        .map(|raw| {
+            let path = raw.path.filter(|path| !path.is_empty());
+            let name = if raw.name.is_empty() {
+                path.as_deref()
+                    .unwrap_or(&raw.uri)
+                    .rsplit('/')
+                    .next()
+                    .filter(|segment| !segment.is_empty())
+                    .unwrap_or(raw.uri.as_str())
+                    .to_owned()
+            } else {
+                raw.name
+            };
+            MobileTrashItem::Media {
+                uri: raw.uri,
+                path,
+                name,
+                size: u64::try_from(raw.size.max(0)).unwrap_or(0),
+                modified: raw.modified,
+            }
+        })
+        .collect();
+    TrashedPayload::Items(items)
+}
+
 /// Maps one Java payload onto a library page (pure; host-testable).
 ///
 /// - `"[]"` / empty / whitespace → empty page;
@@ -270,11 +359,12 @@ struct RawItem {
     size: i64,
     modified: Option<i64>,
     /// Set only on `MediaBridge.queryTrashed` pages (`"trashed":true`);
-    /// ordinary library pages parse it as `false`. Recorded here so the
-    /// Recycle Bin consumer (next slice) can rely on it instead of
-    /// re-deriving it from the collection name.
-    // Populated by `queryTrashed` parsing above; consumed by the Android
-    // recycle-bin slice — no lib reader yet, hence the allow.
+    /// ordinary library pages parse it as `false`. Consumed by
+    /// `trashed_items_from_payload` (the Recycle Bin listing), which
+    /// keeps only trashed rows instead of re-deriving the flag from the
+    /// collection name.
+    // Read by `trashed_items_from_payload` on Android builds; the host
+    // build reaches it only from tests, hence the allow stays.
     #[allow(dead_code)]
     trashed: bool,
 }
@@ -738,6 +828,75 @@ mod tests {
         // And the mapped library page is unaffected by the extra field.
         let page = page(payload, LibraryCollection::Images, 512);
         assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn trashed_payload_keeps_only_trashed_items_with_library_mapping() {
+        // The queryTrashed page shape: every row carries
+        // `"trashed":true`. A row without the marker (an ordinary
+        // library page leaking in) must never reach the Recycle Bin.
+        let payload = r#"[{"uri":"content://media/external/images/media/42","path":"/storage/emulated/0/DCIM/pic.jpg","name":"pic.jpg","size":1234,"modified":1700000000,"trashed":true},{"uri":"content://media/external/file/9","path":null,"name":"","size":0,"modified":null,"trashed":true},{"uri":"content://media/external/audio/media/7","path":null,"name":"song.mp3","size":5,"modified":7}]"#;
+        let items = match trashed_items_from_payload(payload) {
+            TrashedPayload::Items(items) => items,
+            other => panic!("expected Items, got {other:?}"),
+        };
+        assert_eq!(items.len(), 2, "the untrashed row is filtered out");
+        assert_eq!(
+            items[0],
+            MobileTrashItem::Media {
+                uri: "content://media/external/images/media/42".to_owned(),
+                path: Some("/storage/emulated/0/DCIM/pic.jpg".to_owned()),
+                name: "pic.jpg".to_owned(),
+                size: 1234,
+                modified: Some(1_700_000_000),
+            }
+        );
+        // Null DATA keeps path None; the empty name falls back to the
+        // mapped path's last segment (here the URI's id segment).
+        assert_eq!(
+            items[1],
+            MobileTrashItem::Media {
+                uri: "content://media/external/file/9".to_owned(),
+                path: None,
+                name: "9".to_owned(),
+                size: 0,
+                modified: None,
+            }
+        );
+    }
+
+    #[test]
+    fn trashed_payload_distinguishes_empty_security_and_malformed() {
+        // Empty pages are an available, empty media bin.
+        for payload in ["", "[]", "  [ ]  "] {
+            assert_eq!(
+                trashed_items_from_payload(payload),
+                TrashedPayload::Items(Vec::new()),
+                "payload {payload:?}"
+            );
+        }
+        // The security marker is unavailable, never an empty bin (the
+        // library provider's PermissionDenied discipline, reduced to
+        // the listing's per-source availability flag).
+        assert_eq!(
+            trashed_items_from_payload("{\"error\":\"security\"}"),
+            TrashedPayload::SecurityRefused
+        );
+        // Malformed payloads produce no page at all.
+        for payload in [
+            "not json",
+            "[{\"uri\":]",
+            "[{\"uri\":\"content://m/1\",\"trashed\":true}", // truncated array
+            "{\"error\":}",                                  // malformed object
+            "{}",                                            // object without the marker
+            "[{\"path\":\"/x.jpg\",\"trashed\":true}]",      // item without its required uri
+        ] {
+            assert_eq!(
+                trashed_items_from_payload(payload),
+                TrashedPayload::Malformed,
+                "payload {payload:?}"
+            );
+        }
     }
 
     #[test]
