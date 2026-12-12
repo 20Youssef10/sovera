@@ -1103,7 +1103,10 @@ enum TrashActionDecision {
     /// A media Restore / armed Delete: launch the system consent
     /// dialog now. `uris` passed `seams::consent_uris_csv`
     /// validation in the decision; the facade validates again.
-    LaunchConsent { kind: &'static str, uris: Vec<String> },
+    LaunchConsent {
+        kind: &'static str,
+        uris: Vec<String>,
+    },
 }
 
 fn trash_action_decision(
@@ -1118,9 +1121,7 @@ fn trash_action_decision(
     };
     let actions = trash_row_actions(item, listing);
     match item {
-        MobileTrashItem::Staged {
-            stage_id, name, ..
-        } => {
+        MobileTrashItem::Staged { stage_id, name, .. } => {
             if !crate::seams::is_valid_stage_id(stage_id) {
                 return TrashActionDecision::Unavailable;
             }
@@ -1224,9 +1225,7 @@ fn trash_mutation_status(mutation: &TrashMutation, success: bool) -> String {
             format!("{name} could not be permanently deleted")
         }
         (TrashMutation::EmptyStaged, true) => String::from("Staged files emptied"),
-        (TrashMutation::EmptyStaged, false) => {
-            String::from("Staged files could not be emptied")
-        }
+        (TrashMutation::EmptyStaged, false) => String::from("Staged files could not be emptied"),
     }
 }
 
@@ -1356,9 +1355,7 @@ fn media_consent_launch(_kind: &str, _uris: &[String]) -> bool {
 fn trash_consent_is_trash_kind(kind: &str) -> bool {
     matches!(
         kind,
-        crate::seams::CONSENT_TRASH
-            | crate::seams::CONSENT_RESTORE
-            | crate::seams::CONSENT_DELETE
+        crate::seams::CONSENT_TRASH | crate::seams::CONSENT_RESTORE | crate::seams::CONSENT_DELETE
     )
 }
 
@@ -2797,9 +2794,7 @@ pub fn run_mobile() -> Result<(), GuiError> {
                 let mut app = back_controller
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                let mut nav = back_nav
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut nav = back_nav.lock().unwrap_or_else(|poison| poison.into_inner());
                 system_back(&mut app, &mut nav)
             };
             if consumed {
@@ -3049,7 +3044,8 @@ fn apply_cached_mobile(
                 (trash_view_for(&guard), guard.armed.clone())
             };
             let visible = trash_visible_items(&view.listing.items, app.search());
-            let rows = rows_for_trash_items(&visible, &view.listing, armed.as_ref(), saved_selected);
+            let rows =
+                rows_for_trash_items(&visible, &view.listing, armed.as_ref(), saved_selected);
             app.clamp_selected(rows.len());
             let snap = app.snapshot_state();
             apply_mobile_snapshot(ui, &snap)?;
@@ -3063,8 +3059,7 @@ fn apply_cached_mobile(
             ui.set_trash_unavailable(matches!(view.state, TrashViewState::Unavailable));
             ui.set_trash_partial(matches!(
                 view.state,
-                TrashViewState::PartialStagedUnavailable
-                    | TrashViewState::PartialMediaUnavailable
+                TrashViewState::PartialStagedUnavailable | TrashViewState::PartialMediaUnavailable
             ));
             ui.set_trash_has_staged(trash_has_staged(&view.listing));
             ui.set_trash_empty_armed(armed == Some(TrashArm::EmptyStaged));
@@ -5544,10 +5539,7 @@ mod tests {
         assert_eq!(origin_document_name("content://x/document/%zz"), None);
 
         // Staged subline: parsed origin name, else the kind label.
-        assert_eq!(
-            trash_item_detail(&staged_trash_item("cat.jpg")),
-            "cat.jpg"
-        );
+        assert_eq!(trash_item_detail(&staged_trash_item("cat.jpg")), "cat.jpg");
         let mut bare = staged_trash_item("mystery.bin");
         if let MobileTrashItem::Staged { origin_uri, .. } = &mut bare {
             origin_uri.clear();
@@ -5808,13 +5800,7 @@ mod tests {
         ]));
 
         // First Discard tap arms only.
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Discard,
-            0,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Discard, 0);
         assert_eq!(
             cache.armed,
             Some(TrashArm::DiscardStaged(String::from("stage-1-alpha")))
@@ -5824,13 +5810,7 @@ mod tests {
 
         // Second tap records the staged mutation for the worker
         // `refresh` spawns (dispatch itself never blocks on it).
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Discard,
-            0,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Discard, 0);
         assert_eq!(cache.armed, None);
         assert_eq!(
             cache.pending_op,
@@ -5843,20 +5823,8 @@ mod tests {
         cache.pending_op = None; // the `refresh` spawn took it
 
         // Arming a different destructive action disarms the first.
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Discard,
-            0,
-        );
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Delete,
-            1,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Discard, 0);
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Delete, 1);
         assert_eq!(
             cache.armed,
             Some(TrashArm::DeleteMedia(String::from(
@@ -5867,13 +5835,7 @@ mod tests {
         // Second Delete tap launches the consent dialog; on this
         // host there is no facade, so the launch honestly fails
         // and the arm clears either way.
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Delete,
-            1,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Delete, 1);
         assert_eq!(cache.armed, None);
         assert_eq!(cache.pending_op, None);
         assert_eq!(
@@ -5883,26 +5845,14 @@ mod tests {
 
         // Media Restore launches immediately (no arm: the system
         // dialog is its confirmation) — same honest host failure.
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Restore,
-            1,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Restore, 1);
         assert_eq!(
             app.snapshot_state().status,
             "Cannot start the system confirmation"
         );
 
         // Staged Restore records its mutation at once.
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Restore,
-            0,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Restore, 0);
         assert_eq!(
             cache.pending_op,
             Some(TrashMutation::RestoreStaged {
@@ -5934,13 +5884,7 @@ mod tests {
 
         // Outside the drill-in the row handler explains itself.
         nav.active = MobileTab::Library;
-        activate_trash_row(
-            &mut app,
-            &mut nav,
-            &mut cache,
-            TrashRowAction::Restore,
-            0,
-        );
+        activate_trash_row(&mut app, &mut nav, &mut cache, TrashRowAction::Restore, 0);
         assert_eq!(app.snapshot_state().status, "That item is not available");
     }
 
@@ -5999,16 +5943,12 @@ mod tests {
 
     impl TrashOperator for FakeTrashOperator {
         fn restore_staged(&self, stage_id: &str) -> bool {
-            self.calls
-                .borrow_mut()
-                .push(format!("restore:{stage_id}"));
+            self.calls.borrow_mut().push(format!("restore:{stage_id}"));
             self.restore
         }
 
         fn discard_staged(&self, stage_id: &str) -> bool {
-            self.calls
-                .borrow_mut()
-                .push(format!("discard:{stage_id}"));
+            self.calls.borrow_mut().push(format!("discard:{stage_id}"));
             self.discard
         }
 

@@ -29,10 +29,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
 /// they are the only discriminator carried back through the Activity Result

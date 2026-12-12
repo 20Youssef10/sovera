@@ -640,7 +640,13 @@ impl SafBackend {
             if replace {
                 let mut names = base;
                 names.extend(subpath.iter().cloned());
-                best = Some((specificity, SafLocation { uri: root.clone(), names }));
+                best = Some((
+                    specificity,
+                    SafLocation {
+                        uri: root.clone(),
+                        names,
+                    },
+                ));
             }
         }
         Ok(best.map(|(_, location)| location))
@@ -1680,7 +1686,10 @@ fn android_app_root(uri: &str) -> Option<AndroidAppRoot> {
     }
     let area = AndroidAppArea::from_segment(segments.next()?)?;
     let rest: Vec<String> = segments.map(str::to_owned).collect();
-    if rest.iter().any(|segment| !valid_android_app_component(segment)) {
+    if rest
+        .iter()
+        .any(|segment| !valid_android_app_component(segment))
+    {
         return None;
     }
     Some(AndroidAppRoot {
@@ -1715,8 +1724,14 @@ fn clean_path_segments(raw: &str) -> Option<Vec<&str>> {
     {
         return None;
     }
-    let segments: Vec<&str> = raw.split('/').filter(|segment| !segment.is_empty()).collect();
-    if segments.iter().any(|segment| *segment == "." || *segment == "..") {
+    let segments: Vec<&str> = raw
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments
+        .iter()
+        .any(|segment| *segment == "." || *segment == "..")
+    {
         return None;
     }
     Some(segments)
@@ -1753,8 +1768,7 @@ fn volume_id_for_mount_path(primary_path: &str) -> Option<String> {
 fn parse_android_local_path(raw: &str) -> Option<AndroidLocalPath> {
     let segments = clean_path_segments(raw)?;
     let android_at = (0..segments.len().saturating_sub(1)).find(|&index| {
-        segments[index] == "Android"
-            && AndroidAppArea::from_segment(segments[index + 1]).is_some()
+        segments[index] == "Android" && AndroidAppArea::from_segment(segments[index + 1]).is_some()
     })?;
     let area = AndroidAppArea::from_segment(segments[android_at + 1])?;
     let volume = volume_id_for_mount(&segments[..android_at])?;
@@ -2249,8 +2263,7 @@ mod tests {
     /// trees, and a whole-area `Android/obb` tree, all on `primary`.
     const ANDROID_DATA_TREE: &str =
         "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata";
-    const ANDROID_DATA_PKG_TREE: &str =
-        "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.alpha";
+    const ANDROID_DATA_PKG_TREE: &str = "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.alpha";
     const ANDROID_OBB_TREE: &str =
         "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fobb";
     const PRIMARY_MOUNT: &str = "/storage/emulated/0";
@@ -3554,10 +3567,31 @@ mod tests {
     /// holding a file and a `files/nested.txt` pair.
     fn seed_whole_android_data_tree(jni: &MemoryJni) {
         jni.add_tree_root(ANDROID_DATA_TREE, "data");
-        let package = jni.insert(ANDROID_DATA_TREE, APP_PACKAGE, SafKind::Dir, b"", true, true);
-        jni.insert(&package, "shared.txt", SafKind::File, b"shared-bytes", true, true);
+        let package = jni.insert(
+            ANDROID_DATA_TREE,
+            APP_PACKAGE,
+            SafKind::Dir,
+            b"",
+            true,
+            true,
+        );
+        jni.insert(
+            &package,
+            "shared.txt",
+            SafKind::File,
+            b"shared-bytes",
+            true,
+            true,
+        );
         let files = jni.insert(&package, "files", SafKind::Dir, b"", true, true);
-        jni.insert(&files, "nested.txt", SafKind::File, b"nested-bytes", true, true);
+        jni.insert(
+            &files,
+            "nested.txt",
+            SafKind::File,
+            b"nested-bytes",
+            true,
+            true,
+        );
     }
 
     #[tokio::test]
@@ -3597,10 +3631,9 @@ mod tests {
         assert_eq!(content.as_slice(), b"shared-bytes");
 
         // The direct local spelling serves through the same translation.
-        let local_file = VfsPath::parse(
-            "/storage/emulated/0/Android/data/com.example.alpha/files/nested.txt",
-        )
-        .expect("local path parses");
+        let local_file =
+            VfsPath::parse("/storage/emulated/0/Android/data/com.example.alpha/files/nested.txt")
+                .expect("local path parses");
         let mut reader = backend
             .open_read(&local_file)
             .await
@@ -3625,8 +3658,22 @@ mod tests {
         // Both shapes held; the per-package root is more specific and wins.
         seed_whole_android_data_tree(&jni);
         jni.add_tree_root(ANDROID_DATA_PKG_TREE, APP_PACKAGE);
-        let files = jni.insert(ANDROID_DATA_PKG_TREE, "files", SafKind::Dir, b"", true, true);
-        jni.insert(&files, "only.txt", SafKind::File, b"per-package-bytes", true, true);
+        let files = jni.insert(
+            ANDROID_DATA_PKG_TREE,
+            "files",
+            SafKind::Dir,
+            b"",
+            true,
+            true,
+        );
+        jni.insert(
+            &files,
+            "only.txt",
+            SafKind::File,
+            b"per-package-bytes",
+            true,
+            true,
+        );
         let backend = android_backend(&jni, &[ANDROID_DATA_TREE, ANDROID_DATA_PKG_TREE]);
 
         let expected = format!("sovera://saf/{ANDROID_DATA_PKG_TREE}");
@@ -3683,8 +3730,14 @@ mod tests {
         seed_whole_android_data_tree(&jni);
         let backend = android_backend(&jni, &[]);
 
-        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
-        assert_eq!(backend.saf_path_for_android_obb(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE),
+            None
+        );
+        assert_eq!(
+            backend.saf_path_for_android_obb(PRIMARY_MOUNT, APP_PACKAGE),
+            None
+        );
         assert_eq!(
             backend.saf_path_for_local_android_path(
                 "/storage/emulated/0/Android/data/com.example.alpha"
@@ -3720,13 +3773,22 @@ mod tests {
 
         // Registering makes the same paths work; unregistering (the
         // revocation path) fails closed again immediately.
-        backend.register_root(ANDROID_DATA_TREE).expect("register whole data tree");
-        assert!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE).is_some());
+        backend
+            .register_root(ANDROID_DATA_TREE)
+            .expect("register whole data tree");
+        assert!(
+            backend
+                .saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE)
+                .is_some()
+        );
         backend
             .unregister_root(ANDROID_DATA_TREE)
             .await
             .expect("unregister");
-        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE),
+            None
+        );
         assert!(matches!(
             backend.read_dir(&fabricated).await,
             Err(VfsError::PermissionDenied(_))
@@ -3738,7 +3800,14 @@ mod tests {
         let jni = Arc::new(MemoryJni::new());
         jni.add_tree_root(ANDROID_OBB_TREE, "obb");
         let package = jni.insert(ANDROID_OBB_TREE, APP_PACKAGE, SafKind::Dir, b"", true, true);
-        jni.insert(&package, "main.obb", SafKind::File, b"obb-bytes", true, true);
+        jni.insert(
+            &package,
+            "main.obb",
+            SafKind::File,
+            b"obb-bytes",
+            true,
+            true,
+        );
         let backend = android_backend(&jni, &[ANDROID_OBB_TREE]);
 
         let expected = format!("sovera://saf/{ANDROID_OBB_TREE}!{APP_PACKAGE}");
@@ -3746,7 +3815,10 @@ mod tests {
             backend.saf_path_for_android_obb(PRIMARY_MOUNT, APP_PACKAGE),
             Some(expected.clone())
         );
-        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE), None);
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, APP_PACKAGE),
+            None
+        );
 
         let translated = VfsPath::parse(&expected).expect("obb path parses");
         let mut reader = backend
@@ -3797,13 +3869,22 @@ mod tests {
         // input, wrong volumes, or traversal spellings.
         assert_eq!(backend.saf_path_for_android_data("", APP_PACKAGE), None);
         assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, ""), None);
-        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, "../evil"), None);
-        assert_eq!(backend.saf_path_for_android_data(PRIMARY_MOUNT, "bad!name"), None);
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, "../evil"),
+            None
+        );
+        assert_eq!(
+            backend.saf_path_for_android_data(PRIMARY_MOUNT, "bad!name"),
+            None
+        );
         assert_eq!(
             backend.saf_path_for_android_obb("/storage/1234-5678", APP_PACKAGE),
             None
         );
-        assert_eq!(saf_path_for_android_tree_uri(ANDROID_DATA_TREE, "a/b"), None);
+        assert_eq!(
+            saf_path_for_android_tree_uri(ANDROID_DATA_TREE, "a/b"),
+            None
+        );
         assert_eq!(
             backend.saf_path_for_local_android_path(
                 "/storage/emulated/0/Android/data/com.example.alpha/../../etc"
