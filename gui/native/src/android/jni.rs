@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, JniFacade, SafRequestKind, SafRoot,
+    SAF_GRANT_READ, SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1059,6 +1059,181 @@ pub fn volumes_json() -> Result<String, JniBridgeError> {
     })
 }
 
+/// Fetches one MediaStore Library page via `MediaBridge.query(...)`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call, following the [`volumes_json`]
+/// pattern: the class is loaded through the Activity class loader and
+/// pending Java exceptions are cleared into [`JniBridgeError`]s. The Java
+/// side never throws: it returns a JSON array of
+/// `{uri,path,name,size,modified}` items, the empty array `"[]"` for
+/// no-host/unknown-collection/other failures, or the object
+/// `{"error":"security"}` when the provider refused access — the caller
+/// (the Android `MediaLibraryProvider`) maps that marker to a typed
+/// `PermissionDenied` instead of guessing from an empty page. A null or
+/// empty Java result is normalised to `"[]"` here as a safeguard. Returns
+/// `NotAttached` when no Activity is cached yet. This is not a
+/// Java&nbsp;&rarr;&nbsp;Rust native entry point, so it adds nothing to
+/// `jni_entry_points`.
+pub fn media_query(collection: &str, limit: i32, since_sec: i64) -> String {
+    match media_query_impl(collection, limit, since_sec) {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("sovera JNI media_query unavailable: {error}");
+            String::from("[]")
+        }
+    }
+}
+
+fn media_query_impl(
+    collection: &str,
+    limit: i32,
+    since_sec: i64,
+) -> Result<String, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let jni_collection = new_string(env, collection, "allocate collection")
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        let args: &[jni::objects::JValueGen<&JString<'_>>] =
+            &[(&jni_collection).into(), limit.into(), since_sec.into()];
+        let value = match env.call_static_method(
+            class,
+            "query",
+            "(Ljava/lang/String;IJ)Ljava/lang/String;",
+            args,
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.query");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.query result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from("[]"));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from("[]"))
+        } else {
+            Ok(text)
+        }
+    })
+}
+
+/// Fetches the persisted media-grant state via
+/// `MediaBridge.hasMediaPermissions()`, following the [`volumes_json`]
+/// pattern.
+///
+/// The Java side returns `{"images":bool,"audio":bool,"video":bool}` and
+/// never throws; a null/empty Java result is normalised here to the
+/// all-false object so callers can parse unconditionally. This is the
+/// seed for the GUI-side permission cache (refreshed at install and on
+/// every permission-dialog result); it is not a Java&nbsp;&rarr;&nbsp;Rust
+/// native entry point, so it adds nothing to `jni_entry_points`.
+pub fn media_permissions_json() -> Result<String, JniBridgeError> {
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let value =
+            match env.call_static_method(class, "hasMediaPermissions", "()Ljava/lang/String;", &[])
+            {
+                Ok(value) => value,
+                Err(_) => {
+                    let error = pending_exception(env, "MediaBridge.hasMediaPermissions");
+                    return Err(JniBridgeError::Jni(error.to_string()));
+                }
+            };
+        let object = match value.l() {
+            Ok(object) => object,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.hasMediaPermissions result");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        if object.is_null() {
+            return Ok(String::from(
+                "{\"images\":false,\"audio\":false,\"video\":false}",
+            ));
+        }
+        let text = java_string(env, JString::from(object))
+            .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
+        if text.is_empty() {
+            Ok(String::from(
+                "{\"images\":false,\"audio\":false,\"video\":false}",
+            ))
+        } else {
+            Ok(text)
+        }
+    })
+}
+
+/// Launches the media runtime-permission dialog via
+/// `MediaBridge.requestMediaPermissions()`.
+///
+/// Rust&nbsp;&rarr;&nbsp;Java static call following the [`request_tree_grant`]
+/// pattern. Returns `true` only when the dialog was actually launched or
+/// posted; `false` when no Activity is attached or the Java launcher is
+/// not registered yet (registration is posted to the UI thread during
+/// bridge init) — in which case the error is logged data-free and the
+/// caller may retry. The outcome arrives asynchronously through
+/// `nativeOnPermissionsResult`. This is not a Java&nbsp;&rarr;&nbsp;Rust
+/// native entry point, so it adds nothing to `jni_entry_points`.
+pub fn request_media_permissions() -> bool {
+    match request_media_permissions_impl() {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("sovera JNI request_media_permissions unavailable: {error}");
+            false
+        }
+    }
+}
+
+fn request_media_permissions_impl() -> Result<bool, JniBridgeError> {
+    // First launch may have supplied only the unowned Activity pointer;
+    // promotion is a no-op once the global ref is cached.
+    promote_raw_activity()?;
+    let activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(JniBridgeError::NotAttached)?;
+    with_jni_env(|env| {
+        let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
+        let value = match env.call_static_method(class, "requestMediaPermissions", "()Z", &[]) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = pending_exception(env, "MediaBridge.requestMediaPermissions");
+                return Err(JniBridgeError::Jni(error.to_string()));
+            }
+        };
+        value.z().map_err(|error| {
+            JniBridgeError::Jni(format!(
+                "MediaBridge.requestMediaPermissions result: {error}"
+            ))
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Java -> Rust entry points
 // ---------------------------------------------------------------------------
@@ -1260,6 +1435,46 @@ pub extern "system" fn Java_com_exapps_sovera_SafBridge_nativeOnSafFailure(
 ) {
     run_guarded("nativeOnSafFailure", || {
         native_on_saf_failure_impl(env, request_code, message)
+    });
+}
+
+fn native_on_permissions_result_impl(
+    env: *mut jni::sys::JNIEnv,
+    permissions: JObject<'static>,
+    grant_results: JObject<'static>,
+) -> Result<(), JniBridgeError> {
+    let mut env = env_from_raw(env)?;
+    // Null arrays (should not occur — Java always sends arrays, possibly
+    // empty for a cancelled dialog) read as "no change", never as a denial
+    // of permissions that were not in the request.
+    let values = if permissions.is_null() {
+        Vec::new()
+    } else {
+        let array = JObjectArray::from(permissions);
+        java_strings(&mut env, &array).map_err(|error| JniBridgeError::Jni(error.to_string()))?
+    };
+    let grants = read_grant_flags(&mut env, grant_results);
+    if let Some(bridge) = facade() {
+        bridge.on_permissions_result(&values, &grants);
+    }
+    Ok(())
+}
+
+/// `MediaBridge.nativeOnPermissionsResult(String[], int[])`.
+///
+/// The `int[]` carries `PackageManager.PERMISSION_GRANTED` (0) /
+/// `PERMISSION_DENIED` (-1) per permission name, verbatim from the
+/// `RequestMultiplePermissions` callback, so the facade can update its
+/// per-collection media-grant cache without re-probing Java.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_exapps_sovera_MediaBridge_nativeOnPermissionsResult(
+    env: *mut jni::sys::JNIEnv,
+    _class: jclass,
+    permissions: JObject<'static>,
+    grant_results: JObject<'static>,
+) {
+    run_guarded("nativeOnPermissionsResult", || {
+        native_on_permissions_result_impl(env, permissions, grant_results)
     });
 }
 

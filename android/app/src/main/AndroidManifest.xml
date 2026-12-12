@@ -4,6 +4,36 @@
     <!-- SOVERA is fully usable with touch, keyboard or mouse; none is mandatory. -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- Explorer Android Library (04-android-saf-design §4, synthesis D1
+         option B adopted): enumerate other apps' media in the Library tabs.
+         Own media needs none of these; each is requested at runtime in
+         context (MediaBridge.requestMediaPermissions) and denials degrade
+         per collection to own-media-only. The distribution is store-free
+         (GitHub Releases + IzzyOnDroid per ADR-0010), so there is no Play
+         photo/video-permission declaration to file; the cost lands as
+         curation/trust scrutiny instead.
+         No other media/storage permissions are declared: in particular
+         READ_MEDIA_VISUAL_USER_SELECTED is not declared here — on API 34+
+         selected-photos access is provided by the platform's compat
+         behaviour for this declaration set, and app-controlled reselection
+         (declaring it) is a follow-up if the Library UX needs it (Android
+         14 partial-access guide). -->
+    <!-- API 33+ (Android 13): other apps' images for the Library Images tab.
+         Google Play restricts this permission to specific use cases and
+         recommends the photo picker; SOVERA is store-free (above), and a
+         file manager enumerating the shared library is the use case. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <!-- API 33+: other apps' videos for the Library Videos tab. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- API 33+: other apps' audio for the Library Audio tab (no partial-access analogue). -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Pre-33 (API 26–32) legacy gate for all media collections and the
+         Files/Documents view. Has no effect from API 33 for apps targeting
+         33+, so it is capped here. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <application
         android:allowBackup="false"
         android:extractNativeLibs="false"

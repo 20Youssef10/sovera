@@ -29,10 +29,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
 /// they are the only discriminator carried back through the Activity Result
@@ -46,6 +46,13 @@ pub const SAF_REQ_CREATE_DOCUMENT: i32 = 0x5A03;
 /// `FLAG_GRANT_WRITE_URI_PERMISSION` (2).
 pub const SAF_GRANT_READ: i32 = 1;
 pub const SAF_GRANT_WRITE: i32 = 2;
+
+/// `PackageManager.PERMISSION_GRANTED` (0) and
+/// `PackageManager.PERMISSION_DENIED` (-1), delivered verbatim by
+/// `MediaBridge.nativeOnPermissionsResult` in the parallel `int[]` of
+/// runtime-permission results. Any other value reads as denied downstream.
+pub const PERMISSION_GRANTED: i32 = 0;
+pub const PERMISSION_DENIED: i32 = -1;
 
 /// Wire tokens used by `SafBridge.list` and `SafBridge.create`.
 /// These mirror `sovera_vfs::saf::SafKind::as_str()`.
@@ -149,6 +156,17 @@ pub trait JniFacade: Send + Sync + 'static {
 
     /// A SAF picker, grant or provider operation failed.
     fn on_saf_failure(&self, request: SafRequestKind, message: &str);
+
+    /// Java delivered a runtime-permission dialog outcome as parallel
+    /// arrays: `permissions[i]` was granted iff `grant_results[i]` equals
+    /// [`PERMISSION_GRANTED`] (0). A shorter `grant_results` slice (or any
+    /// other value) reads as denied for the missing tail. Two empty arrays
+    /// mean the dialog was cancelled without a choice.
+    ///
+    /// Delivered by `MediaBridge.nativeOnPermissionsResult` (the Explorer
+    /// Library media permissions); implementations update their cached
+    /// per-collection grant map on the UI thread, never here.
+    fn on_permissions_result(&self, _permissions: &[String], _grant_results: &[i32]) {}
 
     /// A SAF root was picked and its grant persisted. The facade calls
     /// `VfsPath::try_saf`, `SafBackend::register_root` and `persist_grant`
@@ -404,6 +422,10 @@ pub enum JniEvent {
         request: SafRequestKind,
         message: String,
     },
+    PermissionsResult {
+        permissions: Vec<String>,
+        grant_results: Vec<i32>,
+    },
     A11yAction(A11yAction),
     A11yInjected(bool),
     SafRoot(SafRoot),
@@ -458,6 +480,16 @@ impl JniFacade for FakeJni {
             .push(JniEvent::SafFailure {
                 request,
                 message: message.to_owned(),
+            });
+    }
+
+    fn on_permissions_result(&self, permissions: &[String], grant_results: &[i32]) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::PermissionsResult {
+                permissions: permissions.to_vec(),
+                grant_results: grant_results.to_vec(),
             });
     }
 
@@ -590,6 +622,34 @@ mod tests {
                 JniEvent::A11yInjected(true),
             ]
         );
+    }
+
+    #[test]
+    fn permissions_result_is_recorded_with_parallel_grants() {
+        let fake = FakeJni::new();
+        let permissions = vec![
+            "android.permission.READ_MEDIA_IMAGES".to_owned(),
+            "android.permission.READ_MEDIA_AUDIO".to_owned(),
+        ];
+        fake.on_permissions_result(&permissions, &[PERMISSION_GRANTED, PERMISSION_DENIED]);
+        // A cancelled dialog forwards two empty arrays verbatim.
+        fake.on_permissions_result(&[], &[]);
+
+        assert_eq!(
+            fake.events(),
+            vec![
+                JniEvent::PermissionsResult {
+                    permissions: permissions.clone(),
+                    grant_results: vec![PERMISSION_GRANTED, PERMISSION_DENIED],
+                },
+                JniEvent::PermissionsResult {
+                    permissions: Vec::new(),
+                    grant_results: Vec::new(),
+                },
+            ]
+        );
+        assert_eq!(PERMISSION_GRANTED, 0);
+        assert_eq!(PERMISSION_DENIED, -1);
     }
 
     #[test]

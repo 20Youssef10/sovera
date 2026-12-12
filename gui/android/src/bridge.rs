@@ -23,8 +23,9 @@ use sovera_core::{RootEntry, discover_roots, merge_android_volumes};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
-    configure_a11y, default_root_path, jni_entry_points, register_android_saf, request_open_tree,
-    request_tree_grant, set_facade, volumes_json,
+    configure_a11y, default_root_path, jni_entry_points, media_permissions_json,
+    register_android_saf, request_media_permissions, request_open_tree, request_tree_grant,
+    set_facade, volumes_json,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsPath};
 
@@ -53,6 +54,13 @@ pub(crate) enum UiCommand {
     SafPermissions {
         retained: BTreeSet<String>,
         granted_flags: BTreeMap<String, i32>,
+    },
+    /// Runtime-permission dialog outcome (parallel name/grant arrays) for
+    /// the Library media permissions; applied to the `FacadeState` media
+    /// cache on the UI thread. Two empty arrays = cancelled dialog.
+    PermissionsResult {
+        permissions: Vec<String>,
+        grant_results: Vec<i32>,
     },
     /// Navigate to an already-validated path.
     Open(String),
@@ -119,6 +127,12 @@ pub(crate) struct FacadeState {
     /// snapshot. Cached here for the mobile Local-tab catalogue
     /// slice, which reads it via `catalogue_roots()` at startup.
     catalogue_roots: Mutex<Vec<RootEntry>>,
+    /// Library media-permission cache: seeded from
+    /// `MediaBridge.hasMediaPermissions()` at install and folded with
+    /// every permission-dialog result on the UI thread. Never persisted
+    /// by SOVERA (grants change in system settings; the Java probe is the
+    /// start-up truth — see `seams::MediaPermissions`).
+    media_permissions: Mutex<seams::MediaPermissions>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -143,6 +157,7 @@ impl FacadeState {
             saf_reconciled: Mutex::new(false),
             default_root: Mutex::new(None),
             catalogue_roots: Mutex::new(Vec::new()),
+            media_permissions: Mutex::new(seams::MediaPermissions::none()),
             tx,
         }
     }
@@ -234,6 +249,68 @@ impl FacadeState {
                 seams::root_storage_key_for_uri(root_uri).as_deref() == Some(root_key)
             })
             .map(|(_, caps)| *caps)
+    }
+
+    /// Whether any Library media collection currently has usable access,
+    /// recomputed from the cache on every call (seeded from the persisted
+    /// Java probe at install, folded with each dialog result).
+    pub fn media_permissions_granted(&self) -> bool {
+        self.media_permissions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .any_granted()
+    }
+
+    /// Whether one Library collection (`images`/`audio`/`video`/
+    /// `documents`/`recent`) currently has usable access; see
+    /// [`seams::MediaPermissions::media_permission`] for the per-collection
+    /// rules (selected-photos access counts for the visual collections).
+    pub fn media_permission(&self, collection: &str) -> bool {
+        self.media_permissions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .media_permission(collection)
+    }
+
+    /// Re-seeds the media cache from `MediaBridge.hasMediaPermissions()`
+    /// (the persisted check) and returns the recomputed any-grant answer.
+    ///
+    /// Called once at install, after the Java bridge attach. A JNI failure
+    /// or a malformed seed leaves the existing cache untouched (initially
+    /// no grants, never a guessed grant) and is logged data-free. The
+    /// dialogue-result path updates the same cache through
+    /// `UiCommand::PermissionsResult` without re-probing.
+    pub(crate) fn refresh_media_permissions(&self) -> bool {
+        match media_permissions_json() {
+            Ok(snapshot) => {
+                if let Some(parsed) = seams::MediaPermissions::parse_has_permissions_json(&snapshot)
+                {
+                    *self
+                        .media_permissions
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = parsed;
+                } else {
+                    eprintln!("sovera-gui-android: media permission seed malformed; keeping cache");
+                }
+            }
+            Err(error) => {
+                eprintln!("sovera-gui-android: media permission seed unavailable: {error}");
+            }
+        }
+        self.media_permissions_granted()
+    }
+
+    /// Launches the media runtime-permission dialog (the Java
+    /// `MediaBridge.requestMediaPermissions` static) for an explicit user
+    /// gesture with rationale — never at cold start.
+    ///
+    /// Returns `true` only when the dialog was launched or posted; `false`
+    /// while the bridge/launcher is not ready (the caller may retry). The
+    /// outcome updates the cache through the `PermissionsResult` command.
+    pub fn request_media_permissions(&self) -> bool {
+        // Unqualified call resolves to the imported free function, not to
+        // this method (methods are only reachable through `self.`).
+        request_media_permissions()
     }
 
     /// Launches the SAF tree picker seeded at `initial_uri`'s location.
@@ -564,6 +641,10 @@ pub(crate) fn install(
         .catalogue_roots
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = merged_android_roots();
+    // Media-permission seed (persisted check): grants from a previous
+    // session — or changed in system settings — are visible from the first
+    // Library query without a fresh dialog. Failure keeps the empty cache.
+    state.refresh_media_permissions();
     Ok((state, rx))
 }
 
@@ -738,6 +819,33 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
                 }
             }
             // Navigation is already queued by `on_saf_result`; do not open twice.
+        }
+        UiCommand::PermissionsResult {
+            permissions,
+            grant_results,
+        } => {
+            if permissions.is_empty() {
+                // Cancelled dialog: the cache (and the status line) stand.
+                return;
+            }
+            let (any_granted, selected_only) = {
+                let mut cache = state
+                    .media_permissions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cache.apply_results(&permissions, &grant_results);
+                (
+                    cache.any_granted(),
+                    cache.visual_selected && !cache.images && !cache.video,
+                )
+            };
+            if any_granted && selected_only {
+                app.set_status("Showing selected photos and videos only");
+            } else if any_granted {
+                app.set_status("Media library access granted");
+            } else {
+                app.set_status("Media access denied: library shows SOVERA's own files only");
+            }
         }
         UiCommand::StatusHint(text) => app.set_status(text),
         UiCommand::SafPermissions {
@@ -914,6 +1022,17 @@ impl JniFacade for SoveraJniFacade {
             self.0
                 .enqueue(UiCommand::StatusHint(String::from(NO_FOLDER_HINT)));
         }
+    }
+
+    fn on_permissions_result(&self, permissions: &[String], grant_results: &[i32]) {
+        // Pure-data enqueue only (SAF-5): the cache update and the status
+        // text happen in `apply_command` on the UI thread. Permission
+        // *names* travel with the command (they are fixed platform
+        // strings); no URI or path ever does.
+        self.0.enqueue(UiCommand::PermissionsResult {
+            permissions: permissions.to_vec(),
+            grant_results: grant_results.to_vec(),
+        });
     }
 
     fn on_a11y_action(&self, action: A11yAction) {

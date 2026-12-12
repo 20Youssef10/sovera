@@ -66,12 +66,18 @@ public final class SoveraBridge {
         nativeAttach(host);
         A11yBridge.attach(host);
         SafBridge.init(host);
+        // MediaBridge registers its permission launcher on SafBridge's
+        // registry, so it must init after SafBridge (and dispose before it —
+        // see dispose()). MediaStore queries themselves need no Activity
+        // beyond the resolver, via MediaBridge.host().
+        MediaBridge.init(host);
         attached = true;
     }
 
     /** Releases Java-side helpers and clears every cached Rust JNI ref. */
     public static synchronized void dispose() {
         A11yBridge.reset();
+        MediaBridge.dispose();
         SafBridge.dispose();
         nativeDetach();
         activity = null;

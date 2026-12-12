@@ -319,6 +319,167 @@ pub fn backend_caps_for_roots(envelopes: &BTreeMap<String, SafCaps>) -> SafCaps 
     })
 }
 
+/// `PackageManager.PERMISSION_GRANTED` (0), delivered in the parallel
+/// `int[]` of a runtime-permission result (`MediaBridge` /
+/// `nativeOnPermissionsResult`). Mirrors
+/// `sovera_gui_native::android::contract::PERMISSION_GRANTED` (kept local
+/// for the same seam-mirroring reason as the SAF grant bits above).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const PERMISSION_GRANTED: i32 = 0;
+
+/// Runtime permission names the Explorer Library requests, verbatim from
+/// `MediaBridge` (`Manifest.permission.*` values). Unknown names in a
+/// result batch are ignored by [`MediaPermissions::apply_results`].
+pub const MEDIA_PERMISSION_IMAGES: &str = "android.permission.READ_MEDIA_IMAGES";
+/// See [`MEDIA_PERMISSION_IMAGES`].
+pub const MEDIA_PERMISSION_VIDEO: &str = "android.permission.READ_MEDIA_VIDEO";
+/// See [`MEDIA_PERMISSION_IMAGES`].
+pub const MEDIA_PERMISSION_AUDIO: &str = "android.permission.READ_MEDIA_AUDIO";
+/// API 34+ selected-photos access: grants only the images/videos the user
+/// picked in the permission dialog. The MediaStore provider filters rows
+/// itself under this grant, so it counts as access for the visual
+/// collections; audio has no partial analogue.
+pub const MEDIA_PERMISSION_VISUAL_USER_SELECTED: &str =
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED";
+/// Pre-API-33 legacy gate for every media collection (declared capped at
+/// `maxSdkVersion="32"`); a grant here sets all three collection flags.
+pub const MEDIA_PERMISSION_LEGACY_READ: &str = "android.permission.READ_EXTERNAL_STORAGE";
+
+/// Cached Library media-permission state, one flag per collection.
+///
+/// Seeded from `MediaBridge.hasMediaPermissions()` at install (persisted
+/// check) and updated from every permission-dialog result
+/// ([`MediaPermissions::apply_results`]); the UI thread owns the cache
+/// behind `FacadeState`'s mutex and the JNI thread never touches it. This
+/// is deliberately *not* persisted by SOVERA itself: grants can change in
+/// system settings between sessions, so the Java-side
+/// `checkSelfPermission` probe is the only source of truth at start-up
+/// (official partial-access guidance: never store permission state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaPermissions {
+    /// Full `READ_MEDIA_IMAGES` grant (or the legacy pre-33 grant).
+    pub images: bool,
+    /// Full `READ_MEDIA_AUDIO` grant (or the legacy pre-33 grant).
+    pub audio: bool,
+    /// Full `READ_MEDIA_VIDEO` grant (or the legacy pre-33 grant).
+    pub video: bool,
+    /// API 34+ `READ_MEDIA_VISUAL_USER_SELECTED` grant (selected
+    /// photos/videos only). Only ever set from a dialog result:
+    /// `hasMediaPermissions()` folds it into `images`/`video` instead.
+    pub visual_selected: bool,
+}
+
+impl MediaPermissions {
+    /// Builds a permission cache from its four flags.
+    pub const fn new(images: bool, audio: bool, video: bool, visual_selected: bool) -> Self {
+        Self {
+            images,
+            audio,
+            video,
+            visual_selected,
+        }
+    }
+
+    /// No grants known; no claim is made for any collection.
+    pub const fn none() -> Self {
+        Self {
+            images: false,
+            audio: false,
+            video: false,
+            visual_selected: false,
+        }
+    }
+
+    /// Whether any collection has usable access, the
+    /// `media_permissions_granted()` answer: a full grant anywhere, or
+    /// selected-photos access.
+    pub const fn any_granted(&self) -> bool {
+        self.images || self.audio || self.video || self.visual_selected
+    }
+
+    /// Whether `collection` (a Library wire name: `images`, `audio`,
+    /// `video`, `documents`, `recent`) currently has usable access.
+    ///
+    /// `images`/`video` count selected-photos access — under it the
+    /// provider returns exactly the user's selected subset, which is real
+    /// (if partial) access the face should label honestly rather than
+    /// treat as denied. `documents` (the `Files` view) and `recent` (the
+    /// union) need any grant at all. Unknown names claim nothing.
+    pub fn media_permission(&self, collection: &str) -> bool {
+        match collection {
+            "images" => self.images || self.visual_selected,
+            // Both spellings: the Java wire token is singular `video`,
+            // the frontend's collection slug (and the core enum variant
+            // `LibraryCollection::Videos`) is plural.
+            "video" | "videos" => self.video || self.visual_selected,
+            "audio" => self.audio,
+            "documents" | "recent" => self.any_granted(),
+            _ => false,
+        }
+    }
+
+    /// Folds one permission-dialog result (parallel name/grant arrays,
+    /// grant `0` == granted, anything else denied) into the cache.
+    ///
+    /// A name whose grant entry is missing (short slice) reads as denied
+    /// — conservative, never a claim. The legacy
+    /// `READ_EXTERNAL_STORAGE` grant sets all three collection flags (it
+    /// gates every collection pre-API-33). Unknown names are ignored, so
+    /// an unrelated permission in the same batch cannot disturb the map.
+    /// An empty batch (cancelled dialog) changes nothing.
+    pub fn apply_results(&mut self, permissions: &[String], grant_results: &[i32]) {
+        for (index, permission) in permissions.iter().enumerate() {
+            let granted = grant_results.get(index) == Some(&PERMISSION_GRANTED);
+            match permission.as_str() {
+                MEDIA_PERMISSION_IMAGES => self.images = granted,
+                MEDIA_PERMISSION_VIDEO => self.video = granted,
+                MEDIA_PERMISSION_AUDIO => self.audio = granted,
+                MEDIA_PERMISSION_VISUAL_USER_SELECTED => self.visual_selected = granted,
+                MEDIA_PERMISSION_LEGACY_READ => {
+                    self.images = granted;
+                    self.audio = granted;
+                    self.video = granted;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Parses the `MediaBridge.hasMediaPermissions()` object
+    /// `{"images":bool,"audio":bool,"video":bool}` (any key order,
+    /// whitespace tolerated).
+    ///
+    /// Returns `None` unless all three keys parse as booleans: the cache
+    /// keeps its previous contents on a malformed seed rather than
+    /// guessing grants. The Java emitter folds selected-photos access
+    /// into `images`/`video`, so `visual_selected` is left `false` here.
+    pub fn parse_has_permissions_json(payload: &str) -> Option<Self> {
+        Some(Self {
+            images: json_bool_value(payload, "images")?,
+            audio: json_bool_value(payload, "audio")?,
+            video: json_bool_value(payload, "video")?,
+            visual_selected: false,
+        })
+    }
+}
+
+/// Extracts `"key":true|false` from a flat JSON object string by scanning
+/// for the quoted key (the emitter is ours and fixed-shape; this parser
+/// only needs to tolerate key order and whitespace, and fails closed).
+fn json_bool_value(payload: &str, key: &str) -> Option<bool> {
+    let quoted_key = format!("\"{key}\"");
+    let key_at = payload.find(&quoted_key)?;
+    let rest = payload[key_at + quoted_key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Catalogue storage key ([`RootId::as_storage_key`]) for a SAF root URI,
 /// when the URI itself identifies the catalogue destination.
 ///
@@ -793,6 +954,113 @@ mod tests {
         assert_eq!(view.host_id(), 42);
         assert_eq!(A11yHostView::pending().host_id(), 0);
         assert_eq!(A11yActionWire::Select(7).node_id(), 7);
+    }
+
+    #[test]
+    fn media_permission_results_update_only_the_named_collection() {
+        let mut permissions = MediaPermissions::none();
+        permissions.apply_results(
+            &[
+                MEDIA_PERMISSION_IMAGES.to_owned(),
+                MEDIA_PERMISSION_AUDIO.to_owned(),
+            ],
+            &[PERMISSION_GRANTED, -1],
+        );
+        assert_eq!(
+            permissions,
+            MediaPermissions::new(true, false, false, false),
+            "images granted, audio denied, video untouched"
+        );
+        assert!(permissions.media_permission("images"));
+        assert!(!permissions.media_permission("audio"));
+        assert!(!permissions.media_permission("video"));
+        assert!(!permissions.media_permission("videos"));
+        assert!(permissions.media_permission("documents"));
+        assert!(permissions.media_permission("recent"));
+        assert!(permissions.any_granted());
+        assert!(!permissions.media_permission("bogus"));
+
+        // A later denial revokes exactly that collection.
+        permissions.apply_results(&[MEDIA_PERMISSION_IMAGES.to_owned()], &[-1]);
+        assert_eq!(permissions, MediaPermissions::none());
+        assert!(!permissions.any_granted());
+    }
+
+    #[test]
+    fn media_permission_selected_photos_count_as_visual_access_only() {
+        let mut permissions = MediaPermissions::none();
+        permissions.apply_results(
+            &[MEDIA_PERMISSION_VISUAL_USER_SELECTED.to_owned()],
+            &[PERMISSION_GRANTED],
+        );
+        assert!(permissions.visual_selected);
+        assert!(permissions.media_permission("images"));
+        assert!(permissions.media_permission("video"));
+        assert!(
+            !permissions.media_permission("audio"),
+            "audio has no partial-access analogue"
+        );
+        assert!(permissions.any_granted());
+        // Full grants supersede the partial flag without clearing it.
+        permissions.apply_results(&[MEDIA_PERMISSION_IMAGES.to_owned()], &[PERMISSION_GRANTED]);
+        assert!(permissions.images && permissions.visual_selected);
+    }
+
+    #[test]
+    fn media_permission_legacy_grant_opens_every_collection() {
+        let mut permissions = MediaPermissions::none();
+        permissions.apply_results(
+            &[MEDIA_PERMISSION_LEGACY_READ.to_owned()],
+            &[PERMISSION_GRANTED],
+        );
+        assert_eq!(permissions, MediaPermissions::new(true, true, true, false));
+        permissions.apply_results(&[MEDIA_PERMISSION_LEGACY_READ.to_owned()], &[-1]);
+        assert_eq!(permissions, MediaPermissions::none());
+    }
+
+    #[test]
+    fn media_permission_short_or_empty_results_claim_nothing() {
+        let mut permissions = MediaPermissions::new(true, true, true, false);
+        // Missing grant entry for a named permission reads as denied.
+        permissions.apply_results(&[MEDIA_PERMISSION_IMAGES.to_owned()], &[]);
+        assert!(!permissions.images && permissions.audio && permissions.video);
+        // Unknown names and empty batches change nothing.
+        let before = permissions;
+        permissions.apply_results(
+            &["android.permission.CAMERA".to_owned()],
+            &[PERMISSION_GRANTED],
+        );
+        permissions.apply_results(&[], &[]);
+        assert_eq!(permissions, before);
+    }
+
+    #[test]
+    fn media_permissions_seed_json_parses_order_insensitively_and_fails_closed() {
+        let parsed = MediaPermissions::parse_has_permissions_json(
+            "{\"images\":true,\"audio\":false,\"video\":true}",
+        )
+        .expect("emitter shape");
+        assert_eq!(parsed, MediaPermissions::new(true, false, true, false));
+        let parsed = MediaPermissions::parse_has_permissions_json(
+            "{ \"video\" : false , \"images\" : false , \"audio\" : true }",
+        )
+        .expect("reordered shape");
+        assert_eq!(parsed, MediaPermissions::new(false, true, false, false));
+        assert_eq!(
+            MediaPermissions::parse_has_permissions_json("[]"),
+            None,
+            "an array is not the seed object"
+        );
+        assert_eq!(
+            MediaPermissions::parse_has_permissions_json("{\"images\":true}"),
+            None,
+            "a partial object must not guess the missing keys"
+        );
+        assert_eq!(
+            MediaPermissions::parse_has_permissions_json("not json"),
+            None
+        );
+        assert_eq!(MediaPermissions::parse_has_permissions_json(""), None);
     }
 
     #[test]

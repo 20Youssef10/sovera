@@ -15,8 +15,11 @@
 
 #[cfg(target_os = "android")]
 mod bridge;
+mod library;
 mod mobile;
 mod seams;
+
+pub use library::MediaLibraryProvider;
 
 pub use mobile::{apply_mobile_snapshot, create_mobile_ui, run_mobile};
 pub use seams::{
