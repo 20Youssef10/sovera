@@ -28,7 +28,11 @@
 //! storage-roots catalogue ([`roots`]): the named places faces offer,
 //! with stable ids and honest availability states, the Android
 //! volumes-snapshot merge and the [`RootRoute`] router that decides
-//! how each entry opens.
+//! how each entry opens. The Explorer library slice adds the
+//! desktop [`library`] service: a bounded, cancellable filesystem
+//! walk over those roots behind the object-safe
+//! [`LibraryProvider`] trait the Android MediaStore provider
+//! follows against.
 //!
 //! # Backend injection and the M4 SAF limit
 //!
@@ -51,6 +55,7 @@
 pub mod config;
 pub mod grants;
 pub mod hooks;
+pub mod library;
 pub mod mount;
 pub mod ops;
 pub mod recycle;
@@ -68,6 +73,10 @@ pub use grants::{
     Capability, Grant, GrantError, GrantStore, canonicalise_path_lexically, scope_matches,
 };
 pub use hooks::{HOOK_BUDGET, HookDecision, NoopHooks, OpContext, OpHook};
+pub use library::{
+    DEFAULT_LIBRARY_PAGE_LIMIT, DesktopLibraryProvider, LibraryCollection, LibraryItem,
+    LibraryPage, LibraryProvider, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
+};
 pub use mount::MountTable;
 pub use ops::{Op, OpJournal, OperationPlan, OpsEngine, UndoLog};
 pub use recycle::resolve_remove_mode;
