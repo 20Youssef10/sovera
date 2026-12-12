@@ -297,11 +297,7 @@ pub fn restored_caps_for_roots(
 /// the safety floor; the per-root map above remains the UI's truth.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn restored_envelope_for_root(uri: &str, flags_bits: i32) -> SafCaps {
-    SafCaps::new(
-        saf_caps_for_root(flags_bits).write,
-        true,
-        is_tree_uri(uri),
-    )
+    SafCaps::new(saf_caps_for_root(flags_bits).write, true, is_tree_uri(uri))
 }
 
 /// Recomputes the backend's global [`SafCaps`] envelope from the current
@@ -670,23 +666,21 @@ mod tests {
             Some(&RootCaps::new(true, false)),
             "read-only tree must not gain write from the document"
         );
-        assert_eq!(
-            restored.get(&document),
-            Some(&RootCaps::new(true, true))
-        );
+        assert_eq!(restored.get(&document), Some(&RootCaps::new(true, true)));
 
         // Empty retained set: no entries at all, even when flags claim
         // write for roots that are not retained.
-        assert!(restored_caps_for_roots(
-            &BTreeSet::new(),
-            &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
-        )
-        .is_empty());
+        assert!(
+            restored_caps_for_roots(
+                &BTreeSet::new(),
+                &flags(&[(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE)]),
+            )
+            .is_empty()
+        );
 
         // No flags entry (the pre-flags reconciliation path): the root is
         // present (membership known) but no capability is invented.
-        let restored =
-            restored_caps_for_roots(&BTreeSet::from([tree.clone()]), &BTreeMap::new());
+        let restored = restored_caps_for_roots(&BTreeSet::from([tree.clone()]), &BTreeMap::new());
         assert_eq!(restored.get(&tree), Some(&RootCaps::none()));
 
         // READ alone never claims write; WRITE survives the restore
@@ -715,10 +709,7 @@ mod tests {
             &BTreeSet::from([document.clone()]),
             &flags(&[(&document, SAF_GRANT_WRITE)]),
         );
-        assert_eq!(
-            restored.get(&document),
-            Some(&RootCaps::new(false, true))
-        );
+        assert_eq!(restored.get(&document), Some(&RootCaps::new(false, true)));
     }
 
     #[test]
@@ -731,8 +722,7 @@ mod tests {
         assert!(envelope.persist && envelope.list_tree && !envelope.write);
         let envelope = restored_envelope_for_root(&tree, SAF_GRANT_READ);
         assert!(envelope.persist && envelope.list_tree && !envelope.write);
-        let envelope =
-            restored_envelope_for_root(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE);
+        let envelope = restored_envelope_for_root(&tree, SAF_GRANT_READ | SAF_GRANT_WRITE);
         assert!(envelope.persist && envelope.list_tree && envelope.write);
         // A restored writable document persists and writes, without
         // claiming tree listing.
@@ -743,7 +733,10 @@ mod tests {
         // removing the write-capable root shrinks `write` back to false
         // (the old monotonic merge could never shrink).
         let mut envelopes = BTreeMap::from([
-            (tree.clone(), restored_envelope_for_root(&tree, SAF_GRANT_READ)),
+            (
+                tree.clone(),
+                restored_envelope_for_root(&tree, SAF_GRANT_READ),
+            ),
             (
                 document.clone(),
                 restored_envelope_for_root(&document, SAF_GRANT_WRITE),
@@ -754,18 +747,17 @@ mod tests {
         envelopes.remove(&document);
         let backend = backend_caps_for_roots(&envelopes);
         assert!(!backend.write && backend.persist && backend.list_tree);
-        assert_eq!(
-            backend_caps_for_roots(&BTreeMap::new()),
-            SafCaps::none()
-        );
+        assert_eq!(backend_caps_for_roots(&BTreeMap::new()), SafCaps::none());
     }
 
     #[test]
     fn root_storage_keys_classify_only_recognised_roots() {
-        let data =
-            String::from("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.app");
-        let obb =
-            String::from("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fobb%2Fcom.example.app");
+        let data = String::from(
+            "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.example.app",
+        );
+        let obb = String::from(
+            "content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fobb%2Fcom.example.app",
+        );
         let dcim =
             String::from("content://com.android.externalstorage.documents/tree/primary%3ADCIM");
         assert_eq!(
@@ -781,12 +773,12 @@ mod tests {
             Some(RootId::AndroidPrimary.as_storage_key())
         );
         // Unclassified roots make no catalogue claim.
-        let sd = String::from(
-            "content://com.android.externalstorage.documents/tree/1234-5678%3ADCIM",
-        );
+        let sd =
+            String::from("content://com.android.externalstorage.documents/tree/1234-5678%3ADCIM");
         assert_eq!(root_storage_key_for_uri(&sd), None);
-        let document =
-            String::from("content://com.android.externalstorage.documents/document/primary%3Afile.txt");
+        let document = String::from(
+            "content://com.android.externalstorage.documents/document/primary%3Afile.txt",
+        );
         assert_eq!(root_storage_key_for_uri(&document), None);
     }
 

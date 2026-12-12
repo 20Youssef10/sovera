@@ -106,10 +106,7 @@ fn install_facade(facade: Arc<crate::bridge::FacadeState>) {
 
 #[cfg(target_os = "android")]
 fn installed_facade() -> Option<Arc<crate::bridge::FacadeState>> {
-    FACADE
-        .read()
-        .ok()
-        .and_then(|slot| slot.as_ref().cloned())
+    FACADE.read().ok().and_then(|slot| slot.as_ref().cloned())
 }
 
 /// Upper bound on entries materialised from one listing. The mobile face
@@ -440,8 +437,7 @@ fn synthesised_row(key: &str, label: &str, glyph: &str, detail: &str) -> RootRow
 /// when the probe found the folder, otherwise the reason it cannot
 /// open yet. Never a fabricated path.
 fn downloads_row(catalogue: &MobileCatalogue) -> RootRow {
-    let (path_text, detail_text) = match (&catalogue.downloads, primary_path_of(&catalogue.roots))
-    {
+    let (path_text, detail_text) = match (&catalogue.downloads, primary_path_of(&catalogue.roots)) {
         (Some(path), _) => (path.as_str(), ""),
         (None, Some(_)) => ("", "Not found"),
         (None, None) => ("", "Grant needed"),
@@ -945,11 +941,7 @@ fn apply_cached_mobile(
     Ok(())
 }
 
-fn wire_callbacks(
-    ui: &MobileWindow,
-    controller: Arc<Mutex<GuiApp>>,
-    nav: Arc<Mutex<MobileNav>>,
-) {
+fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>, nav: Arc<Mutex<MobileNav>>) {
     let weak = ui.as_weak();
 
     ui.on_request_action({
@@ -1228,9 +1220,7 @@ fn open_path(app: &mut GuiApp, nav: &mut MobileNav, path: String) {
         return;
     }
     app.handle_action(GuiAction::Open(path.clone()));
-    if app.snapshot_state().root == path
-        && nav.slot().trail.last() != Some(&path)
-    {
+    if app.snapshot_state().root == path && nav.slot().trail.last() != Some(&path) {
         nav.slot_mut().trail.push(path);
     }
 }
@@ -1843,18 +1833,8 @@ mod tests {
                     None,
                     RootAvailability::NeedsGrant,
                 ),
-                fixture_entry(
-                    RootId::Trash,
-                    "Recycle Bin",
-                    None,
-                    RootAvailability::Ready,
-                ),
-                fixture_entry(
-                    RootId::Network,
-                    "Network",
-                    None,
-                    RootAvailability::Ready,
-                ),
+                fixture_entry(RootId::Trash, "Recycle Bin", None, RootAvailability::Ready),
+                fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready),
             ],
             downloads: Some(String::from("/storage/emulated/0/Download")),
         }
@@ -1994,14 +1974,8 @@ mod tests {
         for (command, expected) in [
             ("mobile-open:mobile-system", "System is not available yet"),
             ("mobile-open:mobile-apps", "Apps is not available yet"),
-            (
-                "mobile-open:trash",
-                "Recycle Bin is not available yet",
-            ),
-            (
-                "mobile-open:network",
-                "Network is not available yet",
-            ),
+            ("mobile-open:trash", "Recycle Bin is not available yet"),
+            ("mobile-open:network", "Network is not available yet"),
             (
                 "mobile-open:mobile-library-images",
                 "Library is not available yet",
@@ -2009,7 +1983,8 @@ mod tests {
         ] {
             dispatch(&mut app, &mut nav, &cat, command);
             assert_eq!(
-                app.snapshot_state().status, expected,
+                app.snapshot_state().status,
+                expected,
                 "{command} must explain itself"
             );
             assert_eq!(app.snapshot_state().root, root_before, "{command}");

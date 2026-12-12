@@ -98,7 +98,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sovera_vfs::{VfsError, VfsPath};
 
 use crate::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
-use crate::roots::{discover_roots, RootAvailability, RootEntry};
+use crate::roots::{RootAvailability, RootEntry, discover_roots};
 
 /// Maximum directory entries inspected by one library query.
 ///
@@ -545,18 +545,18 @@ impl DesktopScanner<'_> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sovera_vfs::VfsPath;
 
     use super::{
-        DesktopLibraryProvider, LibraryCollection, LibraryPage, LibraryProvider,
-        DEFAULT_LIBRARY_PAGE_LIMIT, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
+        DEFAULT_LIBRARY_PAGE_LIMIT, DesktopLibraryProvider, LibraryCollection, LibraryPage,
+        LibraryProvider, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
     };
     use crate::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
-    use crate::roots::{discover_roots, RootAvailability, RootEntry, RootId};
+    use crate::roots::{RootAvailability, RootEntry, RootId, discover_roots};
 
     /// A throwaway fixture tree under the system temp directory.
     ///
@@ -653,10 +653,11 @@ mod tests {
         );
         assert!(!page.truncated);
         assert_eq!(page.skipped_errors, 0);
-        assert!(page
-            .items
-            .iter()
-            .all(|item| item.collection == LibraryCollection::Images));
+        assert!(
+            page.items
+                .iter()
+                .all(|item| item.collection == LibraryCollection::Images)
+        );
         let first = &page.items[0];
         assert_eq!(first.path, VfsPath::local(tree.path("a.jpg")).to_string());
         assert_eq!(first.size, Some(4));
