@@ -1357,10 +1357,7 @@ fn push_local_sentinel(nav: &mut MobileNav, sentinel: LocalSentinel) {
 /// pushing a sentinel onto another tab's trail.
 fn activate_local_sentinel(app: &mut GuiApp, nav: &mut MobileNav, sentinel: LocalSentinel) {
     if nav.active != MobileTab::Local {
-        app.set_status(format!(
-            "{} is in the Local tab",
-            sentinel.label()
-        ));
+        app.set_status(format!("{} is in the Local tab", sentinel.label()));
         return;
     }
     push_local_sentinel(nav, sentinel);
@@ -1430,11 +1427,7 @@ enum AppActivation {
     NoPrimaryPath { label: String },
 }
 
-fn app_activation_for(
-    app: &InstalledApp,
-    primary: Option<&str>,
-    has_read: bool,
-) -> AppActivation {
+fn app_activation_for(app: &InstalledApp, primary: Option<&str>, has_read: bool) -> AppActivation {
     let Some(primary) = primary else {
         return AppActivation::NoPrimaryPath {
             label: app.label.clone(),
@@ -1571,11 +1564,7 @@ fn system_visible_entries(entries: &[SystemEntry], search: &str) -> Vec<SystemEn
 /// (the one subline field carries both facts the brief requires).
 /// The dispatch key carries the display index into the
 /// search-filtered view, exactly like library item taps.
-fn system_entry_rows(
-    entries: &[SystemEntry],
-    search: &str,
-    selected: usize,
-) -> Vec<RootRow> {
+fn system_entry_rows(entries: &[SystemEntry], search: &str, selected: usize) -> Vec<RootRow> {
     system_visible_entries(entries, search)
         .iter()
         .enumerate()
@@ -1601,8 +1590,12 @@ enum SystemActivation {
     /// Readable at probe time: attempt the ordinary open-by-path
     /// listing (a later refusal surfaces as its honest error).
     OpenPath(String),
-    Denied { label: String },
-    Missing { label: String },
+    Denied {
+        label: String,
+    },
+    Missing {
+        label: String,
+    },
 }
 
 fn system_activation_for(entry: &SystemEntry) -> SystemActivation {
@@ -1821,8 +1814,7 @@ pub fn run_mobile() -> Result<(), GuiError> {
     // (first call probes Java once); host builds have no facade and
     // seed honest empty lists.
     #[cfg(target_os = "android")]
-    let (installed_apps, system_entries) =
-        (bridge.installed_apps(), bridge.system_entries());
+    let (installed_apps, system_entries) = (bridge.installed_apps(), bridge.system_entries());
     #[cfg(not(target_os = "android"))]
     let (installed_apps, system_entries) = (Vec::new(), Vec::new());
     let catalogue = install_catalogue(catalogue_roots, installed_apps, system_entries);
@@ -2045,9 +2037,7 @@ fn apply_cached_mobile(
         ui.set_rows(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
         let catalogue = current_catalogue();
         let entries = match sentinel {
-            LocalSentinel::Apps => {
-                app_entry_rows(&catalogue.apps, app.search(), saved_selected)
-            }
+            LocalSentinel::Apps => app_entry_rows(&catalogue.apps, app.search(), saved_selected),
             LocalSentinel::System => {
                 system_entry_rows(&catalogue.system, app.search(), saved_selected)
             }
@@ -2394,10 +2384,7 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
     }
     // An Apps/System sentinel restores its list view, never a
     // `set_root` of the sentinel (same rule as Library above).
-    if let Some(sentinel) = top
-        .as_deref()
-        .and_then(local_sentinel_for_trail)
-    {
+    if let Some(sentinel) = top.as_deref().and_then(local_sentinel_for_trail) {
         if selected > 0 {
             app.handle_action(GuiAction::Select(selected));
         }
@@ -3906,10 +3893,7 @@ mod tests {
             "com.example.alpha",
             "the package is the subline"
         );
-        assert_eq!(
-            rows[0].id_key.as_str(),
-            "mobile-app:com.example.alpha"
-        );
+        assert_eq!(rows[0].id_key.as_str(), "mobile-app:com.example.alpha");
         assert!(rows[1].selected, "the preserved selection is marked");
         let by_package = app_entry_rows(&apps, "org.other", 0);
         assert_eq!(by_package.len(), 1, "search filters by package too");
@@ -4003,10 +3987,7 @@ mod tests {
             &cat,
             "mobile-open:mobile-app:com.example.alpha",
         );
-        assert_eq!(
-            app.snapshot_state().status,
-            "Alpha needs access granted"
-        );
+        assert_eq!(app.snapshot_state().status, "Alpha needs access granted");
         assert_eq!(app.snapshot_state().root, root_before);
         assert_eq!(nav.local.trail, vec![String::from("apps")]);
 
@@ -4029,10 +4010,7 @@ mod tests {
         let rows = system_entry_rows(&entries, "", 0);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].detail_text.as_str(), "/system · Ready");
-        assert_eq!(
-            rows[1].detail_text.as_str(),
-            "/data/system · Access denied"
-        );
+        assert_eq!(rows[1].detail_text.as_str(), "/data/system · Access denied");
         assert_eq!(rows[2].id_key.as_str(), "mobile-system-entry:2");
         assert_eq!(
             system_activation_for(&entries[0]),
@@ -4066,10 +4044,7 @@ mod tests {
             &cat,
             "mobile-open:mobile-system-entry:1",
         );
-        assert_eq!(
-            app.snapshot_state().status,
-            "Internal data: access denied"
-        );
+        assert_eq!(app.snapshot_state().status, "Internal data: access denied");
         assert_eq!(app.snapshot_state().root, "/");
         dispatch(
             &mut app,
@@ -4118,7 +4093,8 @@ mod tests {
         assert_eq!(nav.local.trail, vec![String::from("apps")]);
         assert_eq!(app.snapshot_state().status, "Apps");
         assert_eq!(
-            app.snapshot_state().root, "/",
+            app.snapshot_state().root,
+            "/",
             "restoring the sentinel never sets it as the root"
         );
     }
@@ -4154,10 +4130,7 @@ mod tests {
             "the URI is the location row subline"
         );
         assert_eq!(rows[1].glyph.as_str(), "◎");
-        assert_eq!(
-            rows[1].id_key.as_str(),
-            "network:file:///srv/shared"
-        );
+        assert_eq!(rows[1].id_key.as_str(), "network:file:///srv/shared");
         assert_eq!(rows[2].detail_text.as_str(), "smb://server/share");
 
         // file:// Ready opens its resolved local path in one tap.
@@ -4189,7 +4162,10 @@ mod tests {
             "Studio NAS: unsupported protocol"
         );
         assert_eq!(app.snapshot_state().root, "/");
-        assert!(nav.at_landing(), "an unsupported location must not navigate");
+        assert!(
+            nav.at_landing(),
+            "an unsupported location must not navigate"
+        );
 
         // The singleton keeps its existing status-only behaviour.
         dispatch(&mut app, &mut nav, &cat, "mobile-open:network");

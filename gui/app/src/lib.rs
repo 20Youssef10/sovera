@@ -29,8 +29,7 @@ pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};
 pub use preview::{library_query, library_query_with_provider, theme_tokens};
 pub use state::{
     ExtCommand, ExtView, GuiApp, HomeActivation, LibraryItemView, NetworkCommand,
-    NetworkRemoveConfirm, RemoveCommand, RemoveConfirm, TrashCommand, TrashConfirm,
-    TrashEntryView,
+    NetworkRemoveConfirm, RemoveCommand, RemoveConfirm, TrashCommand, TrashConfirm, TrashEntryView,
 };
 
 slint::include_modules!();
@@ -665,7 +664,14 @@ pub fn run_gui() -> Result<(), GuiError> {
         if let Some(manager) = &manager {
             refresh_extensions(&mut guard, manager);
         }
-        refresh_ui(&ui, &mut guard, &controller, &directory_cache, &trash_state, &library_state);
+        refresh_ui(
+            &ui,
+            &mut guard,
+            &controller,
+            &directory_cache,
+            &trash_state,
+            &library_state,
+        );
     }
     wire_callbacks(
         &ui,
@@ -958,7 +964,14 @@ fn wire_callbacks(
             );
             drain_network_commands(&mut app);
             let quitting = app.quitting;
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
             if quitting {
                 let _ = slint::quit_event_loop();
             }
@@ -982,7 +995,14 @@ fn wire_callbacks(
             // Bare names join the current root; absolute paths pass through.
             let target = resolve_open_target(&app.root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 
@@ -1004,7 +1024,14 @@ fn wire_callbacks(
                 return;
             };
             app.open_root_by_key(key.as_ref());
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 
@@ -1023,7 +1050,14 @@ fn wire_callbacks(
                 return;
             };
             app.handle_action(GuiAction::OpenHome);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 
@@ -1049,7 +1083,14 @@ fn wire_callbacks(
                 label: label.to_string(),
             });
             drain_network_commands(&mut app);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 
@@ -1083,7 +1124,14 @@ fn wire_callbacks(
                 selected = count - 1;
             }
             app.handle_action(GuiAction::Select(selected));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 
@@ -1113,7 +1161,14 @@ fn wire_callbacks(
             app.library_open = None;
             app.clear_confirms();
             app.status = format!("Tab {}", app.active_tab + 1);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }
     });
 }
@@ -1167,7 +1222,14 @@ fn register_hotkeys(
                 &library_state,
             );
             drain_network_commands(&mut app);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
+            refresh_ui(
+                &ui,
+                &mut app,
+                &controller,
+                &directory_cache,
+                &trash_state,
+                &library_state,
+            );
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
         }
@@ -1346,9 +1408,7 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
                 // entry through the same resolution as a click: a
                 // catalogue root, or a library collection.
                 match app.home_activation_at(app.selected) {
-                    Some(HomeActivation::Root(id)) => {
-                        app.handle_action(GuiAction::OpenRoot(id))
-                    }
+                    Some(HomeActivation::Root(id)) => app.handle_action(GuiAction::OpenRoot(id)),
                     Some(HomeActivation::Library(collection)) => {
                         app.handle_action(GuiAction::OpenLibrary(collection))
                     }
@@ -1552,9 +1612,7 @@ impl LibraryWorkerState {
 
 type SharedLibraryState = Arc<Mutex<LibraryWorkerState>>;
 
-fn lock_library_state(
-    state: &Mutex<LibraryWorkerState>,
-) -> MutexGuard<'_, LibraryWorkerState> {
+fn lock_library_state(state: &Mutex<LibraryWorkerState>) -> MutexGuard<'_, LibraryWorkerState> {
     state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
@@ -1690,7 +1748,9 @@ fn drive_trash_work(
         }
     };
     match command {
-        Some(command) => spawn_trash_op(trash_state, controller, weak, cache, library_state, command),
+        Some(command) => {
+            spawn_trash_op(trash_state, controller, weak, cache, library_state, command)
+        }
         None => spawn_trash_listing(trash_state, controller, weak, cache, library_state),
     }
 }
@@ -1798,7 +1858,15 @@ fn drain_remove_commands(
     library_state: &SharedLibraryState,
 ) {
     for command in app.take_remove_commands() {
-        spawn_remove_op(controller, weak, cache, trash_state, engine, library_state, command);
+        spawn_remove_op(
+            controller,
+            weak,
+            cache,
+            trash_state,
+            engine,
+            library_state,
+            command,
+        );
     }
 }
 
@@ -1921,7 +1989,14 @@ fn spawn_remove_undo(
     std::thread::spawn(move || {
         let result = execute_undo(&engine);
         if let Err(error) = slint::invoke_from_event_loop(move || {
-            apply_undo_result(&weak, &controller, &cache, &trash_state, result, &library_state);
+            apply_undo_result(
+                &weak,
+                &controller,
+                &cache,
+                &trash_state,
+                result,
+                &library_state,
+            );
         }) {
             eprintln!("sovera-gui: undo wake-up failed: {error}");
         }
@@ -2057,7 +2132,14 @@ fn refresh_ui(
     library_state: &SharedLibraryState,
 ) {
     apply_cached_ui(ui, app, cache);
-    drive_trash_work(app, controller, &ui.as_weak(), trash_state, cache, library_state);
+    drive_trash_work(
+        app,
+        controller,
+        &ui.as_weak(),
+        trash_state,
+        cache,
+        library_state,
+    );
     drive_library_work(
         app,
         controller,
@@ -2125,10 +2207,7 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     // trash entries and in a library view it indexes collection
     // items, so the file-row clamp must not reset it there (the
     // mirror setters clamp against their own rows).
-    if !app.home_open
-        && !app.trash_open
-        && app.library_open.is_none()
-        && app.selected >= rows.len()
+    if !app.home_open && !app.trash_open && app.library_open.is_none() && app.selected >= rows.len()
     {
         app.selected = rows.len().saturating_sub(1);
     }
@@ -2161,7 +2240,14 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     // from the seeded catalogue on every refresh — a handful of rows —
     // so selection highlight and capacity text always match the state.
     let (sections, home_total) = home_models(app);
-    let [quick_access, partitions, primary_folders, library, network, trash] = sections;
+    let [
+        quick_access,
+        partitions,
+        primary_folders,
+        library,
+        network,
+        trash,
+    ] = sections;
     ui.set_home_open(app.home_open);
     ui.set_home_quick_access(roots_model(quick_access));
     ui.set_home_partitions(roots_model(partitions.clone()));

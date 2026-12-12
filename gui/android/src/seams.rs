@@ -1952,13 +1952,14 @@ mod tests {
 
     #[test]
     fn merge_mobile_trash_sorts_newest_first_with_none_last_and_stable_ties() {
-        let staged = |stage_id: &str, name: &str, deleted_at: Option<i64>| MobileTrashItem::Staged {
-            stage_id: stage_id.to_owned(),
-            name: name.to_owned(),
-            origin_uri: format!("content://docs/document/{stage_id}"),
-            deleted_at,
-            size: Some(1),
-        };
+        let staged =
+            |stage_id: &str, name: &str, deleted_at: Option<i64>| MobileTrashItem::Staged {
+                stage_id: stage_id.to_owned(),
+                name: name.to_owned(),
+                origin_uri: format!("content://docs/document/{stage_id}"),
+                deleted_at,
+                size: Some(1),
+            };
         let media = |uri: &str, name: &str, modified: Option<i64>| MobileTrashItem::Media {
             uri: uri.to_owned(),
             path: None,

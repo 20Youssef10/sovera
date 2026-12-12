@@ -23,10 +23,9 @@ use sovera_core::{RootEntry, discover_roots, merge_android_volumes};
 use sovera_gui::{GuiAction, GuiApp};
 use sovera_gui_native::android::{
     A11yAction, AutoPickGuard, JniBridgeAttacher, JniFacade, SafRequestKind, SafRoot,
-    configure_a11y, default_root_path, installed_apps_json, jni_entry_points,
-    media_delete_request, media_permissions_json, media_trash_request, register_android_saf,
-    request_media_permissions, request_open_tree, request_tree_grant, set_facade,
-    system_entries_json, volumes_json,
+    configure_a11y, default_root_path, installed_apps_json, jni_entry_points, media_delete_request,
+    media_permissions_json, media_trash_request, register_android_saf, request_media_permissions,
+    request_open_tree, request_tree_grant, set_facade, system_entries_json, volumes_json,
 };
 use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsBackend, VfsError, VfsPath};
 

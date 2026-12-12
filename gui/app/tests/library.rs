@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sovera_core::roots::{RootAvailability, RootEntry, RootId};
 use sovera_core::{DesktopLibraryProvider, LibraryCollection, LibraryItem, LibraryPage};
-use sovera_gui::{library_query_with_provider, GuiAction, GuiApp, HomeActivation};
+use sovera_gui::{GuiAction, GuiApp, HomeActivation, library_query_with_provider};
 
 /// A throwaway fixture tree under the system temp directory.
 struct TempTree {

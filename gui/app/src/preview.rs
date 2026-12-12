@@ -11,12 +11,12 @@
 //! folder.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
 use sovera_core::{
-    DesktopLibraryProvider, Entry, EntryKind, LibraryCollection, LibraryPage, LibraryProvider,
-    MountTable, Session, VfsPath, DEFAULT_LIBRARY_PAGE_LIMIT,
+    DEFAULT_LIBRARY_PAGE_LIMIT, DesktopLibraryProvider, Entry, EntryKind, LibraryCollection,
+    LibraryPage, LibraryProvider, MountTable, Session, VfsPath,
 };
 use sovera_preview::{Preview, PreviewKind, extension_of, preview_for_bytes};
 use sovera_theme::ThemeTokens;
