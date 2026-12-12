@@ -341,7 +341,10 @@ pub fn trash_listing() -> Result<(Vec<TrashEntryView>, TrashCaps), String> {
 /// after it: `(operation result, listing result)`. Named so neither
 /// the worker nor its UI-thread handler annotates the nested tuple
 /// inline (`clippy::type_complexity`).
-pub type TrashOpOutcome = (Result<(), String>, Result<(Vec<TrashEntryView>, TrashCaps), String>);
+pub type TrashOpOutcome = (
+    Result<(), String>,
+    Result<(Vec<TrashEntryView>, TrashCaps), String>,
+);
 
 /// Runs one queued trash command against the backend, then re-lists.
 ///
