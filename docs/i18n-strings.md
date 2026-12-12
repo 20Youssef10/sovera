@@ -172,6 +172,36 @@ label values are unchanged.
   - Follow-up: host status sentences stay English-only until the M7
     Rust-face externalisation (ADR-0018 D1C); remove flows switch to
     the core remove-mode policy in the parallel core slice.
+- **2026-12-12 — break-glass: Explorer mobile slice (phone 3-tab UI) —
+  7 new msgids (catalogues 105 → 112), Rust-face counts unchanged.**
+  - File(s): `gui/app/ui/app.slint` (MobileTabBar/MobileTabButton/
+    MobileEntryRow + MobileWindow landing/rail/tab-bar regions),
+    `gui/android/src/mobile.rs` (tab navigation, catalogue landing
+    rows, dispatch — outside the counted `gui/app/src` tree, so check
+    (c) is unaffected), `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Local`, `Library`, `Local tab`,
+    `Library tab`, `Network tab`, `Destinations`, `Places` — en
+    msgid == msgstr; de/fr/es/zh-CN authored for all seven. The
+    Slint tree now carries 101 distinct `@tr` msgids against 112
+    catalogue entries. Entry-row labels and availability sublines
+    ride the host catalogue projection (English host strings, the
+    desktop `RootRow` precedent); placeholder status sentences
+    ("Library is not available yet", "System is not available yet",
+    …) follow the existing host-literal status pattern and are
+    counted separately per 03 §8.4 — they live in `gui/android/src`,
+    which the freeze script does not count.
+  - Justification: the Explorer mobile slice (01 FR-MOB/AC-MOB,
+    03 §2.3 phone sections) adds the Local/Library/Network
+    destinations; their captions, qualified accessible names
+    ("… tab" in full, 03 F9) and landing container labels are new
+    user-visible strings that must be `@tr` msgids in all catalogues.
+    Counted with `check_string_freeze.py`: checks (a)/(b) PASS at
+    101/112, (c) unchanged (term 1212, tui 283, gui 508).
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); Library/Network
+    placeholder sentences are replaced by real surfaces in their
+    slices (MediaStore provider, network catalogue completion).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -291,6 +321,13 @@ label values are unchanged.
 | 103 | `Delete permanently` | discard confirmation button text/label | 1212, 1214 |
 | 104 | `Cancel` | confirmation dialog cancel button text/label | 1188, 1190 |
 | 105 | `Deleted item {}` | accessible-label, trash row container | 896 |
+| 106 | `Local` | mobile tab-bar + rail caption (added 2026-12-12 break-glass, Explorer mobile slice) | 2116, 2226 |
+| 107 | `Library` | mobile tab-bar + rail caption | 2124, 2234 |
+| 108 | `Local tab` | accessible-label, mobile Local destination button | 2117, 2227 |
+| 109 | `Library tab` | accessible-label, mobile Library destination button | 2125, 2235 |
+| 110 | `Network tab` | accessible-label, mobile Network destination button | 2133, 2243 |
+| 111 | `Destinations` | accessible-label, mobile tab bar + tablet rail containers | 2109, 2218 |
+| 112 | `Places` | accessible-label, mobile landing entry list | 2380 |
 
 ## Excluded (not msgids, with reasons)
 

@@ -323,3 +323,24 @@ msgstr "⟦Cáncél•••⟧"
 
 msgid "Deleted item {}"
 msgstr "⟦Délétéd ítém {}••••••⟧"
+
+msgid "Local"
+msgstr "⟦Lócál•••⟧"
+
+msgid "Library"
+msgstr "⟦Líbráry•••⟧"
+
+msgid "Local tab"
+msgstr "⟦Lócál táb••••••⟧"
+
+msgid "Library tab"
+msgstr "⟦Líbráry táb••••••⟧"
+
+msgid "Network tab"
+msgstr "⟦Nétwórk táb••••••⟧"
+
+msgid "Destinations"
+msgstr "⟦Déstínátíóns••••••⟧"
+
+msgid "Places"
+msgstr "⟦Plácés•••⟧"

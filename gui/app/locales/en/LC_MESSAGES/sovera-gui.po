@@ -323,3 +323,24 @@ msgstr "Cancel"
 
 msgid "Deleted item {}"
 msgstr "Deleted item {}"
+
+msgid "Local"
+msgstr "Local"
+
+msgid "Library"
+msgstr "Library"
+
+msgid "Local tab"
+msgstr "Local tab"
+
+msgid "Library tab"
+msgstr "Library tab"
+
+msgid "Network tab"
+msgstr "Network tab"
+
+msgid "Destinations"
+msgstr "Destinations"
+
+msgid "Places"
+msgstr "Places"

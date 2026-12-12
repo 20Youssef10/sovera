@@ -14,11 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
-use sovera_core::{Entry, EntryKind};
+use sovera_core::{
+    Entry, EntryKind, RootAvailability, RootEntry, RootId, RootRoute, route_for_entry,
+};
 use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
 
-use crate::{ExtensionRow, FileRow, MobileWindow, SoveraTheme};
+use crate::{ExtensionRow, FileRow, MobileWindow, RootRow, SoveraTheme};
 
 /// SAF backend installed by the JNI bridge for `content://` roots.
 ///
@@ -84,6 +86,32 @@ pub(crate) fn install_saf_backend(backend: Arc<dyn VfsBackend>) {
     }
 }
 
+/// The installed bridge facade, for per-root grant actions from
+/// dispatch (Android only; host builds have no facade and every
+/// grant helper answers "unavailable"). Installed by `run_mobile`
+/// right after `bridge::install`, following the `SAF_BACKEND`
+/// precedent: the bridge stays the JNI owner, this static is only
+/// the UI thread's handle for `root_caps` / `request_root_grant`.
+#[cfg(target_os = "android")]
+static FACADE: RwLock<Option<Arc<crate::bridge::FacadeState>>> = RwLock::new(None);
+
+/// Installs the bridge facade handle (see [`FACADE`]).
+#[cfg(target_os = "android")]
+fn install_facade(facade: Arc<crate::bridge::FacadeState>) {
+    match FACADE.write() {
+        Ok(mut slot) => *slot = Some(facade),
+        Err(poison) => *poison.into_inner() = Some(facade),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn installed_facade() -> Option<Arc<crate::bridge::FacadeState>> {
+    FACADE
+        .read()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+}
+
 /// Upper bound on entries materialised from one listing. The mobile face
 /// renders through a virtualised `ListView`, but the canonical a11y tree is
 /// built from the same listing, so an unbounded listing would still blow up
@@ -126,6 +154,426 @@ fn lock_listing_cache() -> MutexGuard<'static, ListingCache> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// The three top-level phone destinations (Explorer mobile slice;
+/// 01 FR-MOB-01, 03 §2.3). Distinct from the browser-tab strip: these
+/// switch *surfaces*, each with its own minimal trail (below), never
+/// `GuiApp` directory tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileTab {
+    Local,
+    Library,
+    Network,
+}
+
+impl MobileTab {
+    /// Slint `mobile-tab` index (0 Local, 1 Library, 2 Network).
+    fn index(self) -> i32 {
+        match self {
+            Self::Local => 0,
+            Self::Library => 1,
+            Self::Network => 2,
+        }
+    }
+
+    /// Host-English landing name for breadcrumb/status text (the
+    /// localised tab captions live in Slint `@tr` strings; status
+    /// sentences ride the existing host-literal channel, 03 §8.4).
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Library => "Library",
+            Self::Network => "Network",
+        }
+    }
+}
+
+/// Per-tab minimal navigation memory (01 FR-NAV-04, reduced to the
+/// slice's contract): the trail of listing paths opened in the tab
+/// (newest last; empty means the tab shows its entry-list landing)
+/// plus the last row selection. The shared `GuiApp` back stack is
+/// deliberately not reused across tabs — `set_root` on restore keeps
+/// each tab's trail the single source of truth here.
+#[derive(Debug, Default)]
+struct TabSlot {
+    trail: Vec<String>,
+    selected: usize,
+}
+
+/// Mobile navigation state: active destination plus one [`TabSlot`]
+/// per destination. Owned behind `Arc<Mutex<_>>` by the callbacks and
+/// the command pump (lock order is always `GuiApp` then this state).
+#[derive(Debug)]
+struct MobileNav {
+    active: MobileTab,
+    local: TabSlot,
+    library: TabSlot,
+    network: TabSlot,
+    /// App-owned default root captured at startup (the bridge-seeded
+    /// root). The "App storage" row opens it (`OwnAppDirect` has no
+    /// catalogue path), and popping a one-deep trail returns here.
+    anchor: String,
+    /// Last root observed by `sync_external`; distinguishes an
+    /// external navigation (SAF result, preview tap) from our own
+    /// tab restore, which must not push a duplicate trail entry.
+    last_root: Option<String>,
+}
+
+impl MobileNav {
+    fn new(anchor: String) -> Self {
+        // The anchor starts observed: the first refresh reconciles
+        // the seeded root through `sync_external`, and it must read
+        // as "already here" (Local landing at launch), not as an
+        // external open to push onto the trail.
+        let last_root = (!anchor.is_empty()).then(|| anchor.clone());
+        Self {
+            active: MobileTab::Local,
+            local: TabSlot::default(),
+            library: TabSlot::default(),
+            network: TabSlot::default(),
+            anchor,
+            last_root,
+        }
+    }
+
+    fn slot(&self) -> &TabSlot {
+        match self.active {
+            MobileTab::Local => &self.local,
+            MobileTab::Library => &self.library,
+            MobileTab::Network => &self.network,
+        }
+    }
+
+    fn slot_mut(&mut self) -> &mut TabSlot {
+        match self.active {
+            MobileTab::Local => &mut self.local,
+            MobileTab::Library => &mut self.library,
+            MobileTab::Network => &mut self.network,
+        }
+    }
+
+    /// Whether the active tab shows its entry-list landing rather
+    /// than a directory listing.
+    fn at_landing(&self) -> bool {
+        self.slot().trail.is_empty()
+    }
+
+    /// Reconciles the active trail with a root some other path opened
+    /// (bridge SAF `Open`, preview tap). Our own restores already end
+    /// on the trail top and are recognised by that equality; anything
+    /// else that changed the root since the last observation is a
+    /// genuine new visit and is pushed once.
+    fn sync_external(&mut self, root: &str) {
+        if self.slot().trail.last().map(String::as_str) == Some(root) {
+            self.last_root = Some(root.to_owned());
+            return;
+        }
+        if self.last_root.as_deref() != Some(root) {
+            self.slot_mut().trail.push(root.to_owned());
+        }
+        self.last_root = Some(root.to_owned());
+    }
+}
+
+/// The storage-roots catalogue as the mobile face consumes it: the
+/// bridge-merged `discover_roots()` entries (via
+/// `FacadeState::catalogue_roots()`, this slice's first consumer)
+/// plus the synthesised Downloads availability. Installed once at
+/// startup; refreshes only read it.
+#[derive(Debug, Clone, Default)]
+struct MobileCatalogue {
+    roots: Vec<RootEntry>,
+    /// `<primary volume>/Download` when the seed-time existence probe
+    /// found it, else `None` (the row then explains itself). The
+    /// catalogue has no Android Downloads id (the desktop `Downloads`
+    /// entry is excluded on Android), so this row is synthesised
+    /// here from the primary volume path.
+    downloads: Option<String>,
+}
+
+static CATALOGUE: Mutex<MobileCatalogue> = Mutex::new(MobileCatalogue {
+    roots: Vec::new(),
+    downloads: None,
+});
+
+/// Installs the startup catalogue, probing Downloads existence once
+/// (metadata only; the probe runs before the event loop, never on a
+/// refresh tick — 01 FR-NFR-01). Availability is a launch-time
+/// snapshot for this slice; a listing that later fails still surfaces
+/// through the existing listing-error path.
+fn install_catalogue(roots: Vec<RootEntry>) -> MobileCatalogue {
+    let catalogue = MobileCatalogue {
+        downloads: probe_downloads(&roots),
+        roots,
+    };
+    match CATALOGUE.lock() {
+        Ok(mut slot) => *slot = catalogue.clone(),
+        Err(poison) => *poison.into_inner() = catalogue.clone(),
+    }
+    catalogue
+}
+
+fn current_catalogue() -> MobileCatalogue {
+    CATALOGUE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// The path the synthesised Downloads row derives from: the primary
+/// volume's path when the catalogue carries one (the volumes merge
+/// fills it), else the first Ready volume's path.
+fn primary_path_of(roots: &[RootEntry]) -> Option<String> {
+    roots
+        .iter()
+        .find(|entry| entry.id == RootId::AndroidPrimary)
+        .and_then(|entry| entry.path.clone())
+        .or_else(|| {
+            roots
+                .iter()
+                .find(|entry| {
+                    matches!(entry.id, RootId::Volume { .. })
+                        && entry.availability == RootAvailability::Ready
+                })
+                .and_then(|entry| entry.path.clone())
+        })
+}
+
+/// Seed-time existence probe for `<primary>/Download`. `Session` has
+/// no metadata operation, and this runs before the event loop, so a
+/// plain `is_dir` metadata check is the honest probe: existence
+/// only, never a readability claim (scoped storage decides that at
+/// listing time).
+fn probe_downloads(roots: &[RootEntry]) -> Option<String> {
+    let primary = primary_path_of(roots)?;
+    let candidate = format!("{}/Download", primary.trim_end_matches('/'));
+    std::path::Path::new(&candidate)
+        .is_dir()
+        .then_some(candidate)
+}
+
+/// Decorative glyph per root kind for mobile entry rows. Mirrors the
+/// desktop table in `sovera_gui` so the same place looks the same on
+/// both faces (03 §4.1); the label always carries the meaning.
+fn glyph_for_root(id: &RootId) -> &'static str {
+    match id {
+        RootId::Home => "⌂",
+        RootId::Desktop => "▣",
+        RootId::Documents => "▤",
+        RootId::Downloads => "↓",
+        RootId::Pictures => "◧",
+        RootId::Music => "♪",
+        RootId::Videos => "▶",
+        RootId::Trash => "♺",
+        RootId::Network => "◎",
+        RootId::Volume { .. } => "▦",
+        RootId::AndroidPrimary => "▦",
+        RootId::AndroidAppStorage => "▥",
+        RootId::AndroidData => "⊞",
+        RootId::AndroidObb => "▩",
+    }
+}
+
+/// Availability subline for one catalogue entry. Capacity text wins
+/// when the platform reported real totals (v1: never — unknown stays
+/// unknown, never a fabricated zero).
+fn availability_detail(entry: &RootEntry) -> String {
+    match entry.availability {
+        RootAvailability::Ready => String::new(),
+        RootAvailability::ReadOnly => String::from("Read-only"),
+        RootAvailability::NeedsGrant => String::from("Grant needed"),
+        RootAvailability::Revoked => String::from("Grant revoked"),
+        RootAvailability::Missing => String::from("Not found"),
+        RootAvailability::Unmounted => String::from("Not mounted"),
+    }
+}
+
+/// Projects one catalogue entry onto its mobile entry row. The
+/// capacity bar appears only with real totals (both known, non-zero
+/// total — the desktop `root_row` rule); `detail_override` forces
+/// the honest placeholder subline for this slice's catalogue-only
+/// rows (trash, network).
+fn catalogue_row(entry: &RootEntry, detail_override: Option<&str>) -> RootRow {
+    let (has_capacity, used_fraction, capacity_detail) =
+        match (entry.capacity_bytes, entry.free_bytes) {
+            (Some(total), Some(free)) if total > 0 => {
+                let free = free.min(total);
+                (
+                    true,
+                    1.0 - (free as f32 / total as f32),
+                    format!("{} free of {}", format_size(free), format_size(total)),
+                )
+            }
+            _ => (false, 0.0, String::new()),
+        };
+    let detail_text = match detail_override {
+        Some(detail) => detail.to_owned(),
+        None if has_capacity => capacity_detail,
+        None => availability_detail(entry),
+    };
+    RootRow {
+        id_key: SharedString::from(sovera_gui::root_id_key(&entry.id).as_str()),
+        label: SharedString::from(entry.label.as_str()),
+        glyph: SharedString::from(glyph_for_root(&entry.id)),
+        path_text: SharedString::from(entry.path.as_deref().unwrap_or("")),
+        detail_text: SharedString::from(detail_text.as_str()),
+        has_capacity,
+        used_fraction,
+        selected: false,
+    }
+}
+
+/// One synthesised row (no catalogue entry backs it this slice).
+fn synthesised_row(key: &str, label: &str, glyph: &str, detail: &str) -> RootRow {
+    RootRow {
+        id_key: SharedString::from(key),
+        label: SharedString::from(label),
+        glyph: SharedString::from(glyph),
+        path_text: SharedString::from(""),
+        detail_text: SharedString::from(detail),
+        has_capacity: false,
+        used_fraction: 0.0,
+        selected: false,
+    }
+}
+
+/// The hypothesised Downloads row: its own dispatch key, real path
+/// when the probe found the folder, otherwise the reason it cannot
+/// open yet. Never a fabricated path.
+fn downloads_row(catalogue: &MobileCatalogue) -> RootRow {
+    let (path_text, detail_text) = match (&catalogue.downloads, primary_path_of(&catalogue.roots))
+    {
+        (Some(path), _) => (path.as_str(), ""),
+        (None, Some(_)) => ("", "Not found"),
+        (None, None) => ("", "Grant needed"),
+    };
+    RootRow {
+        id_key: SharedString::from("mobile-downloads"),
+        label: SharedString::from("Downloads"),
+        glyph: SharedString::from("↓"),
+        path_text: SharedString::from(path_text),
+        detail_text: SharedString::from(detail_text),
+        has_capacity: false,
+        used_fraction: 0.0,
+        selected: false,
+    }
+}
+
+/// Local-tab landing rows in the brief's order: main storage, then
+/// secondary volumes, app storage, Downloads, `Android/data`,
+/// `Android/obb`, the honest System/Apps placeholders (slice 7,
+/// 06-synthesis — no `RootId` exists for them yet, and no listing is
+/// faked), and finally the Recycle Bin row (status-only until the
+/// Android recycle slice; the mobile trash view is a later slice).
+fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
+    let find = |id: &RootId| catalogue.roots.iter().find(|entry| &entry.id == id);
+    let mut rows = Vec::new();
+    if let Some(entry) = find(&RootId::AndroidPrimary) {
+        rows.push(catalogue_row(entry, None));
+    }
+    for entry in catalogue
+        .roots
+        .iter()
+        .filter(|entry| matches!(entry.id, RootId::Volume { .. }))
+    {
+        rows.push(catalogue_row(entry, None));
+    }
+    if let Some(entry) = find(&RootId::AndroidAppStorage) {
+        rows.push(catalogue_row(entry, None));
+    }
+    rows.push(downloads_row(catalogue));
+    if let Some(entry) = find(&RootId::AndroidData) {
+        rows.push(catalogue_row(entry, None));
+    }
+    if let Some(entry) = find(&RootId::AndroidObb) {
+        rows.push(catalogue_row(entry, None));
+    }
+    rows.push(synthesised_row(
+        "mobile-system",
+        "System",
+        "⚙",
+        "Not available yet",
+    ));
+    rows.push(synthesised_row(
+        "mobile-apps",
+        "Apps",
+        "⊞",
+        "Not available yet",
+    ));
+    match find(&RootId::Trash) {
+        Some(entry) => rows.push(catalogue_row(entry, Some("Not available yet"))),
+        None => rows.push(synthesised_row(
+            "trash",
+            "Recycle Bin",
+            "♺",
+            "Not available yet",
+        )),
+    }
+    rows
+}
+
+/// Library-tab landing rows. This slice is honest placeholders only:
+/// the core `library` module now exists, but its landed provider is
+/// the desktop filesystem walk — Android collections must come from
+/// MediaStore (01 FR-PERM-03 route table; next batch), and walking
+/// shared storage directly would violate scoped-storage routing.
+/// So no media listing is faked here; tapping any row reports the
+/// status until the MediaStore provider lands.
+fn library_entry_rows() -> Vec<RootRow> {
+    [
+        ("mobile-library-images", "Images", "◧"),
+        ("mobile-library-audio", "Audio", "♪"),
+        ("mobile-library-videos", "Videos", "▶"),
+        ("mobile-library-documents", "Documents", "▤"),
+        ("mobile-library-new", "New files", "◷"),
+    ]
+    .into_iter()
+    .map(|(key, label, glyph)| synthesised_row(key, label, glyph, "Not available yet"))
+    .collect()
+}
+
+/// Network-tab landing rows: the single catalogue Network entry when
+/// present. Catalogue-only this phase (02 §6) — no LAN discovery, no
+/// protocol client, no fake neighbourhood (01 FR-NET-04).
+fn network_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
+    match catalogue
+        .roots
+        .iter()
+        .find(|entry| entry.id == RootId::Network)
+    {
+        Some(entry) => vec![catalogue_row(entry, Some("Not available yet"))],
+        None => vec![synthesised_row(
+            "network",
+            "Network",
+            "◎",
+            "Not available yet",
+        )],
+    }
+}
+
+/// Entry rows for one tab's landing, search-filtered by label (the
+/// mobile search field filters the current list, landings included —
+/// 03 §2.3) with the preserved selection marked.
+fn entry_rows(
+    tab: MobileTab,
+    catalogue: &MobileCatalogue,
+    selected: usize,
+    query: &str,
+) -> Vec<RootRow> {
+    let mut rows = match tab {
+        MobileTab::Local => local_entry_rows(catalogue),
+        MobileTab::Library => library_entry_rows(),
+        MobileTab::Network => network_entry_rows(catalogue),
+    };
+    if !query.is_empty() {
+        let needle = query.to_lowercase();
+        rows.retain(|row| row.label.to_string().to_lowercase().contains(&needle));
+    }
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.selected = index == selected;
+    }
+    rows
+}
+
 /// Cached entries for `root` (empty on a miss or a recorded error). The
 /// a11y tree builder calls this on the UI thread, under the controller
 /// lock: it must never list synchronously.
@@ -144,6 +592,7 @@ fn spawn_listing_request(
     root: String,
     controller: &Arc<Mutex<GuiApp>>,
     weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
 ) {
     let generation = {
         let mut guard = lock_listing_cache();
@@ -157,6 +606,7 @@ fn spawn_listing_request(
     };
     let handler_controller = Arc::clone(controller);
     let handler_weak = weak.clone();
+    let handler_nav = Arc::clone(nav);
     std::thread::spawn(move || {
         let result = listing_for(&root);
         {
@@ -181,7 +631,7 @@ fn spawn_listing_request(
         // harmless: the next `refresh` applies it. The wake-up repaints
         // promptly and spawns any pending follow-up.
         if let Err(error) = slint::invoke_from_event_loop(move || {
-            apply_listing_result(&handler_weak, &handler_controller, generation);
+            apply_listing_result(&handler_weak, &handler_controller, &handler_nav, generation);
         }) {
             eprintln!("sovera-gui-android: listing wake-up failed: {error}");
         }
@@ -192,6 +642,7 @@ fn spawn_listing_request(
 fn apply_listing_result(
     weak: &slint::Weak<MobileWindow>,
     controller: &Arc<Mutex<GuiApp>>,
+    nav: &Arc<Mutex<MobileNav>>,
     generation: u64,
 ) {
     let Some(ui) = weak.upgrade() else {
@@ -210,14 +661,18 @@ fn apply_listing_result(
     };
     if let Some(error) = &error
         && root.as_deref() == Some(app.snapshot_state().root.as_str())
+        && !nav
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .at_landing()
     {
         let status = listing_status(&app.snapshot_state().root, error);
         eprintln!("sovera-gui-android: {status}");
         app.set_status(status);
     }
-    let _ = apply_cached_mobile(&ui, &mut app);
+    let _ = apply_cached_mobile(&ui, &mut app, nav);
     if let Some(next) = pending {
-        spawn_listing_request(next, controller, weak);
+        spawn_listing_request(next, controller, weak, nav);
     }
 }
 
@@ -273,16 +728,46 @@ pub fn run_mobile() -> Result<(), GuiError> {
     #[cfg(target_os = "android")]
     let (bridge, commands) = crate::bridge::install(Arc::clone(&controller))
         .map_err(|message| GuiError::Io(std::io::Error::other(message)))?;
+    // Explorer mobile slice: this face is the first consumer of the
+    // bridge-cached catalogue (`discover_roots()` merged with the Java
+    // volumes snapshot). Seed both the shared mirror (so `OpenRoot`
+    // resolution works against real entries) and the mobile catalogue
+    // the Local landing renders from. Host builds fall back to the
+    // plain discovered catalogue (the Android catalogue shape only
+    // exists on Android targets).
     #[cfg(target_os = "android")]
-    let _command_pump = start_command_pump(&ui, Arc::clone(&controller), bridge, commands);
+    let catalogue_roots = bridge.catalogue_roots();
+    #[cfg(not(target_os = "android"))]
+    let catalogue_roots = sovera_core::discover_roots();
+    let catalogue = install_catalogue(catalogue_roots);
+    #[cfg(target_os = "android")]
+    install_facade(Arc::clone(&bridge));
+    let anchor = {
+        let mut guard = controller
+            .lock()
+            .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
+        guard.set_roots(catalogue.roots.clone());
+        // Captured after the bridge seeded the app-owned default root:
+        // the OwnAppDirect ("App storage") target and landing anchor.
+        guard.snapshot_state().root
+    };
+    let nav = Arc::new(Mutex::new(MobileNav::new(anchor)));
+    #[cfg(target_os = "android")]
+    let _command_pump = start_command_pump(
+        &ui,
+        Arc::clone(&controller),
+        Arc::clone(&nav),
+        bridge,
+        commands,
+    );
 
     {
         let mut guard = controller
             .lock()
             .map_err(|_| GuiError::Io(std::io::Error::other("GUI state lock poisoned")))?;
-        refresh(&ui, &mut guard, &controller)?;
+        refresh(&ui, &mut guard, &controller, &nav)?;
     }
-    wire_callbacks(&ui, Arc::clone(&controller));
+    wire_callbacks(&ui, Arc::clone(&controller), nav);
 
     ui.run()?;
     Ok(())
@@ -296,6 +781,7 @@ pub fn run_mobile() -> Result<(), GuiError> {
 fn start_command_pump(
     ui: &MobileWindow,
     controller: Arc<Mutex<GuiApp>>,
+    nav: Arc<Mutex<MobileNav>>,
     bridge: Arc<crate::bridge::FacadeState>,
     commands: std::sync::mpsc::Receiver<crate::bridge::UiCommand>,
 ) -> slint::Timer {
@@ -322,7 +808,7 @@ fn start_command_pump(
                 // here too so a future intent-mapped ext action cannot
                 // strand work in the queue (logged/no-op: no manager).
                 drain_ext_commands(&mut app);
-                let _ = refresh(&ui, &mut app, &controller);
+                let _ = refresh(&ui, &mut app, &controller, &nav);
             }
         }
         // Explicit "saf-pick-tree" gestures bypass the auto-pick guard
@@ -355,15 +841,25 @@ pub(crate) fn refresh(
     ui: &MobileWindow,
     app: &mut GuiApp,
     controller: &Arc<Mutex<GuiApp>>,
+    nav: &Arc<Mutex<MobileNav>>,
 ) -> Result<(), GuiError> {
-    apply_cached_mobile(ui, app)?;
+    apply_cached_mobile(ui, app, nav)?;
+    // At a tab landing there is no directory to list: the entry rows
+    // are the catalogue projection above, never a background listing.
+    if nav
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .at_landing()
+    {
+        return Ok(());
+    }
     let root = app.snapshot_state().root;
     let needs = {
         let guard = lock_listing_cache();
         guard.root.as_deref() != Some(root.as_str()) || guard.error.is_some()
     };
     if needs {
-        spawn_listing_request(root, controller, &ui.as_weak());
+        spawn_listing_request(root, controller, &ui.as_weak(), nav);
     }
     Ok(())
 }
@@ -372,8 +868,22 @@ pub(crate) fn refresh(
 /// work. A listing error is written into the status by
 /// `apply_listing_result` (once, when the failure lands); a recovered
 /// listing clears the stale error here so it cannot stick forever.
-fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiError> {
+fn apply_cached_mobile(
+    ui: &MobileWindow,
+    app: &mut GuiApp,
+    nav: &Arc<Mutex<MobileNav>>,
+) -> Result<(), GuiError> {
     let root = app.snapshot_state().root;
+    // Reconcile the active trail with any root another path opened
+    // (bridge SAF result, preview tap) before choosing the view.
+    {
+        let mut nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        nav.sync_external(&root);
+    }
+    let (tab, landing, saved_selected) = {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        (nav.active, nav.at_landing(), nav.slot().selected)
+    };
     let (hit, entries, has_error) = {
         let guard = lock_listing_cache();
         let hit = guard.root.as_deref() == Some(root.as_str());
@@ -392,6 +902,7 @@ fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiErr
     app.clamp_selected(rows.len());
     if hit
         && !has_error
+        && !landing
         && app
             .snapshot_state()
             .status
@@ -401,6 +912,24 @@ fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiErr
     }
     let snap = app.snapshot_state();
     apply_mobile_snapshot(ui, &snap)?;
+
+    ui.set_mobile_tab(tab.index());
+    ui.set_entries_visible(landing);
+    if landing {
+        // Entry-list landing: catalogue rows for the active tab,
+        // search-filtered, with the tab's preserved selection. The
+        // file-row model stays empty (the Slint face instantiates
+        // only the entries branch), and the breadcrumb names the
+        // destination instead of the stale listing root behind it.
+        let catalogue = current_catalogue();
+        let entries = entry_rows(tab, &catalogue, saved_selected, app.search());
+        let count = entries.len();
+        ui.set_entries(ModelRc::new(VecModel::from(entries)));
+        ui.set_rows(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
+        ui.set_breadcrumb_text(SharedString::from(tab.label()));
+        ui.set_item_count(SharedString::from(format!("{count} items")));
+        return Ok(());
+    }
 
     let count = rows.len();
     ui.set_rows(ModelRc::new(VecModel::from(rows)));
@@ -416,12 +945,17 @@ fn apply_cached_mobile(ui: &MobileWindow, app: &mut GuiApp) -> Result<(), GuiErr
     Ok(())
 }
 
-fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
+fn wire_callbacks(
+    ui: &MobileWindow,
+    controller: Arc<Mutex<GuiApp>>,
+    nav: Arc<Mutex<MobileNav>>,
+) {
     let weak = ui.as_weak();
 
     ui.on_request_action({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let nav = Arc::clone(&nav);
         move |command| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -430,15 +964,20 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 eprintln!("sovera-gui-android: GUI state lock poisoned; callback dropped");
                 return;
             };
-            dispatch(&mut app, &command);
+            let catalogue = current_catalogue();
+            {
+                let mut nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+                dispatch(&mut app, &mut nav, &catalogue, &command);
+            }
             drain_ext_commands(&mut app);
-            let _ = refresh(&ui, &mut app, &controller);
+            let _ = refresh(&ui, &mut app, &controller, &nav);
         }
     });
 
     ui.on_request_open({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let nav = Arc::clone(&nav);
         move |path| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -452,13 +991,14 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             // paths and SAF URLs pass through unchanged.
             let target = sovera_gui::resolve_open_target(&app.snapshot_state().root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
-            let _ = refresh(&ui, &mut app, &controller);
+            let _ = refresh(&ui, &mut app, &controller, &nav);
         }
     });
 
     ui.on_request_select({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let nav = Arc::clone(&nav);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -476,13 +1016,14 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
                 selected = count - 1;
             }
             app.handle_action(GuiAction::Select(selected));
-            let _ = refresh(&ui, &mut app, &controller);
+            let _ = refresh(&ui, &mut app, &controller, &nav);
         }
     });
 
     ui.on_request_tab({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
+        let nav = Arc::clone(&nav);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -509,13 +1050,21 @@ fn wire_callbacks(ui: &MobileWindow, controller: Arc<Mutex<GuiApp>>) {
             if let Some(tab) = tab {
                 app.handle_action(GuiAction::Open(tab));
             }
-            let _ = refresh(&ui, &mut app, &controller);
+            let _ = refresh(&ui, &mut app, &controller, &nav);
         }
     });
 }
 
 /// Maps a mobile callback command onto the shared state machine.
-fn dispatch(app: &mut GuiApp, command: &str) {
+///
+/// Explorer mobile slice additions ride the same `request-action`
+/// channel with their own prefixes, distinct from the browser-tab
+/// strip (`request-tab`): `mobile-tab:<local|library|network>`
+/// switches the top-level destination, `mobile-open:<key>` activates
+/// a landing entry row, and `mobile-back` is the tab-aware back
+/// (header button today; the Android system back press is a JNI
+/// dependency — see [`tab_back`]).
+fn dispatch(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, command: &str) {
     note_user_interaction();
     // The search field rides `request-action`: its text is a query for
     // `GuiAction::Search` (which filters the listing), never a path to open.
@@ -526,6 +1075,19 @@ fn dispatch(app: &mut GuiApp, command: &str) {
     if let Some(index) = command.strip_prefix("toggle-mark:") {
         let index = index.parse::<usize>().unwrap_or(0);
         app.handle_action(GuiAction::ToggleMark(index));
+        return;
+    }
+    if let Some(target) = command.strip_prefix("mobile-tab:") {
+        let tab = match target {
+            "library" | "1" => MobileTab::Library,
+            "network" | "2" => MobileTab::Network,
+            _ => MobileTab::Local,
+        };
+        switch_tab(app, nav, tab);
+        return;
+    }
+    if let Some(key) = command.strip_prefix("mobile-open:") {
+        open_entry(app, nav, catalogue, key);
         return;
     }
 
@@ -547,7 +1109,12 @@ fn dispatch(app: &mut GuiApp, command: &str) {
     }
 
     match command {
-        "back" | "Back" => app.handle_action(GuiAction::Back),
+        // Tab-aware back (03 §2.3): pop the active tab's trail, at a
+        // Library/Network landing return to Local, at the Local
+        // landing delegate to the shared machine (its
+        // "Nothing to go back to" status until the JNI host routes
+        // the system back press here — see `tab_back`).
+        "back" | "Back" | "mobile-back" => tab_back(app, nav),
         "forward" | "Forward" => app.handle_action(GuiAction::Forward),
         "parent" | "Parent" => app.handle_action(GuiAction::Up),
         "open" | "Open" => {
@@ -576,6 +1143,235 @@ fn dispatch(app: &mut GuiApp, command: &str) {
         // keeps this string from ever falling into the catch-all.
         "interacted" => {}
         _ => eprintln!("sovera-gui-android: unknown command '{command}'"),
+    }
+}
+
+/// Switches the active top-level destination, preserving each tab's
+/// trail and selection (01 FR-NAV-04, minimal slice form: last path
+/// plus selection, restored via `set_root`). Re-tapping the active
+/// tab pops its trail to the entry-list landing (03 §2.3).
+fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
+    if target == nav.active {
+        nav.slot_mut().trail.clear();
+        app.set_status(target.label());
+        return;
+    }
+    nav.slot_mut().selected = app.selected();
+    nav.active = target;
+    let (top, selected) = {
+        let slot = nav.slot();
+        (slot.trail.last().cloned(), slot.selected)
+    };
+    match top {
+        Some(path) => {
+            let _ = app.set_root(&path);
+            if selected > 0 {
+                app.handle_action(GuiAction::Select(selected));
+            }
+        }
+        None => app.set_status(target.label()),
+    }
+}
+
+/// Tab-aware back (03 §2.3 system-back semantics, minus the JNI
+/// half): pop the active tab's trail one level; emptying the trail
+/// lands on that tab's entry list; at a Library/Network landing,
+/// switch to Local (restoring its trail); at the Local landing,
+/// delegate to the shared machine.
+///
+/// JNI DEPENDENCY (reported, not invented here): nothing in
+/// `gui/android` today routes the Android system back press into
+/// Rust — there is no `onBackPressed`/key-event seam in the Java
+/// shell or the bridge facade, so the platform back button still
+/// finishes the Activity instead of reaching this action. Wiring it
+/// needs a Java→Rust back-press entry on the existing facade (the
+/// `UiCommand` channel in `bridge.rs`, owned by the mobile-engineer
+/// slice): Java intercepts back, enqueues a `Back` command, and this
+/// function consumes it. The header Back button already exercises
+/// the same path end to end.
+fn tab_back(app: &mut GuiApp, nav: &mut MobileNav) {
+    if !nav.slot().trail.is_empty() {
+        nav.slot_mut().trail.pop();
+        match nav.slot().trail.last().cloned() {
+            Some(parent) => {
+                let _ = app.set_root(&parent);
+                app.set_status(format!("Back: {parent}"));
+            }
+            None => {
+                // Back at the drilled root returns to the entry list.
+                // Reset the shared machine to the anchor so the next
+                // open pushes a clean back stack; the landing itself
+                // is a view flag here, like desktop Home. Mark the
+                // anchor as already observed so `sync_external` does
+                // not mistake our own reset for an external open and
+                // push it straight back onto the trail.
+                if !nav.anchor.is_empty() {
+                    let _ = app.set_root(&nav.anchor.clone());
+                    nav.last_root = Some(nav.anchor.clone());
+                }
+                app.set_status(nav.active.label());
+            }
+        }
+    } else if nav.active != MobileTab::Local {
+        switch_tab(app, nav, MobileTab::Local);
+    } else {
+        app.handle_action(GuiAction::Back);
+    }
+}
+
+/// Opens a validated listing path in the active tab and records it
+/// on the tab trail (only when the shared machine actually landed
+/// there — a rejected open leaves the landing untouched).
+fn open_path(app: &mut GuiApp, nav: &mut MobileNav, path: String) {
+    if path.is_empty() {
+        app.set_status("That place is not available");
+        return;
+    }
+    app.handle_action(GuiAction::Open(path.clone()));
+    if app.snapshot_state().root == path
+        && nav.slot().trail.last() != Some(&path)
+    {
+        nav.slot_mut().trail.push(path);
+    }
+}
+
+/// Seed path for a `SafTree` row's grant picker: the entry's own
+/// path when the catalogue carries one, else the primary volume
+/// path with the row's suffix (`Android/data`, `Android/obb`).
+/// `None` when no primary path is known — the picker cannot be
+/// seeded honestly without one.
+fn grant_seed_path(entry: &RootEntry, catalogue: &MobileCatalogue) -> Option<String> {
+    if let Some(path) = &entry.path {
+        return Some(path.clone());
+    }
+    let primary = primary_path_of(&catalogue.roots)?;
+    let suffix = match entry.id {
+        RootId::AndroidData => "/Android/data",
+        RootId::AndroidObb => "/Android/obb",
+        _ => "",
+    };
+    Some(format!("{}{suffix}", primary.trim_end_matches('/')))
+}
+
+/// Whether the per-root caps map already grants read for `key`
+/// (Android, once the facade is installed; host builds answer
+/// false). Absence is "no claim", never a guessed capability.
+#[cfg(target_os = "android")]
+fn root_read_granted(key: &str) -> bool {
+    installed_facade()
+        .and_then(|facade| facade.root_caps(key))
+        .map(|caps| caps.read)
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn root_read_granted(_key: &str) -> bool {
+    false
+}
+
+/// Launches the seeded tree-grant picker for a `SafTree` row via
+/// the facade (Android). Returns whether the picker launched; the
+/// path is handed to Java, which builds the tree URI — opaque URIs
+/// never enter this crate's strings or logs (SAF-3).
+#[cfg(target_os = "android")]
+fn request_grant_for(entry: &RootEntry, catalogue: &MobileCatalogue) -> bool {
+    let Some(facade) = installed_facade() else {
+        return false;
+    };
+    let Some(seed) = grant_seed_path(entry, catalogue) else {
+        return false;
+    };
+    facade.request_root_grant(&seed)
+}
+
+#[cfg(not(target_os = "android"))]
+fn request_grant_for(entry: &RootEntry, catalogue: &MobileCatalogue) -> bool {
+    // Host builds have no facade: keep the seed computation exercised
+    // (and the function live) while honestly reporting unavailable.
+    let _ = grant_seed_path(entry, catalogue);
+    false
+}
+
+/// Activates one landing entry row by dispatch key.
+///
+/// Ready rows open their resolved path in one navigation (01
+/// FR-NAV-01) through the core router — never a display label joined
+/// onto the current root. Grant-needed rows explain themselves in
+/// the status line and stay on the landing (01 FR-NAV-06). This
+/// slice's catalogue-only rows (System, Apps, Recycle Bin, Library
+/// categories, Network) are honest placeholders: status text, no
+/// faked listing (01 FR-GEN-03).
+fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, key: &str) {
+    // Synthesised rows first: they have no catalogue entry to route.
+    match key {
+        "mobile-downloads" => {
+            match &catalogue.downloads {
+                Some(path) => open_path(app, nav, path.clone()),
+                None => match primary_path_of(&catalogue.roots) {
+                    Some(_) => app.set_status("Downloads: not found"),
+                    None => app.set_status("Downloads needs access granted"),
+                },
+            }
+            return;
+        }
+        "mobile-system" => {
+            app.set_status("System is not available yet");
+            return;
+        }
+        "mobile-apps" => {
+            app.set_status("Apps is not available yet");
+            return;
+        }
+        _ if key.starts_with("mobile-library") => {
+            app.set_status("Library is not available yet");
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(entry) = catalogue
+        .roots
+        .iter()
+        .find(|entry| sovera_gui::root_id_key(&entry.id) == key)
+    else {
+        app.set_status("That place is not available");
+        return;
+    };
+    let label = entry.label.clone();
+    match route_for_entry(entry) {
+        RootRoute::VolumeDirect(path) => open_path(app, nav, path),
+        RootRoute::OwnAppDirect => {
+            let path = entry.path.clone().unwrap_or_else(|| nav.anchor.clone());
+            open_path(app, nav, path);
+        }
+        RootRoute::SafTree(_) => {
+            // Per-root grant flow (the parallel caps slice landed
+            // `FacadeState::root_caps` / `request_root_grant`): a
+            // held read grant is never re-picked; otherwise launch
+            // the seeded picker for this row's folder. The result
+            // arrives through the existing SAF flow, which opens
+            // whatever root the user chose. Host builds (no facade)
+            // keep the status-only path.
+            let key = entry.id.as_storage_key();
+            if root_read_granted(&key) {
+                app.set_status(format!("{label} access already granted"));
+            } else if request_grant_for(entry, catalogue) {
+                app.set_status(format!("{label}: choose the folder to grant access"));
+            } else {
+                app.set_status(format!("{label} needs access granted"));
+            }
+        }
+        RootRoute::NeedsGrant => {
+            app.set_status(format!("{label} needs access granted"));
+        }
+        RootRoute::Denied(_) => match entry.id {
+            RootId::Trash => app.set_status("Recycle Bin is not available yet"),
+            RootId::Network => app.set_status("Network is not available yet"),
+            _ => app.set_status(format!("{label}: not available")),
+        },
+        RootRoute::MediaStoreQuery => {
+            app.set_status("Library is not available yet");
+        }
     }
 }
 
@@ -788,16 +1584,28 @@ fn parse_colour(value: &str) -> slint::Color {
 mod tests {
     use super::*;
 
+    /// Fresh navigation state for dispatch tests: Local landing with
+    /// the anchor at a recognisable app-owned stand-in path.
+    fn test_nav() -> MobileNav {
+        MobileNav::new(String::from("/app-files"))
+    }
+
+    fn test_cat() -> MobileCatalogue {
+        MobileCatalogue::default()
+    }
+
     #[test]
     fn mobile_dispatch_uses_only_shared_actions() {
         let mut app = GuiApp::new().unwrap();
-        dispatch(&mut app, "back");
+        let mut nav = test_nav();
+        let cat = test_cat();
+        dispatch(&mut app, &mut nav, &cat, "back");
         assert!(
             app.snapshot_state()
                 .status
                 .contains("Nothing to go back to")
         );
-        dispatch(&mut app, "toggle-mark:2");
+        dispatch(&mut app, &mut nav, &cat, "toggle-mark:2");
         // Shared GuiApp status contract (state.rs ToggleMark arm).
         assert!(app.snapshot_state().status.contains("Marked row 2"));
     }
@@ -817,7 +1625,9 @@ mod tests {
             capability_count: 1,
         }]);
 
-        dispatch(&mut app, "ext-disable:dev.example.alpha");
+        let mut nav = test_nav();
+        let cat = test_cat();
+        dispatch(&mut app, &mut nav, &cat, "ext-disable:dev.example.alpha");
         let snapshot = app.snapshot_state();
         assert_eq!(snapshot.extensions.len(), 1);
         assert!(
@@ -829,7 +1639,7 @@ mod tests {
             vec![ExtCommand::Disable(String::from("dev.example.alpha"))]
         );
 
-        dispatch(&mut app, "Extensions");
+        dispatch(&mut app, &mut nav, &cat, "Extensions");
         assert_eq!(app.snapshot_state().status, "Extensions");
     }
 
@@ -874,8 +1684,10 @@ mod tests {
         // the (monotonic) interaction flag and test order stay irrelevant.
         clear_explicit_pick_request();
         let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = test_cat();
 
-        dispatch(&mut app, "saf-pick-tree");
+        dispatch(&mut app, &mut nav, &cat, "saf-pick-tree");
         assert!(explicit_pick_pending());
         assert!(user_interacted());
         clear_explicit_pick_request();
@@ -884,7 +1696,7 @@ mod tests {
         // The search-field contract string counts as an interaction and
         // must not mutate browsing state.
         let root_before = app.snapshot_state().root;
-        dispatch(&mut app, "interacted");
+        dispatch(&mut app, &mut nav, &cat, "interacted");
         assert!(user_interacted());
         assert_eq!(app.snapshot_state().root, root_before);
         assert!(!explicit_pick_pending());
@@ -933,23 +1745,25 @@ mod tests {
     #[test]
     fn search_dispatch_filters_and_clears_marks() {
         let mut app = GuiApp::new().unwrap();
-        dispatch(&mut app, "toggle-mark:0");
+        let mut nav = test_nav();
+        let cat = test_cat();
+        dispatch(&mut app, &mut nav, &cat, "toggle-mark:0");
         assert!(app.snapshot_state().status.contains("Marked row 0"));
 
-        dispatch(&mut app, "search:beta");
+        dispatch(&mut app, &mut nav, &cat, "search:beta");
         assert_eq!(app.snapshot_state().status, "Search: beta");
         assert_eq!(app.search(), "beta");
 
         // Marks were cleared by the query change, so toggling the same
         // row marks it again instead of unmarking a stale index.
-        dispatch(&mut app, "toggle-mark:0");
+        dispatch(&mut app, &mut nav, &cat, "toggle-mark:0");
         assert!(
             app.snapshot_state().status.contains("Marked row 0"),
             "search must clear index-based marks, got '{}'",
             app.snapshot_state().status
         );
 
-        dispatch(&mut app, "palette");
+        dispatch(&mut app, &mut nav, &cat, "palette");
         assert!(
             app.snapshot_state()
                 .status
@@ -972,5 +1786,347 @@ mod tests {
         );
         assert!(local.starts_with("Cannot list /storage"), "{local}");
         assert!(local.contains("not found"), "{local}");
+    }
+
+    fn fixture_entry(
+        id: RootId,
+        label: &str,
+        path: Option<&str>,
+        availability: RootAvailability,
+    ) -> RootEntry {
+        RootEntry {
+            id,
+            label: String::from(label),
+            path: path.map(|path| path.to_owned()),
+            availability,
+            capacity_bytes: None,
+            free_bytes: None,
+            bookmarked: false,
+        }
+    }
+
+    /// The merged Android catalogue shape (Android CI target) as the
+    /// bridge would cache it, built explicitly so host tests exercise
+    /// the same rows and routing.
+    fn fixture_catalogue() -> MobileCatalogue {
+        MobileCatalogue {
+            roots: vec![
+                fixture_entry(
+                    RootId::AndroidPrimary,
+                    "Main storage",
+                    Some("/storage/emulated/0"),
+                    RootAvailability::NeedsGrant,
+                ),
+                fixture_entry(
+                    RootId::Volume {
+                        mount_point: String::from("/mnt/sd-card"),
+                    },
+                    "SD card",
+                    Some("/mnt/sd-card"),
+                    RootAvailability::Ready,
+                ),
+                fixture_entry(
+                    RootId::AndroidAppStorage,
+                    "App storage",
+                    None,
+                    RootAvailability::Ready,
+                ),
+                fixture_entry(
+                    RootId::AndroidData,
+                    "Android/data",
+                    None,
+                    RootAvailability::NeedsGrant,
+                ),
+                fixture_entry(
+                    RootId::AndroidObb,
+                    "Android/obb",
+                    None,
+                    RootAvailability::NeedsGrant,
+                ),
+                fixture_entry(
+                    RootId::Trash,
+                    "Recycle Bin",
+                    None,
+                    RootAvailability::Ready,
+                ),
+                fixture_entry(
+                    RootId::Network,
+                    "Network",
+                    None,
+                    RootAvailability::Ready,
+                ),
+            ],
+            downloads: Some(String::from("/storage/emulated/0/Download")),
+        }
+    }
+
+    #[test]
+    fn local_rows_follow_catalogue_order_with_honest_details() {
+        let rows = local_entry_rows(&fixture_catalogue());
+        let keys: Vec<&str> = rows.iter().map(|row| row.id_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "android-primary",
+                "volume:/mnt/sd-card",
+                "android-app-storage",
+                "mobile-downloads",
+                "android-data",
+                "android-obb",
+                "mobile-system",
+                "mobile-apps",
+                "trash",
+            ]
+        );
+        // Grant-needed and placeholder rows say so in their subline;
+        // the volume shows no capacity bar for unknown totals.
+        assert_eq!(rows[0].detail_text.as_str(), "Grant needed");
+        assert!(!rows[1].has_capacity, "unknown capacity must show no bar");
+        assert_eq!(rows[6].label.as_str(), "System");
+        assert_eq!(rows[6].detail_text.as_str(), "Not available yet");
+        assert_eq!(rows[8].detail_text.as_str(), "Not available yet");
+    }
+
+    #[test]
+    fn library_and_network_rows_are_honest_placeholders() {
+        let catalogue = fixture_catalogue();
+        let library = entry_rows(MobileTab::Library, &catalogue, 0, "");
+        let labels: Vec<&str> = library.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Images", "Audio", "Videos", "Documents", "New files"]
+        );
+        assert!(
+            library
+                .iter()
+                .all(|row| row.detail_text.as_str() == "Not available yet"),
+            "no faked media listing this slice"
+        );
+
+        let network = entry_rows(MobileTab::Network, &catalogue, 0, "");
+        assert_eq!(network.len(), 1);
+        assert_eq!(network[0].label.as_str(), "Network");
+        assert_eq!(network[0].detail_text.as_str(), "Not available yet");
+    }
+
+    #[test]
+    fn downloads_probe_uses_primary_download_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let primary = std::env::temp_dir().join(format!(
+            "sovera-gui-android-primary-{}-{nanos}",
+            std::process::id()
+        ));
+        let primary_text = primary.to_string_lossy().into_owned();
+        let roots = vec![fixture_entry(
+            RootId::AndroidPrimary,
+            "Main storage",
+            Some(primary_text.as_str()),
+            RootAvailability::NeedsGrant,
+        )];
+        assert_eq!(probe_downloads(&roots), None, "no Download dir yet");
+
+        let download = primary.join("Download");
+        std::fs::create_dir_all(&download).expect("create Download probe dir");
+        assert_eq!(
+            probe_downloads(&roots),
+            Some(download.to_string_lossy().into_owned())
+        );
+        let _ = std::fs::remove_dir_all(&primary);
+        assert_eq!(probe_downloads(&[]), None, "no primary volume, no probe");
+    }
+
+    #[test]
+    fn local_ready_row_opens_listing_path() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:volume:/mnt/sd-card");
+        assert_eq!(app.snapshot_state().root, "/mnt/sd-card");
+        assert!(!nav.at_landing(), "a Ready row leaves the landing");
+        assert_eq!(nav.local.trail, vec![String::from("/mnt/sd-card")]);
+    }
+
+    #[test]
+    fn app_storage_and_downloads_rows_open_their_paths() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        // OwnAppDirect has no catalogue path: the anchor (app-owned
+        // default root captured at startup) is the target.
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:android-app-storage");
+        assert_eq!(app.snapshot_state().root, "/app-files");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-downloads");
+        assert_eq!(app.snapshot_state().root, "/storage/emulated/0/Download");
+    }
+
+    #[test]
+    fn needs_grant_row_reports_status_without_navigating() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        let root_before = app.snapshot_state().root;
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:android-data");
+        assert_eq!(app.snapshot_state().root, root_before);
+        assert!(nav.at_landing(), "a denied row stays on the landing");
+        assert!(
+            app.snapshot_state()
+                .status
+                .contains("Android/data needs access granted"),
+            "status must name the missing grant: {}",
+            app.snapshot_state().status
+        );
+    }
+
+    #[test]
+    fn placeholder_rows_report_status_without_navigating() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        let root_before = app.snapshot_state().root;
+
+        for (command, expected) in [
+            ("mobile-open:mobile-system", "System is not available yet"),
+            ("mobile-open:mobile-apps", "Apps is not available yet"),
+            (
+                "mobile-open:trash",
+                "Recycle Bin is not available yet",
+            ),
+            (
+                "mobile-open:network",
+                "Network is not available yet",
+            ),
+            (
+                "mobile-open:mobile-library-images",
+                "Library is not available yet",
+            ),
+        ] {
+            dispatch(&mut app, &mut nav, &cat, command);
+            assert_eq!(
+                app.snapshot_state().status, expected,
+                "{command} must explain itself"
+            );
+            assert_eq!(app.snapshot_state().root, root_before, "{command}");
+            assert!(nav.at_landing(), "{command} must not navigate");
+        }
+    }
+
+    #[test]
+    fn tab_switch_preserves_per_tab_root() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        // Launch reconciliation: the seeded anchor is already
+        // observed, so the first refresh stays on the Local landing.
+        nav.sync_external("/app-files");
+        assert!(nav.at_landing(), "launch lands on the Local entry list");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:volume:/mnt/sd-card");
+        assert_eq!(nav.active, MobileTab::Local);
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        assert_eq!(nav.active, MobileTab::Library);
+        assert!(nav.at_landing(), "Library starts at its entry list");
+        assert_eq!(app.snapshot_state().status, "Library");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        assert_eq!(nav.active, MobileTab::Local);
+        assert!(!nav.at_landing(), "Local restores its drilled listing");
+        assert_eq!(app.snapshot_state().root, "/mnt/sd-card");
+        assert_eq!(nav.local.trail, vec![String::from("/mnt/sd-card")]);
+    }
+
+    #[test]
+    fn retap_active_tab_pops_to_landing() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:volume:/mnt/sd-card");
+        assert!(!nav.at_landing());
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        assert!(nav.at_landing(), "re-tap pops to the tab root list");
+        assert_eq!(app.snapshot_state().status, "Local");
+    }
+
+    #[test]
+    fn grant_seed_paths_derive_from_the_primary_volume() {
+        let cat = fixture_catalogue();
+        let data = cat
+            .roots
+            .iter()
+            .find(|entry| entry.id == RootId::AndroidData)
+            .expect("fixture carries Android/data");
+        assert_eq!(
+            grant_seed_path(data, &cat).as_deref(),
+            Some("/storage/emulated/0/Android/data")
+        );
+
+        let primary = cat
+            .roots
+            .iter()
+            .find(|entry| entry.id == RootId::AndroidPrimary)
+            .expect("fixture carries the primary volume");
+        assert_eq!(
+            grant_seed_path(primary, &cat).as_deref(),
+            Some("/storage/emulated/0"),
+            "an entry's own path wins over derivation"
+        );
+
+        let bare = MobileCatalogue {
+            roots: vec![fixture_entry(
+                RootId::AndroidObb,
+                "Android/obb",
+                None,
+                RootAvailability::NeedsGrant,
+            )],
+            downloads: None,
+        };
+        assert_eq!(
+            grant_seed_path(&bare.roots[0], &bare),
+            None,
+            "no primary path, no fabricated seed"
+        );
+    }
+
+    #[test]
+    fn tab_back_pops_trail_then_landing_then_local_tab() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:volume:/mnt/sd-card");
+        // Simulate the refresh-time reconciliation: our own reset to
+        // the anchor must not be mistaken for an external open.
+        nav.sync_external("/mnt/sd-card");
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(nav.at_landing(), "back from the drilled root lands");
+        assert_eq!(app.snapshot_state().root, "/app-files");
+        assert_eq!(app.snapshot_state().status, "Local");
+        nav.sync_external("/app-files");
+        assert!(nav.at_landing(), "the anchor reset stays on the landing");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert_eq!(nav.active, MobileTab::Local, "Library back goes to Local");
+
+        // At the Local landing itself, back delegates to the shared
+        // machine (backgrounding is the JNI host's job, see tab_back).
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(
+            app.snapshot_state()
+                .status
+                .contains("Nothing to go back to"),
+            "got '{}'",
+            app.snapshot_state().status
+        );
     }
 }

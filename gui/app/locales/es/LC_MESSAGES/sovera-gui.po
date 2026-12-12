@@ -323,3 +323,24 @@ msgstr "Cancelar"
 
 msgid "Deleted item {}"
 msgstr "Elemento eliminado {}"
+
+msgid "Local"
+msgstr "Local"
+
+msgid "Library"
+msgstr "Biblioteca"
+
+msgid "Local tab"
+msgstr "Pestaña Local"
+
+msgid "Library tab"
+msgstr "Pestaña Biblioteca"
+
+msgid "Network tab"
+msgstr "Pestaña Red"
+
+msgid "Destinations"
+msgstr "Destinos"
+
+msgid "Places"
+msgstr "Lugares"

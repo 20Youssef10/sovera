@@ -323,3 +323,24 @@ msgstr "Abbrechen"
 
 msgid "Deleted item {}"
 msgstr "Gelöschter Eintrag: {}"
+
+msgid "Local"
+msgstr "Lokal"
+
+msgid "Library"
+msgstr "Mediathek"
+
+msgid "Local tab"
+msgstr "Tab Lokal"
+
+msgid "Library tab"
+msgstr "Tab Mediathek"
+
+msgid "Network tab"
+msgstr "Tab Netzwerk"
+
+msgid "Destinations"
+msgstr "Ziele"
+
+msgid "Places"
+msgstr "Orte"

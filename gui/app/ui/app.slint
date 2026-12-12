@@ -1963,6 +1963,181 @@ component MobileFileRow inherits Rectangle {
     }
 }
 
+// One phone landing entry (Local/Library/Network root rows): glyph,
+// label, availability/path subline and, for volumes with known totals,
+// a capacity bar with its text twin — the desktop RootEntryRow pattern
+// at touch size (56px). The accessible label appends the subline so
+// screen-reader users hear availability, not just the name (03 §5.1).
+component MobileEntryRow inherits Rectangle {
+    in property <RootRow> item;
+    callback activated();
+
+    height: 56px;
+    border-radius: SoveraTheme.radius;
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: @tr("Open {}", root.item.label) + (root.item.detail-text != "" ? ", " + root.item.detail-text : (root.item.path-text != "" ? ", " + root.item.path-text : ""));
+
+    HorizontalLayout {
+        spacing: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.item.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.item.label;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.item.detail-text != "" : Text {
+                text: root.item.detail-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            if root.item.detail-text == "" && root.item.path-text != "" : Text {
+                text: root.item.path-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+        }
+        if root.item.has-capacity : Rectangle {
+            width: 96px;
+            height: 56px;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width;
+                height: 6px;
+                border-radius: SoveraTheme.radius;
+                background: SoveraTheme.border-subtle;
+                Rectangle {
+                    width: parent.width * root.item.used-fraction;
+                    height: parent.height;
+                    border-radius: SoveraTheme.radius;
+                    background: SoveraTheme.accent;
+                }
+            }
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.activated(); }
+    }
+}
+
+// One top-level phone destination button, shared by the bottom tab
+// bar (<600px) and the tablet rail (≥600px, glyph only — the rail
+// variant of the desktop NavButton pattern, 03 §2.2/§5.1). Selected
+// state is the bg-selected fill plus the accessible label; these are
+// destinations, never browser tabs (03 F9), so labels always say
+// "… tab" in full.
+component MobileTabButton inherits Rectangle {
+    in property <string> caption;
+    in property <string> glyph;
+    in property <string> a11y-label;
+    in property <bool> selected;
+    in property <bool> rail: false;
+    callback clicked();
+
+    height: root.rail ? 48px : 56px;
+    border-radius: SoveraTheme.radius;
+    background: root.selected ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.a11y-label;
+
+    if root.rail : Text {
+        text: root.glyph;
+        color: SoveraTheme.accent;
+        font-size: SoveraTheme.body-size;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if !root.rail : VerticalLayout {
+        spacing: 2px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        Text {
+            text: root.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.caption;
+            color: root.selected ? SoveraTheme.fg-primary : SoveraTheme.fg-muted;
+            font-size: SoveraTheme.mono-size;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The phone bottom tab bar (03 §2.3/§7.4): exactly three destinations,
+// last in markup order so it is last in focus order, inside the root
+// safe-area/keyboard padding so it clears the gesture bar and lifts
+// above the IME like the search field does.
+component MobileTabBar inherits Rectangle {
+    in property <int> mobile-tab: 0;
+    callback tab-selected(int);
+
+    height: 64px;
+    background: SoveraTheme.bg-pane;
+    accessible-role: groupbox;
+    accessible-label: @tr("Destinations");
+
+    HorizontalLayout {
+        spacing: 4px;
+        padding: 4px;
+        MobileTabButton {
+            horizontal-stretch: 1;
+            caption: @tr("Local");
+            a11y-label: @tr("Local tab");
+            glyph: "▦";
+            selected: root.mobile-tab == 0;
+            clicked => { root.tab-selected(0); }
+        }
+        MobileTabButton {
+            horizontal-stretch: 1;
+            caption: @tr("Library");
+            a11y-label: @tr("Library tab");
+            glyph: "▤";
+            selected: root.mobile-tab == 1;
+            clicked => { root.tab-selected(1); }
+        }
+        MobileTabButton {
+            horizontal-stretch: 1;
+            caption: @tr("Network");
+            a11y-label: @tr("Network tab");
+            glyph: "◎";
+            selected: root.mobile-tab == 2;
+            clicked => { root.tab-selected(2); }
+        }
+    }
+}
+
 export component MobileWindow inherits Window {
     // Variant discriminant: desktop AppWindow uses the implicit false.
     in property <bool> mobile: true;
@@ -1988,6 +2163,16 @@ export component MobileWindow inherits Window {
     // no mobile panel is drawn at M5 and no manager is wired (no JNI).
     in property <[ExtensionRow]> extensions: [];
     in-out property <bool> extensions-open: false;
+    // Explorer mobile slice: active top-level destination (0 Local,
+    // 1 Library, 2 Network) and that tab's landing rows. The host
+    // mirrors these on every refresh, and `entries-visible` selects
+    // the entry list over the directory listing. `phone` is the
+    // width breakpoint (03 §3.2): bottom tab bar below 600px, left
+    // rail at/above it — evaluated in markup, no host round-trip.
+    in property <int> mobile-tab: 0;
+    in property <bool> entries-visible: true;
+    in property <[RootRow]> entries: [];
+    property <bool> phone: root.width < 600px;
 
     // Mirrors of AppWindow's four callbacks: the Rust host maps these straight
     // onto GuiApp::handle_action, so no GUI logic is forked for mobile.
@@ -2018,6 +2203,55 @@ export component MobileWindow inherits Window {
         padding-right: root.safe-area-insets.right;
         spacing: 6px;
 
+        HorizontalLayout {
+            spacing: 6px;
+
+            // Tablet rail (≥600px, 03 §2.2): the same three
+            // destinations as the phone tab bar, glyph-only buttons
+            // in a 72px rail. Only one variant is instantiated at a
+            // time (03 §3.2 rule 2), so no duplicate labels exist.
+            if !root.phone : Rectangle {
+                width: 72px;
+                background: SoveraTheme.bg-pane;
+                border-radius: SoveraTheme.radius;
+                accessible-role: groupbox;
+                accessible-label: @tr("Destinations");
+
+                VerticalLayout {
+                    spacing: 6px;
+                    padding: 6px;
+                    MobileTabButton {
+                        rail: true;
+                        glyph: "▦";
+                        caption: @tr("Local");
+                        a11y-label: @tr("Local tab");
+                        selected: root.mobile-tab == 0;
+                        clicked => { root.request-action("mobile-tab:local"); }
+                    }
+                    MobileTabButton {
+                        rail: true;
+                        glyph: "▤";
+                        caption: @tr("Library");
+                        a11y-label: @tr("Library tab");
+                        selected: root.mobile-tab == 1;
+                        clicked => { root.request-action("mobile-tab:library"); }
+                    }
+                    MobileTabButton {
+                        rail: true;
+                        glyph: "◎";
+                        caption: @tr("Network");
+                        a11y-label: @tr("Network tab");
+                        selected: root.mobile-tab == 2;
+                        clicked => { root.request-action("mobile-tab:network"); }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                horizontal-stretch: 1;
+
         Rectangle {
             height: 52px;
             border-radius: SoveraTheme.radius;
@@ -2047,7 +2281,9 @@ export component MobileWindow inherits Window {
                     TouchArea {
                         width: 100%;
                         height: 100%;
-                        clicked => { root.request-action("back"); }
+                        // Tab-aware back (pop trail / landing / Local
+                        // tab); the host's dispatch owns the descent.
+                        clicked => { root.request-action("mobile-back"); }
                     }
                 }
 
@@ -2132,9 +2368,47 @@ export component MobileWindow inherits Window {
             }
         }
 
-        swipe := SwipeGestureHandler {
+        // Landing mode (Explorer mobile slice): the active tab's
+        // entry list replaces the directory listing. Rows are the
+        // host's catalogue projection; tapping one fires
+        // mobile-open:<key> and the host routes it (open / grant
+        // status / honest placeholder). Search filters these rows
+        // host-side exactly like a listing (03 §2.3).
+        if root.entries-visible : ScrollView {
             vertical-stretch: 1;
+            accessible-role: list;
+            accessible-label: @tr("Places");
+
+            VerticalLayout {
+                spacing: 6px;
+                padding-left: 2px;
+                padding-right: 2px;
+                for entry in root.entries : MobileEntryRow {
+                    item: entry;
+                    activated => { root.request-action("mobile-open:" + entry.id-key); }
+                }
+            }
+
+            if root.entries.length == 0 : Text {
+                x: 16px;
+                y: parent.height / 2 - 12px;
+                width: parent.width - 32px;
+                height: 24px;
+                text: @tr("This folder is empty");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if !root.entries-visible : Rectangle {
+            vertical-stretch: 1;
+
+        swipe := SwipeGestureHandler {
             width: 100%;
+            height: 100%;
             handle-swipe-left: true;
             handle-swipe-right: true;
             accessible-role: list;
@@ -2208,6 +2482,8 @@ export component MobileWindow inherits Window {
                     clicked => { root.request-action("saf-pick-tree"); }
                 }
             }
+        }
+
         }
 
         // No selection: slim single-line bar (detail only) so the file list
@@ -2320,6 +2596,19 @@ export component MobileWindow inherits Window {
                 font-size: SoveraTheme.mono-size;
                 overflow: elide;
                 vertical-alignment: center;
+            }
+        }
+
+        // Phone bottom tab bar (<600px only; the rail replaces it at
+        // tablet widths). Last in markup = last in focus order, and
+        // pinned by the root layout inside the bottom inset (03 §7.4).
+        if root.phone : MobileTabBar {
+            mobile-tab: root.mobile-tab;
+            tab-selected(i) => {
+                root.request-action(i == 0 ? "mobile-tab:local" : (i == 1 ? "mobile-tab:library" : "mobile-tab:network"));
+            }
+        }
+
             }
         }
     }

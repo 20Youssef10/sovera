@@ -323,3 +323,24 @@ msgstr "取消"
 
 msgid "Deleted item {}"
 msgstr "已删除项目 {}"
+
+msgid "Local"
+msgstr "本地"
+
+msgid "Library"
+msgstr "资料库"
+
+msgid "Local tab"
+msgstr "本地标签"
+
+msgid "Library tab"
+msgstr "资料库标签"
+
+msgid "Network tab"
+msgstr "网络标签"
+
+msgid "Destinations"
+msgstr "目的地"
+
+msgid "Places"
+msgstr "位置"
