@@ -485,8 +485,7 @@ fn activate_library_collection(
 /// vocabulary is [`library_collection_slug`].
 #[cfg(target_os = "android")]
 fn media_permission_for(collection: LibraryCollection) -> Option<bool> {
-    installed_facade()
-        .map(|facade| facade.media_permission(library_collection_slug(collection)))
+    installed_facade().map(|facade| facade.media_permission(library_collection_slug(collection)))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -676,7 +675,10 @@ enum LibraryItemOpen {
     /// open path (`resolve_open_target` + `GuiAction::Open`, exactly
     /// the `request-open` callback's route).
     Filesystem(String),
-    ContentUri { name: String, path: String },
+    ContentUri {
+        name: String,
+        path: String,
+    },
     Unavailable(String),
 }
 
@@ -778,10 +780,7 @@ fn rows_for_library_items(
         .map(|(index, item)| FileRow {
             name: SharedString::from(item.name.as_str()),
             modified: SharedString::from(format_modified(item.modified)),
-            size: SharedString::from(
-                item.size
-                    .map_or_else(|| String::from("—"), format_size),
-            ),
+            size: SharedString::from(item.size.map_or_else(|| String::from("—"), format_size)),
             kind: SharedString::from(item.path.as_str()),
             marked: marks.contains(&index),
         })
@@ -2688,10 +2687,7 @@ mod tests {
             labels,
             vec!["Images", "Audio", "Videos", "Documents", "New files"]
         );
-        let details: Vec<&str> = library
-            .iter()
-            .map(|row| row.detail_text.as_str())
-            .collect();
+        let details: Vec<&str> = library.iter().map(|row| row.detail_text.as_str()).collect();
         assert_eq!(
             details,
             vec![
@@ -3013,7 +3009,12 @@ mod tests {
         dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
 
         let root_before = app.snapshot_state().root;
-        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-images");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-library-images",
+        );
         assert_eq!(nav.active, MobileTab::Library);
         assert!(!nav.at_landing(), "activation leaves the landing");
         assert_eq!(nav.library.trail, vec![String::from("library:images")]);
@@ -3030,10 +3031,7 @@ mod tests {
         let mut app = GuiApp::new().unwrap();
         let mut nav = test_nav();
         dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-audio");
-        assert_eq!(
-            app.snapshot_state().status,
-            "Audio is in the Library tab"
-        );
+        assert_eq!(app.snapshot_state().status, "Audio is in the Library tab");
         assert!(nav.at_landing());
         assert!(nav.local.trail.is_empty());
     }
@@ -3058,10 +3056,7 @@ mod tests {
         assert_eq!(cache.error, Some(LibraryQueryError::PermissionDenied));
         assert!(cache.items.is_empty());
         assert!(!library_needs_query(&cache, LibraryCollection::Images));
-        assert_eq!(
-            app.snapshot_state().status,
-            "Images needs media permission"
-        );
+        assert_eq!(app.snapshot_state().status, "Images needs media permission");
 
         let view = library_view_for(&cache, LibraryCollection::Images);
         assert_eq!(
@@ -3237,9 +3232,7 @@ mod tests {
         ];
         assert_eq!(
             library_item_open_decision(&items[0]),
-            LibraryItemOpen::Filesystem(String::from(
-                "/storage/emulated/0/DCIM/cat.jpg"
-            ))
+            LibraryItemOpen::Filesystem(String::from("/storage/emulated/0/DCIM/cat.jpg"))
         );
 
         let mut app = GuiApp::new().unwrap();
@@ -3250,7 +3243,8 @@ mod tests {
 
         open_library_item_at(&mut app, &mut nav, &items, Some(Images), 1);
         assert_eq!(
-            app.snapshot_state().root, root_before,
+            app.snapshot_state().root,
+            root_before,
             "a content URI must not fake navigation into a listing"
         );
         assert_eq!(
@@ -3283,7 +3277,12 @@ mod tests {
         let mut nav = test_nav();
         let cat = fixture_catalogue();
         dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
-        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-images");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-library-images",
+        );
 
         // Root churn behind the drill-in (anchor, item opens) must
         // never push filesystem paths onto the Library trail.
@@ -3317,7 +3316,12 @@ mod tests {
         assert!(!rows[0].selected);
 
         // Drill-in selection and trail survive a round-trip too.
-        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-videos");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-library-videos",
+        );
         app.handle_action(GuiAction::Select(3));
         dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
         dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");

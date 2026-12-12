@@ -27,10 +27,10 @@
 //! chain, which verification then reports as broken.
 
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -727,7 +727,7 @@ pub(crate) fn sql(err: rusqlite::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuditQueue, Store, GENESIS_PREV_HASH};
+    use super::{AuditQueue, GENESIS_PREV_HASH, Store};
 
     #[test]
     fn genesis_hash_is_sixty_four_zeros() {
@@ -757,9 +757,11 @@ mod tests {
 
         assert!(store.delete_meta("first_run").expect("delete meta"));
         assert_eq!(store.get_meta("first_run").expect("read deleted key"), None);
-        assert!(!store
-            .delete_meta("first_run")
-            .expect("second delete is a no-op"));
+        assert!(
+            !store
+                .delete_meta("first_run")
+                .expect("second delete is a no-op")
+        );
     }
 
     #[test]
@@ -813,10 +815,12 @@ mod tests {
     fn network_locations_round_trip_relabel_and_remove() {
         let store = Store::open_in_memory().expect("open store");
 
-        assert!(store
-            .list_network_locations()
-            .expect("list empty locations")
-            .is_empty());
+        assert!(
+            store
+                .list_network_locations()
+                .expect("list empty locations")
+                .is_empty()
+        );
 
         // Insert in URI order as well as time order, so the expected
         // list order below is the same whether or not the two saves
@@ -868,9 +872,11 @@ mod tests {
         assert_eq!(locations[0].label, "Shared folder");
         assert_eq!(locations[1].uri, "smb://server/share");
 
-        assert!(store
-            .remove_network_location("smb://server/share")
-            .expect("remove smb location"));
+        assert!(
+            store
+                .remove_network_location("smb://server/share")
+                .expect("remove smb location")
+        );
         assert!(
             !store
                 .remove_network_location("smb://server/share")

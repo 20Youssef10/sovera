@@ -304,8 +304,7 @@ fn network_location_path(uri: &str) -> (Option<String>, RootAvailability) {
     let scheme = &uri[..separator];
     let mut scheme_chars = scheme.chars();
     let scheme_is_valid = matches!(scheme_chars.next(), Some(first) if first.is_ascii_alphabetic())
-        && scheme_chars
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        && scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     if !scheme_is_valid {
         return (None, RootAvailability::UnsupportedProtocol);
     }
@@ -1578,9 +1577,7 @@ mod tests {
         );
         assert_eq!(
             entries[4].id,
-            RootId::NetworkLocation {
-                uri: String::new(),
-            }
+            RootId::NetworkLocation { uri: String::new() }
         );
     }
 
@@ -1588,7 +1585,12 @@ mod tests {
     fn merge_network_locations_places_locations_after_network_before_trash() {
         // `discover_roots` shape: Trash before the Network singleton.
         let roots = vec![
-            fixture_entry(RootId::Home, "Home", Some("/home/sam"), RootAvailability::Ready),
+            fixture_entry(
+                RootId::Home,
+                "Home",
+                Some("/home/sam"),
+                RootAvailability::Ready,
+            ),
             fixture_entry(RootId::Trash, "Recycle Bin", None, RootAvailability::Ready),
             fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready),
             fixture_entry(
@@ -1637,11 +1639,8 @@ mod tests {
     #[test]
     fn route_for_entry_network_locations() {
         // A file:// location routes like any Ready local path.
-        let file_location = network_location_entries(&[saved_location(
-            "file:///srv/shared",
-            "Shared",
-        )])
-        .remove(0);
+        let file_location =
+            network_location_entries(&[saved_location("file:///srv/shared", "Shared")]).remove(0);
         assert_eq!(
             route_for_entry(&file_location),
             RootRoute::VolumeDirect("/srv/shared".to_owned())
