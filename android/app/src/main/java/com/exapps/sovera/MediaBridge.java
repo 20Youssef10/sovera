@@ -20,6 +20,7 @@ import android.util.Log;
 import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.ActivityResultRegistry;
+import androidx.activity.result.IntentSenderRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 
 import java.util.ArrayList;
@@ -153,11 +154,11 @@ public final class MediaBridge {
     // One launcher per consent kind: the Activity Result registry keys the
     // pending result by launcher, so process-death restore rebinds the
     // right kind without any volatile kind state surviving in this class.
-    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+    private static volatile ActivityResultLauncher<IntentSenderRequest>
             consentTrashLauncher;
-    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+    private static volatile ActivityResultLauncher<IntentSenderRequest>
             consentRestoreLauncher;
-    private static volatile ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+    private static volatile ActivityResultLauncher<IntentSenderRequest>
             consentDeleteLauncher;
     private static volatile boolean initialised;
 
@@ -677,14 +678,14 @@ public final class MediaBridge {
                 Log.w(TAG, "createTrashRequest: provider returned no request; not launched");
                 return false;
             }
-            ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+            ActivityResultLauncher<IntentSenderRequest>
                     launcher = trash ? consentTrashLauncher : consentRestoreLauncher;
             if (launcher == null) {
                 Log.w(TAG, "createTrashRequest: consent launcher not registered; not launched");
                 return false;
             }
-            ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest senderRequest =
-                    new ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest
+            IntentSenderRequest senderRequest =
+                    new IntentSenderRequest
                             .Builder(request.getIntentSender())
                             .build();
             return postToUi(host, () -> launcher.launch(senderRequest));
@@ -723,14 +724,14 @@ public final class MediaBridge {
                 Log.w(TAG, "createDeleteRequest: provider returned no request; not launched");
                 return false;
             }
-            ActivityResultLauncher<ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest>
+            ActivityResultLauncher<IntentSenderRequest>
                     launcher = consentDeleteLauncher;
             if (launcher == null) {
                 Log.w(TAG, "createDeleteRequest: consent launcher not registered; not launched");
                 return false;
             }
-            ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest senderRequest =
-                    new ActivityResultContracts.StartIntentSenderForResult.IntentSenderRequest
+            IntentSenderRequest senderRequest =
+                    new IntentSenderRequest
                             .Builder(request.getIntentSender())
                             .build();
             return postToUi(host, () -> launcher.launch(senderRequest));
