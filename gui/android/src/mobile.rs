@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use slint::{ComponentHandle, Global as _, Model as _, ModelRc, SharedString, VecModel};
 use sovera_core::{
-    Entry, EntryKind, RootAvailability, RootEntry, RootId, RootRoute, route_for_entry,
+    DEFAULT_LIBRARY_PAGE_LIMIT, Entry, EntryKind, LibraryCollection, LibraryItem, LibraryPage,
+    LibraryProvider, RootAvailability, RootEntry, RootId, RootRoute, VfsError, route_for_entry,
 };
 use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
@@ -151,6 +152,642 @@ fn lock_listing_cache() -> MutexGuard<'static, ListingCache> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Provider failure reduced to the two faces the mobile UI
+/// distinguishes (04 §3 permission states): media permission missing
+/// (error state, never an empty list) versus any other failure
+/// (status naming the collection). The `PermissionDenied` inner text
+/// is discarded on purpose — it may carry a provider path/URI, and
+/// opaque URIs never reach status text or logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibraryQueryError {
+    PermissionDenied,
+    Failed(String),
+}
+
+impl LibraryQueryError {
+    fn from_vfs(error: VfsError) -> Self {
+        match error {
+            VfsError::PermissionDenied(_) => Self::PermissionDenied,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Last completed library page plus single-flight bookkeeping,
+/// mirroring [`ListingCache`]: queries run on worker threads, the UI
+/// thread only reads. At most one query is in flight at a time and a
+/// second activation queues as `pending` (latest wins), so a
+/// collection is never queried twice concurrently. `stale` marks a
+/// collection whose next render must re-query (set at activation,
+/// cleared when its query spawns).
+struct LibraryCache {
+    collection: Option<LibraryCollection>,
+    items: Vec<LibraryItem>,
+    truncated: bool,
+    error: Option<LibraryQueryError>,
+    generation: u64,
+    in_flight: Option<(u64, LibraryCollection)>,
+    pending: Option<LibraryCollection>,
+    stale: Option<LibraryCollection>,
+}
+
+impl LibraryCache {
+    const fn new() -> Self {
+        Self {
+            collection: None,
+            items: Vec::new(),
+            truncated: false,
+            error: None,
+            generation: 0,
+            in_flight: None,
+            pending: None,
+            stale: None,
+        }
+    }
+
+    fn record_page(&mut self, collection: LibraryCollection, page: LibraryPage) {
+        self.collection = Some(collection);
+        self.items = page.items;
+        self.truncated = page.truncated;
+        self.error = None;
+        if self.stale == Some(collection) {
+            self.stale = None;
+        }
+    }
+
+    fn record_error(&mut self, collection: LibraryCollection, error: LibraryQueryError) {
+        self.collection = Some(collection);
+        self.items = Vec::new();
+        self.truncated = false;
+        self.error = Some(error);
+        if self.stale == Some(collection) {
+            self.stale = None;
+        }
+    }
+}
+
+static LIBRARY_CACHE: Mutex<LibraryCache> = Mutex::new(LibraryCache::new());
+
+fn lock_library_cache() -> MutexGuard<'static, LibraryCache> {
+    LIBRARY_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Snapshot of what the Library drill-in renders for one collection:
+/// the cached page when it is this collection's, otherwise the
+/// loading view (a previous collection's items are never shown under
+/// a new collection's breadcrumb).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LibraryView {
+    loading: bool,
+    error: Option<LibraryQueryError>,
+    items: Vec<LibraryItem>,
+    truncated: bool,
+}
+
+fn library_view_for(cache: &LibraryCache, collection: LibraryCollection) -> LibraryView {
+    let loading = cache
+        .in_flight
+        .map(|(_, in_flight)| in_flight == collection)
+        .unwrap_or(false);
+    if cache.collection == Some(collection) {
+        LibraryView {
+            loading,
+            // A retry of this collection supersedes its previous
+            // error: the view is loading, not still-denied.
+            error: if loading { None } else { cache.error.clone() },
+            items: cache.items.clone(),
+            truncated: cache.truncated,
+        }
+    } else {
+        LibraryView {
+            loading: true,
+            error: None,
+            items: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+
+/// Whether `refresh` must spawn a worker query for `collection`:
+/// the activation marked it stale, or the cache holds another
+/// collection's page. A completed page (success or error) is covered
+/// until the next activation marks it stale, so refresh ticks never
+/// re-query in a loop.
+fn library_needs_query(cache: &LibraryCache, collection: LibraryCollection) -> bool {
+    if cache
+        .in_flight
+        .map(|(_, in_flight)| in_flight == collection)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    cache.stale == Some(collection) || cache.collection != Some(collection)
+}
+
+/// Host-English label per collection (row captions, breadcrumb and
+/// status sentences; the landing row labels ride the same host
+/// projection as the desktop `RootRow` precedent).
+fn library_label(collection: LibraryCollection) -> &'static str {
+    match collection {
+        LibraryCollection::Images => "Images",
+        LibraryCollection::Audio => "Audio",
+        LibraryCollection::Videos => "Videos",
+        LibraryCollection::Documents => "Documents",
+        LibraryCollection::Recent => "New files",
+    }
+}
+
+/// Dispatch key of a landing row, and its collection. Exact matches
+/// only: an unknown `mobile-library…` key is not a collection.
+fn library_collection_for_key(key: &str) -> Option<LibraryCollection> {
+    match key {
+        "mobile-library-images" => Some(LibraryCollection::Images),
+        "mobile-library-audio" => Some(LibraryCollection::Audio),
+        "mobile-library-videos" => Some(LibraryCollection::Videos),
+        "mobile-library-documents" => Some(LibraryCollection::Documents),
+        "mobile-library-new" => Some(LibraryCollection::Recent),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn library_key_for_collection(collection: LibraryCollection) -> &'static str {
+    match collection {
+        LibraryCollection::Images => "mobile-library-images",
+        LibraryCollection::Audio => "mobile-library-audio",
+        LibraryCollection::Videos => "mobile-library-videos",
+        LibraryCollection::Documents => "mobile-library-documents",
+        LibraryCollection::Recent => "mobile-library-new",
+    }
+}
+
+/// Collection slug: the single vocabulary shared by the Library
+/// trail sentinel (`library:<slug>`) and the bridge facade's
+/// `media_permission(collection: &str)` argument. The landed
+/// backend (`seams::MediaPermissions::media_permission`) accepts
+/// these spellings, plural `videos` included alongside the singular
+/// Java wire token.
+fn library_collection_slug(collection: LibraryCollection) -> &'static str {
+    match collection {
+        LibraryCollection::Images => "images",
+        LibraryCollection::Audio => "audio",
+        LibraryCollection::Videos => "videos",
+        LibraryCollection::Documents => "documents",
+        LibraryCollection::Recent => "recent",
+    }
+}
+
+/// Trail entry marking a Library drill-in inside the Library
+/// [`TabSlot`]: a collection sentinel, never a filesystem root, so
+/// `set_root` must never be called with it (guarded in `switch_tab`,
+/// `tab_back`, `sync_external` and `refresh`).
+fn library_trail_entry(collection: LibraryCollection) -> String {
+    format!("library:{}", library_collection_slug(collection))
+}
+
+fn library_collection_for_trail(entry: &str) -> Option<LibraryCollection> {
+    match entry {
+        "library:images" => Some(LibraryCollection::Images),
+        "library:audio" => Some(LibraryCollection::Audio),
+        "library:videos" => Some(LibraryCollection::Videos),
+        "library:documents" => Some(LibraryCollection::Documents),
+        "library:recent" => Some(LibraryCollection::Recent),
+        _ => None,
+    }
+}
+
+/// Whether a permission-denied page should retry now that the
+/// facade reports the grant (the dialog result landed while the
+/// user stayed on the error view): the async permission result
+/// refreshes through `refresh`, which re-queries instead of leaving
+/// the denied state stale until the next tap.
+fn library_retry_after_grant(
+    cache: &LibraryCache,
+    collection: LibraryCollection,
+    permission: Option<bool>,
+) -> bool {
+    permission == Some(true)
+        && cache.collection == Some(collection)
+        && matches!(cache.error, Some(LibraryQueryError::PermissionDenied))
+}
+
+fn library_loading_status(collection: LibraryCollection) -> String {
+    format!("Loading {}", library_label(collection))
+}
+
+fn library_permission_status(collection: LibraryCollection) -> String {
+    format!("{} needs media permission", library_label(collection))
+}
+
+fn library_error_status(collection: LibraryCollection, error: &LibraryQueryError) -> String {
+    match error {
+        LibraryQueryError::PermissionDenied => library_permission_status(collection),
+        LibraryQueryError::Failed(detail) => {
+            format!("Cannot load {}: {detail}", library_label(collection))
+        }
+    }
+}
+
+/// Status for one Library view: permission/other errors name the
+/// collection, loading is polite (03 §4.5), an empty page says so,
+/// and a truncated page carries the visible truncated note (the status
+/// bar shows it next to the item count) instead of looking complete.
+fn library_status(collection: LibraryCollection, view: &LibraryView) -> String {
+    if let Some(error) = &view.error {
+        return library_error_status(collection, error);
+    }
+    if view.loading {
+        return library_loading_status(collection);
+    }
+    if view.items.is_empty() {
+        return format!("{} is empty", library_label(collection));
+    }
+    if view.truncated {
+        return format!("Showing first {} items", view.items.len());
+    }
+    String::from("Ready")
+}
+
+/// What tapping a landing row does, decided purely from the
+/// collection and the known media-permission state (`None` = unknown
+/// on this build: query, and let a `PermissionDenied` page produce
+/// the permission state). Unit-tested without any JNI/provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryActivation {
+    Query(LibraryCollection),
+    NeedsPermission(LibraryCollection),
+}
+
+fn library_activation_for(
+    collection: LibraryCollection,
+    permission: Option<bool>,
+) -> LibraryActivation {
+    match permission {
+        Some(false) => LibraryActivation::NeedsPermission(collection),
+        Some(true) | None => LibraryActivation::Query(collection),
+    }
+}
+
+/// Records a Library drill-in on the tab trail (superseding nothing:
+/// back pops one sentinel at a time, like a one-deep Local trail).
+fn push_library_trail(nav: &mut MobileNav, collection: LibraryCollection) {
+    let entry = library_trail_entry(collection);
+    if nav.slot().trail.last() != Some(&entry) {
+        nav.slot_mut().trail.push(entry);
+    }
+}
+
+/// Activates one Library collection from its landing row. Pure over
+/// `(app, nav, cache)` apart from the facade permission hook, so
+/// dispatch tests drive it with a local cache and a stated
+/// permission. Drilling in is a trail push like any other open;
+/// `NeedsPermission` records the denied state in the cache (rendered
+/// as an error view, never an empty folder) and fires the
+/// fire-and-forget permission request through the facade. The
+/// worker query itself is spawned by `refresh` after dispatch, here
+/// only marked stale — dispatch never lists synchronously.
+fn activate_library_collection(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    collection: LibraryCollection,
+    permission: Option<bool>,
+    cache: &mut LibraryCache,
+) {
+    if nav.active != MobileTab::Library {
+        app.set_status(format!(
+            "{} is in the Library tab",
+            library_label(collection)
+        ));
+        return;
+    }
+    match library_activation_for(collection, permission) {
+        LibraryActivation::Query(_) => {
+            push_library_trail(nav, collection);
+            cache.stale = Some(collection);
+            app.set_status(library_loading_status(collection));
+        }
+        LibraryActivation::NeedsPermission(_) => {
+            push_library_trail(nav, collection);
+            cache.record_error(collection, LibraryQueryError::PermissionDenied);
+            let _ = request_media_permission();
+            app.set_status(library_permission_status(collection));
+        }
+    }
+}
+
+/// Whether the bridge facade reports media permission for
+/// `collection` (Android, once installed; `None` = unknown here —
+/// host builds and a detached bridge claim nothing either way).
+/// The facade accessor is `FacadeState::media_permission` (slice 3
+/// backend half, beside `root_caps`/`request_root_grant`); the slug
+/// vocabulary is [`library_collection_slug`].
+#[cfg(target_os = "android")]
+fn media_permission_for(collection: LibraryCollection) -> Option<bool> {
+    installed_facade()
+        .map(|facade| facade.media_permission(library_collection_slug(collection)))
+}
+
+#[cfg(not(target_os = "android"))]
+fn media_permission_for(_collection: LibraryCollection) -> Option<bool> {
+    None
+}
+
+/// Launches the runtime media-permission request through the facade
+/// (fire-and-forget; the result arrives async through the bridge's
+/// permission-result command, a later slice re-queries then).
+/// `false` when no facade is installed (host builds claim nothing).
+/// The facade accessor is `FacadeState::request_media_permissions`.
+#[cfg(target_os = "android")]
+fn request_media_permission() -> bool {
+    installed_facade()
+        .map(|facade| facade.request_media_permissions())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn request_media_permission() -> bool {
+    false
+}
+
+/// Runs one provider query off the UI thread. The seam the worker
+/// and the tests share: tests substitute a fake `LibraryProvider`.
+fn query_with_provider(
+    provider: &dyn LibraryProvider,
+    collection: LibraryCollection,
+) -> Result<LibraryPage, LibraryQueryError> {
+    // No cancellation source is wired in this slice: the page limit
+    // bounds the query, and the flag is never set.
+    let cancel = AtomicBool::new(false);
+    provider
+        .query(collection, DEFAULT_LIBRARY_PAGE_LIMIT, &cancel)
+        .map_err(LibraryQueryError::from_vfs)
+}
+
+/// Production query for one collection, through the landed
+/// MediaStore provider (`crate::library::MediaLibraryProvider`,
+/// slice 3 backend half: `LibraryProvider` over the Java
+/// `MediaBridge.query`, `PermissionDenied` on a security refusal).
+/// The provider module is host-compiled too (its host stub returns
+/// an honest empty page), so this wiring is cfg-free; the worker
+/// thread it runs on is spawned by `spawn_library_request`.
+fn run_library_query(collection: LibraryCollection) -> Result<LibraryPage, LibraryQueryError> {
+    let provider = crate::library::MediaLibraryProvider::new();
+    query_with_provider(&provider, collection)
+}
+
+/// Spawns the single in-flight library worker for `collection`
+/// (queueing as pending while another collection runs), mirroring
+/// [`spawn_listing_request`]. The worker never touches Slint types;
+/// completion repaints through `invoke_from_event_loop`.
+fn spawn_library_request(
+    collection: LibraryCollection,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
+) {
+    let generation = {
+        let mut guard = lock_library_cache();
+        if let Some((_, in_flight)) = guard.in_flight {
+            if in_flight != collection {
+                guard.pending = Some(collection);
+            }
+            return;
+        }
+        guard.generation += 1;
+        guard.in_flight = Some((guard.generation, collection));
+        if guard.stale == Some(collection) {
+            guard.stale = None;
+        }
+        guard.generation
+    };
+    let handler_controller = Arc::clone(controller);
+    let handler_weak = weak.clone();
+    let handler_nav = Arc::clone(nav);
+    std::thread::spawn(move || {
+        let result = run_library_query(collection);
+        {
+            let mut guard = lock_library_cache();
+            if guard.generation == generation {
+                match result {
+                    Ok(page) => guard.record_page(collection, page),
+                    Err(error) => guard.record_error(collection, error),
+                }
+                guard.in_flight = None;
+            }
+        }
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_library_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_nav,
+                generation,
+                collection,
+            );
+        }) {
+            eprintln!("sovera-gui-android: library wake-up failed: {error}");
+        }
+    });
+}
+
+/// Spawns a library query when `refresh` decides one is due
+/// ([`library_needs_query`]); called only from `refresh`, never from
+/// dispatch, so the single-flight bookkeeping stays in one place.
+fn maybe_spawn_library_request(
+    collection: LibraryCollection,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<MobileWindow>,
+    nav: &Arc<Mutex<MobileNav>>,
+) {
+    let needs = {
+        let guard = lock_library_cache();
+        library_needs_query(&guard, collection)
+            || library_retry_after_grant(&guard, collection, media_permission_for(collection))
+    };
+    if needs {
+        spawn_library_request(collection, controller, weak, nav);
+    }
+}
+
+/// UI-thread completion handler for one library generation: applies
+/// the status once (permission-denied also fires the request hook),
+/// repaints from the cache, then spawns any queued collection. A
+/// collection the user has since left keeps its cached state for
+/// the tab restore, but does not overwrite the visible status.
+fn apply_library_result(
+    weak: &slint::Weak<MobileWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    nav: &Arc<Mutex<MobileNav>>,
+    generation: u64,
+    collection: LibraryCollection,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui-android: GUI state lock poisoned; library result dropped");
+        return;
+    };
+    let (status, permission_denied, pending) = {
+        let mut guard = lock_library_cache();
+        let stale = guard.generation != generation;
+        let pending = guard.pending.take();
+        let view = library_view_for(&guard, collection);
+        let permission_denied = matches!(view.error, Some(LibraryQueryError::PermissionDenied));
+        let status = if stale {
+            None
+        } else {
+            Some(library_status(collection, &view))
+        };
+        (status, permission_denied, pending)
+    };
+    if let Some(status) = status {
+        let still_drilled = {
+            let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+            nav.active == MobileTab::Library
+                && nav
+                    .slot()
+                    .trail
+                    .last()
+                    .and_then(|entry| library_collection_for_trail(entry))
+                    == Some(collection)
+        };
+        if still_drilled {
+            if permission_denied {
+                let _ = request_media_permission();
+            }
+            app.set_status(status);
+        }
+    }
+    let _ = apply_cached_mobile(&ui, &mut app, nav);
+    if let Some(next) = pending {
+        spawn_library_request(next, controller, weak, nav);
+    }
+}
+
+/// What tapping one library item does. Opening a `content://` item
+/// URI via an Intent is a later slice: the tap shows the item's
+/// name/path in the status and deliberately does not fake navigation
+/// into a listing (the URI is not a browsable root here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibraryItemOpen {
+    /// Filesystem path (`DATA` column): open through the existing
+    /// open path (`resolve_open_target` + `GuiAction::Open`, exactly
+    /// the `request-open` callback's route).
+    Filesystem(String),
+    ContentUri { name: String, path: String },
+    Unavailable(String),
+}
+
+fn library_item_open_decision(item: &LibraryItem) -> LibraryItemOpen {
+    if item.path.is_empty() {
+        LibraryItemOpen::Unavailable(item.name.clone())
+    } else if item.path.starts_with("content://") {
+        LibraryItemOpen::ContentUri {
+            name: item.name.clone(),
+            path: item.path.clone(),
+        }
+    } else {
+        LibraryItemOpen::Filesystem(item.path.clone())
+    }
+}
+
+fn library_content_uri_status(name: &str, path: &str) -> String {
+    format!("{name} ({path}) cannot be opened yet")
+}
+
+/// Opens the library item at `index` in `items` (the cached page for
+/// `cache_collection`), guarded against stale views: the drill-in
+/// collection on the trail must still be the cached one.
+fn open_library_item_at(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    items: &[LibraryItem],
+    cache_collection: Option<LibraryCollection>,
+    index: usize,
+) {
+    let expected = nav
+        .slot()
+        .trail
+        .last()
+        .and_then(|entry| library_collection_for_trail(entry));
+    if nav.active != MobileTab::Library || expected.is_none() || expected != cache_collection {
+        app.set_status("That item is not available");
+        return;
+    }
+    let Some(item) = items.get(index) else {
+        app.set_status("That item is not available");
+        return;
+    };
+    match library_item_open_decision(item) {
+        LibraryItemOpen::Filesystem(path) => {
+            let target = sovera_gui::resolve_open_target(&app.snapshot_state().root, &path);
+            app.handle_action(GuiAction::Open(target));
+        }
+        LibraryItemOpen::ContentUri { name, path } => {
+            app.set_status(library_content_uri_status(&name, &path));
+        }
+        LibraryItemOpen::Unavailable(name) => {
+            app.set_status(format!("{name}: not available"));
+        }
+    }
+}
+
+/// The cached page as displayed under `search` (name or path,
+/// case-insensitive): display indices in the Slint list are indices
+/// into this filtered order, never into the raw page.
+fn library_visible_items(items: &[LibraryItem], search: &str) -> Vec<LibraryItem> {
+    let needle = search.to_lowercase();
+    items
+        .iter()
+        .filter(|item| {
+            needle.is_empty()
+                || item.name.to_lowercase().contains(&needle)
+                || item.path.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Opens a cached library item by display index (the Slint
+/// `mobile-library-item:<index>` command): the index addresses the
+/// search-filtered view, exactly like mark indices in a listing.
+fn open_library_item_from_cache(app: &mut GuiApp, nav: &mut MobileNav, index: usize) {
+    let guard = lock_library_cache();
+    let visible = library_visible_items(&guard.items, app.search());
+    open_library_item_at(app, nav, &visible, guard.collection, index);
+}
+
+/// Builds display rows for library items: search-filtered by name or
+/// path (both are shown), marks carried by display index like
+/// [`rows_for_entries`]. `FileRow` has no path field, so for library
+/// rows the path subline rides the `kind` column of `MobileFileRow`
+/// (name on the first line; path, modified and size below, unknown
+/// size/date as `—`, never a fabricated zero). No `FileRow` struct
+/// change: the desktop face shares the struct.
+fn rows_for_library_items(
+    items: &[LibraryItem],
+    marks: &BTreeSet<usize>,
+    search: &str,
+) -> Vec<FileRow> {
+    let visible = library_visible_items(items, search);
+    visible
+        .iter()
+        .enumerate()
+        .map(|(index, item)| FileRow {
+            name: SharedString::from(item.name.as_str()),
+            modified: SharedString::from(format_modified(item.modified)),
+            size: SharedString::from(
+                item.size
+                    .map_or_else(|| String::from("—"), format_size),
+            ),
+            kind: SharedString::from(item.path.as_str()),
+            marked: marks.contains(&index),
+        })
+        .collect()
+}
+
 /// The three top-level phone destinations (Explorer mobile slice;
 /// 01 FR-MOB-01, 03 §2.3). Distinct from the browser-tab strip: these
 /// switch *surfaces*, each with its own minimal trail (below), never
@@ -260,6 +897,15 @@ impl MobileNav {
     /// else that changed the root since the last observation is a
     /// genuine new visit and is pushed once.
     fn sync_external(&mut self, root: &str) {
+        if self.active == MobileTab::Library {
+            // The Library trail holds collection sentinels only
+            // (`library:<slug>`): GuiApp root churn behind the
+            // drill-in (the anchor, a tapped item's Open) must never
+            // push a filesystem path onto it. Library activation,
+            // back and tab switches own that trail exclusively.
+            self.last_root = Some(root.to_owned());
+            return;
+        }
         if self.slot().trail.last().map(String::as_str) == Some(root) {
             self.last_root = Some(root.to_owned());
             return;
@@ -507,23 +1153,32 @@ fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
     rows
 }
 
-/// Library-tab landing rows. This slice is honest placeholders only:
-/// the core `library` module now exists, but its landed provider is
-/// the desktop filesystem walk — Android collections must come from
-/// MediaStore (01 FR-PERM-03 route table; next batch), and walking
-/// shared storage directly would violate scoped-storage routing.
-/// So no media listing is faked here; tapping any row reports the
-/// status until the MediaStore provider lands.
+/// Library-tab landing rows (01 FR-LIB-01, 03 §6 sublines):
+/// tapping one activates a real MediaStore-backed collection query
+/// (slice 3; the provider is `crate::library::MediaLibraryProvider`
+/// — see `run_library_query`). No counts are shown: none are known
+/// until a query lands, and an unknown count is never rendered as
+/// zero (03 §4.3).
 fn library_entry_rows() -> Vec<RootRow> {
     [
-        ("mobile-library-images", "Images", "◧"),
-        ("mobile-library-audio", "Audio", "♪"),
-        ("mobile-library-videos", "Videos", "▶"),
-        ("mobile-library-documents", "Documents", "▤"),
-        ("mobile-library-new", "New files", "◷"),
+        (
+            "mobile-library-images",
+            "Images",
+            "◧",
+            "Photos and pictures",
+        ),
+        ("mobile-library-audio", "Audio", "♪", "Music and audio"),
+        ("mobile-library-videos", "Videos", "▶", "Films and video"),
+        (
+            "mobile-library-documents",
+            "Documents",
+            "▤",
+            "Documents and files",
+        ),
+        ("mobile-library-new", "New files", "◷", "Recently changed"),
     ]
     .into_iter()
-    .map(|(key, label, glyph)| synthesised_row(key, label, glyph, "Not available yet"))
+    .map(|(key, label, glyph, detail)| synthesised_row(key, label, glyph, detail))
     .collect()
 }
 
@@ -849,6 +1504,24 @@ pub(crate) fn refresh(
     {
         return Ok(());
     }
+    // Library drill-in: the trail top is a collection sentinel, not
+    // a root to list — spawn its worker query instead (single-flight
+    // in `maybe_spawn_library_request`), never a directory listing.
+    let library_collection = {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        if nav.active == MobileTab::Library {
+            nav.slot()
+                .trail
+                .last()
+                .and_then(|entry| library_collection_for_trail(entry))
+        } else {
+            None
+        }
+    };
+    if let Some(collection) = library_collection {
+        maybe_spawn_library_request(collection, controller, &ui.as_weak(), nav);
+        return Ok(());
+    }
     let root = app.snapshot_state().root;
     let needs = {
         let guard = lock_listing_cache();
@@ -880,6 +1553,50 @@ fn apply_cached_mobile(
         let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
         (nav.active, nav.at_landing(), nav.slot().selected)
     };
+    // Library drill-in (slice 3 UI half): the active trail top is a
+    // collection sentinel, rendered from `LIBRARY_CACHE` below and
+    // never from the listing cache. A non-sentinel Library trail top
+    // (defensive; activation owns the trail) falls back to the
+    // landing instead of listing a sentinel as a path.
+    let library_collection = if tab == MobileTab::Library && !landing {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        nav.slot()
+            .trail
+            .last()
+            .and_then(|entry| library_collection_for_trail(entry))
+    } else {
+        None
+    };
+    let landing =
+        landing || (tab == MobileTab::Library && !landing && library_collection.is_none());
+    if let Some(collection) = library_collection {
+        let view = {
+            let guard = lock_library_cache();
+            library_view_for(&guard, collection)
+        };
+        let marks = app.marks().clone();
+        let rows = rows_for_library_items(&view.items, &marks, app.search());
+        app.clamp_selected(rows.len());
+        let snap = app.snapshot_state();
+        apply_mobile_snapshot(ui, &snap)?;
+        ui.set_mobile_tab(tab.index());
+        ui.set_entries_visible(false);
+        ui.set_library_mode(true);
+        ui.set_library_loading(view.loading);
+        ui.set_library_error(view.error.is_some());
+        ui.set_entries(ModelRc::new(VecModel::from(Vec::<RootRow>::new())));
+        let count = rows.len();
+        ui.set_rows(ModelRc::new(VecModel::from(rows)));
+        ui.set_tabs(ModelRc::new(VecModel::from(
+            app.tabs()
+                .iter()
+                .map(|tab| SharedString::from(tab.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_breadcrumb_text(SharedString::from(library_label(collection)));
+        ui.set_item_count(SharedString::from(format!("{count} items")));
+        return Ok(());
+    }
     let (hit, entries, has_error) = {
         let guard = lock_listing_cache();
         let hit = guard.root.as_deref() == Some(root.as_str());
@@ -911,6 +1628,9 @@ fn apply_cached_mobile(
 
     ui.set_mobile_tab(tab.index());
     ui.set_entries_visible(landing);
+    ui.set_library_mode(false);
+    ui.set_library_loading(false);
+    ui.set_library_error(false);
     if landing {
         // Entry-list landing: catalogue rows for the active tab,
         // search-filtered, with the tab's preserved selection. The
@@ -1082,6 +1802,15 @@ fn dispatch(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, 
         open_entry(app, nav, catalogue, key);
         return;
     }
+    // Library item tap (slice 3 UI half): the Slint ListView delegate
+    // fires this after `request-select` in Library mode; the index
+    // is a display index into the search-filtered view of the cached
+    // page (the listing convention — see `open_library_item_from_cache`).
+    if let Some(index) = command.strip_prefix("mobile-library-item:") {
+        let index = index.parse::<usize>().unwrap_or(usize::MAX);
+        open_library_item_from_cache(app, nav, index);
+        return;
+    }
 
     // ADR-0017 D5 (Android): ext actions ride the same `request-action`
     // channel as desktop and land on the shared `GuiApp` mirror. No
@@ -1154,6 +1883,26 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
         let slot = nav.slot();
         (slot.trail.last().cloned(), slot.selected)
     };
+    if target == MobileTab::Library {
+        // A Library drill-in restores its collection view, never a
+        // `set_root` of the sentinel: selection comes back through
+        // the shared machine and the status from the cache view
+        // (loading/error/loaded), like a listing restore.
+        match top.and_then(|entry| library_collection_for_trail(&entry)) {
+            Some(collection) => {
+                if selected > 0 {
+                    app.handle_action(GuiAction::Select(selected));
+                }
+                let view = {
+                    let guard = lock_library_cache();
+                    library_view_for(&guard, collection)
+                };
+                app.set_status(library_status(collection, &view));
+            }
+            None => app.set_status(target.label()),
+        }
+        return;
+    }
     match top {
         Some(path) => {
             let _ = app.set_root(&path);
@@ -1182,6 +1931,30 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
 /// function consumes it. The header Back button already exercises
 /// the same path end to end.
 fn tab_back(app: &mut GuiApp, nav: &mut MobileNav) {
+    if nav.active == MobileTab::Library && !nav.slot().trail.is_empty() {
+        // Library drill-in back: pop the collection sentinel (back
+        // to the Library landing, or to the previous collection in
+        // the trail). No `set_root`: the shared machine's root was
+        // never the sentinel, and the landing's own back (below)
+        // switches to Local as before.
+        nav.slot_mut().trail.pop();
+        match nav
+            .slot()
+            .trail
+            .last()
+            .and_then(|entry| library_collection_for_trail(entry))
+        {
+            Some(collection) => {
+                let view = {
+                    let guard = lock_library_cache();
+                    library_view_for(&guard, collection)
+                };
+                app.set_status(library_status(collection, &view));
+            }
+            None => app.set_status(nav.active.label()),
+        }
+        return;
+    }
     if !nav.slot().trail.is_empty() {
         nav.slot_mut().trail.pop();
         match nav.slot().trail.last().cloned() {
@@ -1288,9 +2061,10 @@ fn request_grant_for(entry: &RootEntry, catalogue: &MobileCatalogue) -> bool {
 /// FR-NAV-01) through the core router — never a display label joined
 /// onto the current root. Grant-needed rows explain themselves in
 /// the status line and stay on the landing (01 FR-NAV-06). This
-/// slice's catalogue-only rows (System, Apps, Recycle Bin, Library
-/// categories, Network) are honest placeholders: status text, no
-/// faked listing (01 FR-GEN-03).
+/// slice's catalogue-only rows (System, Apps, Recycle Bin, Network)
+/// are honest placeholders: status text, no faked listing (01
+/// FR-GEN-03). Library category rows instead drill into their
+/// collection (see the `mobile-library` arm below).
 fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, key: &str) {
     // Synthesised rows first: they have no catalogue entry to route.
     match key {
@@ -1313,7 +2087,20 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
             return;
         }
         _ if key.starts_with("mobile-library") => {
-            app.set_status("Library is not available yet");
+            // Library collections are not catalogue roots: the row
+            // key names the collection, activation drills into the
+            // Library tab slot and marks the collection stale for
+            // the worker query `refresh` spawns after dispatch
+            // (or records the permission-denied state when the
+            // facade already knows permission is missing).
+            match library_collection_for_key(key) {
+                Some(collection) => {
+                    let permission = media_permission_for(collection);
+                    let mut guard = lock_library_cache();
+                    activate_library_collection(app, nav, collection, permission, &mut guard);
+                }
+                None => app.set_status("Library is not available yet"),
+            }
             return;
         }
         _ => {}
@@ -1360,6 +2147,9 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
             _ => app.set_status(format!("{label}: not available")),
         },
         RootRoute::MediaStoreQuery => {
+            // Reserved for Library collections, which are not
+            // catalogue roots (`route_for_entry` never returns it —
+            // see the synthesised-row arm above); defensive only.
             app.set_status("Library is not available yet");
         }
     }
@@ -1868,7 +2658,7 @@ mod tests {
     }
 
     #[test]
-    fn library_and_network_rows_are_honest_placeholders() {
+    fn library_rows_carry_collection_sublines_network_stays_placeholder() {
         let catalogue = fixture_catalogue();
         let library = entry_rows(MobileTab::Library, &catalogue, 0, "");
         let labels: Vec<&str> = library.iter().map(|row| row.label.as_str()).collect();
@@ -1876,11 +2666,20 @@ mod tests {
             labels,
             vec!["Images", "Audio", "Videos", "Documents", "New files"]
         );
-        assert!(
-            library
-                .iter()
-                .all(|row| row.detail_text.as_str() == "Not available yet"),
-            "no faked media listing this slice"
+        let details: Vec<&str> = library
+            .iter()
+            .map(|row| row.detail_text.as_str())
+            .collect();
+        assert_eq!(
+            details,
+            vec![
+                "Photos and pictures",
+                "Music and audio",
+                "Films and video",
+                "Documents and files",
+                "Recently changed",
+            ],
+            "03 §6 sublines; no fabricated counts (unknown is not zero)"
         );
 
         let network = entry_rows(MobileTab::Network, &catalogue, 0, "");
@@ -1976,10 +2775,6 @@ mod tests {
             ("mobile-open:mobile-apps", "Apps is not available yet"),
             ("mobile-open:trash", "Recycle Bin is not available yet"),
             ("mobile-open:network", "Network is not available yet"),
-            (
-                "mobile-open:mobile-library-images",
-                "Library is not available yet",
-            ),
         ] {
             dispatch(&mut app, &mut nav, &cat, command);
             assert_eq!(
@@ -2103,5 +2898,422 @@ mod tests {
             "got '{}'",
             app.snapshot_state().status
         );
+    }
+
+    fn library_item(
+        name: &str,
+        path: &str,
+        size: Option<u64>,
+        modified: Option<i64>,
+        collection: LibraryCollection,
+    ) -> LibraryItem {
+        LibraryItem {
+            path: String::from(path),
+            name: String::from(name),
+            size,
+            modified,
+            collection,
+        }
+    }
+
+    /// Fake backend for the provider seam, mirroring how the listing
+    /// tests fake their backends: the query path is exercised here
+    /// with no JNI/MediaStore involvement.
+    struct FakeLibraryProvider(Result<LibraryPage, VfsError>);
+
+    impl LibraryProvider for FakeLibraryProvider {
+        fn query(
+            &self,
+            _collection: LibraryCollection,
+            _limit: usize,
+            _cancel: &AtomicBool,
+        ) -> Result<LibraryPage, VfsError> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn library_collection_keys_slugs_labels_and_trail_roundtrip() {
+        use LibraryCollection::*;
+        for (key, collection, slug, label) in [
+            ("mobile-library-images", Images, "images", "Images"),
+            ("mobile-library-audio", Audio, "audio", "Audio"),
+            ("mobile-library-videos", Videos, "videos", "Videos"),
+            (
+                "mobile-library-documents",
+                Documents,
+                "documents",
+                "Documents",
+            ),
+            ("mobile-library-new", Recent, "recent", "New files"),
+        ] {
+            assert_eq!(library_collection_for_key(key), Some(collection), "{key}");
+            assert_eq!(library_key_for_collection(collection), key, "{key}");
+            assert_eq!(library_collection_slug(collection), slug, "{key}");
+            assert_eq!(library_label(collection), label, "{key}");
+            assert_eq!(
+                library_collection_for_trail(&library_trail_entry(collection)),
+                Some(collection),
+                "{key} trail sentinel must roundtrip"
+            );
+        }
+        assert_eq!(library_collection_for_key("mobile-library-item:0"), None);
+        assert_eq!(library_collection_for_trail("/storage/emulated/0"), None);
+    }
+
+    #[test]
+    fn library_activation_decision_table_is_pure() {
+        use LibraryCollection::*;
+        for collection in [Images, Audio, Videos, Documents, Recent] {
+            assert_eq!(
+                library_activation_for(collection, Some(true)),
+                LibraryActivation::Query(collection),
+                "{collection:?} granted"
+            );
+            assert_eq!(
+                library_activation_for(collection, Some(false)),
+                LibraryActivation::NeedsPermission(collection),
+                "{collection:?} denied"
+            );
+            assert_eq!(
+                library_activation_for(collection, None),
+                LibraryActivation::Query(collection),
+                "{collection:?} unknown queries; a denied page still applies"
+            );
+        }
+    }
+
+    #[test]
+    fn library_row_activation_drills_into_the_tab_slot() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+
+        let root_before = app.snapshot_state().root;
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-images");
+        assert_eq!(nav.active, MobileTab::Library);
+        assert!(!nav.at_landing(), "activation leaves the landing");
+        assert_eq!(nav.library.trail, vec![String::from("library:images")]);
+        assert_eq!(app.snapshot_state().status, "Loading Images");
+        assert_eq!(
+            app.snapshot_state().root,
+            root_before,
+            "activation must never set_root a collection sentinel"
+        );
+
+        // The same row key fired outside the Library tab (unreachable
+        // in the UI) explains itself instead of pushing a sentinel
+        // onto the Local trail.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-audio");
+        assert_eq!(
+            app.snapshot_state().status,
+            "Audio is in the Library tab"
+        );
+        assert!(nav.at_landing());
+        assert!(nav.local.trail.is_empty());
+    }
+
+    #[test]
+    fn library_needs_permission_records_an_error_state_not_empty() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+
+        let mut cache = LibraryCache::new();
+        activate_library_collection(
+            &mut app,
+            &mut nav,
+            LibraryCollection::Images,
+            Some(false),
+            &mut cache,
+        );
+        assert_eq!(nav.library.trail, vec![String::from("library:images")]);
+        assert_eq!(cache.collection, Some(LibraryCollection::Images));
+        assert_eq!(cache.error, Some(LibraryQueryError::PermissionDenied));
+        assert!(cache.items.is_empty());
+        assert!(!library_needs_query(&cache, LibraryCollection::Images));
+        assert_eq!(
+            app.snapshot_state().status,
+            "Images needs media permission"
+        );
+
+        let view = library_view_for(&cache, LibraryCollection::Images);
+        assert_eq!(
+            library_status(LibraryCollection::Images, &view),
+            "Images needs media permission",
+            "the denied state must not read as an empty folder"
+        );
+        let empty = LibraryView {
+            loading: false,
+            error: None,
+            items: Vec::new(),
+            truncated: false,
+        };
+        assert_eq!(
+            library_status(LibraryCollection::Images, &empty),
+            "Images is empty"
+        );
+
+        // Once the async permission result reports the grant, the
+        // denied page retries; while that retry is in flight the
+        // view is loading, not still-denied.
+        assert!(library_retry_after_grant(
+            &cache,
+            LibraryCollection::Images,
+            Some(true)
+        ));
+        assert!(!library_retry_after_grant(
+            &cache,
+            LibraryCollection::Images,
+            Some(false)
+        ));
+        assert!(!library_retry_after_grant(
+            &cache,
+            LibraryCollection::Images,
+            None
+        ));
+        cache.in_flight = Some((9, LibraryCollection::Images));
+        let retrying = library_view_for(&cache, LibraryCollection::Images);
+        assert!(retrying.loading);
+        assert_eq!(retrying.error, None);
+        assert_eq!(
+            library_status(LibraryCollection::Images, &retrying),
+            "Loading Images"
+        );
+        cache.in_flight = None;
+
+        // Granted/unknown permission marks the collection stale for
+        // the worker query refresh spawns; recording the page covers
+        // it again until the next activation.
+        let mut cache = LibraryCache::new();
+        activate_library_collection(
+            &mut app,
+            &mut nav,
+            LibraryCollection::Audio,
+            Some(true),
+            &mut cache,
+        );
+        assert!(library_needs_query(&cache, LibraryCollection::Audio));
+        cache.record_page(
+            LibraryCollection::Audio,
+            LibraryPage {
+                items: vec![library_item(
+                    "song.mp3",
+                    "/storage/emulated/0/Music/song.mp3",
+                    Some(10),
+                    Some(1_700_000_000),
+                    LibraryCollection::Audio,
+                )],
+                truncated: false,
+                skipped_errors: 0,
+            },
+        );
+        assert!(!library_needs_query(&cache, LibraryCollection::Audio));
+    }
+
+    #[test]
+    fn library_fake_provider_page_denied_and_failed_paths() {
+        use LibraryCollection::*;
+        let page = LibraryPage {
+            items: vec![
+                library_item(
+                    "cat.jpg",
+                    "/storage/emulated/0/DCIM/cat.jpg",
+                    Some(2048),
+                    Some(1_700_000_000),
+                    Images,
+                ),
+                library_item(
+                    "dog.jpg",
+                    "content://media/external/images/media/42",
+                    None,
+                    None,
+                    Images,
+                ),
+            ],
+            truncated: true,
+            skipped_errors: 0,
+        };
+        let provider = FakeLibraryProvider(Ok(page.clone()));
+        let result = query_with_provider(&provider, Images).expect("fake page");
+        assert_eq!(result, page);
+
+        let rows = rows_for_library_items(&result.items, &BTreeSet::new(), "");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name.as_str(), "cat.jpg");
+        assert_eq!(
+            rows[0].kind.as_str(),
+            "/storage/emulated/0/DCIM/cat.jpg",
+            "the path subline rides the middle column for library rows"
+        );
+        assert_eq!(rows[0].size.as_str(), "2.0 KB");
+        assert!(
+            rows[0].modified.contains("2023-11-14"),
+            "dates render when present: '{}'",
+            rows[0].modified
+        );
+        assert_eq!(rows[1].size.as_str(), "—", "unknown size is not zero");
+        assert_eq!(rows[1].modified.as_str(), "—");
+
+        let by_path = rows_for_library_items(&result.items, &BTreeSet::new(), "dcim");
+        assert_eq!(by_path.len(), 1, "search filters by path as well as name");
+        assert_eq!(by_path[0].name.as_str(), "cat.jpg");
+
+        let mut cache = LibraryCache::new();
+        cache.record_page(Images, page);
+        let view = library_view_for(&cache, Images);
+        assert_eq!(
+            library_status(Images, &view),
+            "Showing first 2 items",
+            "a truncated page must say it is partial"
+        );
+
+        // PermissionDenied from the provider: the inner text (which
+        // may carry a URI) never reaches the status.
+        let denied = FakeLibraryProvider(Err(VfsError::PermissionDenied(String::from(
+            "content://secret/1",
+        ))));
+        let error = query_with_provider(&denied, Images)
+            .expect_err("denied query must surface as an error, not an empty page");
+        assert_eq!(error, LibraryQueryError::PermissionDenied);
+        let status = library_error_status(Images, &error);
+        assert_eq!(status, "Images needs media permission");
+        assert!(!status.contains("content://"), "{status}");
+
+        let failed = FakeLibraryProvider(Err(VfsError::Io(String::from("disk gone"))));
+        let error = query_with_provider(&failed, Audio).expect_err("failed query");
+        assert_eq!(
+            library_error_status(Audio, &error),
+            "Cannot load Audio: I/O error: disk gone",
+            "other errors name the collection"
+        );
+    }
+
+    #[test]
+    fn library_item_tap_opens_filesystem_paths_and_refuses_content_uris() {
+        use LibraryCollection::*;
+        let items = vec![
+            library_item(
+                "cat.jpg",
+                "/storage/emulated/0/DCIM/cat.jpg",
+                Some(2048),
+                Some(1_700_000_000),
+                Images,
+            ),
+            library_item(
+                "dog.jpg",
+                "content://media/external/images/media/42",
+                None,
+                None,
+                Images,
+            ),
+            library_item("mystery.jpg", "", None, None, Images),
+        ];
+        assert_eq!(
+            library_item_open_decision(&items[0]),
+            LibraryItemOpen::Filesystem(String::from(
+                "/storage/emulated/0/DCIM/cat.jpg"
+            ))
+        );
+
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        nav.active = MobileTab::Library;
+        nav.library.trail.push(String::from("library:images"));
+        let root_before = app.snapshot_state().root;
+
+        open_library_item_at(&mut app, &mut nav, &items, Some(Images), 1);
+        assert_eq!(
+            app.snapshot_state().root, root_before,
+            "a content URI must not fake navigation into a listing"
+        );
+        assert_eq!(
+            app.snapshot_state().status,
+            "dog.jpg (content://media/external/images/media/42) cannot be opened yet"
+        );
+
+        open_library_item_at(&mut app, &mut nav, &items, Some(Images), 2);
+        assert_eq!(app.snapshot_state().status, "mystery.jpg: not available");
+
+        open_library_item_at(&mut app, &mut nav, &items, Some(Images), 9);
+        assert_eq!(app.snapshot_state().status, "That item is not available");
+
+        open_library_item_at(&mut app, &mut nav, &items, Some(Images), 0);
+        assert_eq!(
+            app.snapshot_state().root,
+            "/storage/emulated/0/DCIM/cat.jpg",
+            "filesystem paths go through the existing open path"
+        );
+
+        // Display indices address the search-filtered view.
+        let visible = library_visible_items(&items, "dcim");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "cat.jpg");
+    }
+
+    #[test]
+    fn library_back_chain_and_sync_guard_keep_the_sentinel_trail() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-images");
+
+        // Root churn behind the drill-in (anchor, item opens) must
+        // never push filesystem paths onto the Library trail.
+        nav.sync_external("/storage/emulated/0/DCIM/cat.jpg");
+        assert_eq!(nav.library.trail, vec![String::from("library:images")]);
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(nav.at_landing(), "back from a collection lands");
+        assert_eq!(nav.active, MobileTab::Library);
+        assert_eq!(app.snapshot_state().status, "Library");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert_eq!(nav.active, MobileTab::Local, "landing back goes to Local");
+    }
+
+    #[test]
+    fn library_tab_preservation_keeps_landing_and_drill_selection() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+
+        // Landing selection rides the existing TabSlot mechanism:
+        // saved on switch-away, marked again by entry_rows.
+        app.handle_action(GuiAction::Select(2));
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        assert_eq!(nav.library.selected, 2, "landing selection preserved");
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        let rows = entry_rows(MobileTab::Library, &cat, nav.library.selected, "");
+        assert!(rows[2].selected, "the preserved row is marked again");
+        assert!(!rows[0].selected);
+
+        // Drill-in selection and trail survive a round-trip too.
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-library-videos");
+        app.handle_action(GuiAction::Select(3));
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        assert_eq!(nav.library.trail, vec![String::from("library:videos")]);
+        assert_eq!(app.selected(), 3, "drill selection restored, not reset");
+        assert!(!nav.at_landing());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn host_library_query_stub_returns_an_empty_page() {
+        // No JNI exists on host targets: the provider's host stub
+        // answers an honest empty page (never a fabricated listing,
+        // never a permission claim). The denied path itself is
+        // covered above through the fake provider.
+        let page = run_library_query(LibraryCollection::Images)
+            .expect("the host stub must produce a page, not an error");
+        assert!(page.items.is_empty());
+        assert!(!page.truncated);
     }
 }

@@ -344,3 +344,9 @@ msgstr "Ziele"
 
 msgid "Places"
 msgstr "Orte"
+
+msgid "Loading…"
+msgstr "Wird geladen…"
+
+msgid "Cannot load items"
+msgstr "Elemente können nicht geladen werden"

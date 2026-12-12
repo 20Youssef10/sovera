@@ -2172,6 +2172,15 @@ export component MobileWindow inherits Window {
     in property <int> mobile-tab: 0;
     in property <bool> entries-visible: true;
     in property <[RootRow]> entries: [];
+    // Library drill-in (Explorer slice 3 UI half): while a MediaStore
+    // collection is open the host mirrors its items into `rows` and
+    // sets `library-mode`, so row taps route to the item-open command
+    // and the loading/error states below replace the empty-folder
+    // texts (an error never renders as an empty folder) while the
+    // SAF picker affordance stays hidden for media collections.
+    in property <bool> library-mode: false;
+    in property <bool> library-loading: false;
+    in property <bool> library-error: false;
     property <bool> phone: root.width < 600px;
 
     // Mirrors of AppWindow's four callbacks: the Rust host maps these straight
@@ -2445,14 +2454,48 @@ export component MobileWindow inherits Window {
                 for entry[i] in root.rows : MobileFileRow {
                     item: entry;
                     selected: i == root.selected;
-                    tapped => { root.request-select(i); }
+                    // Library mode: a tap also opens the item (the
+                    // host decides filesystem path vs content URI);
+                    // selection still applies first, as in a listing.
+                    tapped => {
+                        root.request-select(i);
+                        if (root.library-mode) { root.request-action("mobile-library-item:" + i); }
+                    }
                     long-pressed => { root.request-action("toggle-mark:" + i); }
                 }
             }
 
             // Empty model: centred line instead of a featureless void.
             // Plain Text (no accessible-label) over the scroll area.
-            if root.rows.length == 0 : Text {
+            // Library drill-in states come first: loading and error
+            // must never read as this empty-folder line.
+            if root.rows.length == 0 && root.library-loading : Text {
+                x: 16px;
+                y: parent.height / 2 - 12px;
+                width: parent.width - 32px;
+                height: 24px;
+                text: @tr("Loading…");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.rows.length == 0 && root.library-error && !root.library-loading : Text {
+                x: 16px;
+                y: parent.height / 2 - 12px;
+                width: parent.width - 32px;
+                height: 24px;
+                text: @tr("Cannot load items");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.rows.length == 0 && !root.library-loading && !root.library-error : Text {
                 x: 16px;
                 y: parent.height / 2 - 12px;
                 width: parent.width - 32px;
@@ -2469,8 +2512,9 @@ export component MobileWindow inherits Window {
             // empty state stays text-only): explicit SAF picker entry
             // point, following the Commands pill pattern (Rectangle +
             // accessible button + TouchArea). 44px tall, centred under
-            // the empty-state line.
-            if root.rows.length == 0 : Rectangle {
+            // the empty-state line. Never in Library mode: a media
+            // collection's remedy is its permission, not a tree pick.
+            if root.rows.length == 0 && !root.library-mode : Rectangle {
                 x: parent.width / 2 - 100px;
                 y: parent.height / 2 + 20px;
                 width: 200px;

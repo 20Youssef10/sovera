@@ -344,3 +344,9 @@ msgstr "⟦Déstínátíóns••••••⟧"
 
 msgid "Places"
 msgstr "⟦Plácés•••⟧"
+
+msgid "Loading…"
+msgstr "⟦Lóádíng…•••⟧"
+
+msgid "Cannot load items"
+msgstr "⟦Cánnót lóád ítéms••••••⟧"

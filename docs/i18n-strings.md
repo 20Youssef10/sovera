@@ -202,6 +202,36 @@ label values are unchanged.
     Rust-face externalisation (ADR-0018 D1C); Library/Network
     placeholder sentences are replaced by real surfaces in their
     slices (MediaStore provider, network catalogue completion).
+- **2026-12-12 — break-glass: Explorer mobile Library slice (slice 3 UI
+  half) — 2 new msgids (catalogues 112 → 114), Rust-face counts
+  unchanged.**
+  - File(s): `gui/app/ui/app.slint` (MobileWindow Library drill-in:
+    loading/error empty states, tap routing, picker suppression),
+    `gui/android/src/mobile.rs` (Library activation/worker/cache —
+    outside the counted `gui/app/src` tree, so check (c) is
+    unaffected), `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Loading…`, `Cannot load items` — en
+    msgid == msgstr; de/fr/es/zh-CN authored for both. The Slint
+    tree now carries 103 distinct `@tr` msgids against 114 catalogue
+    entries. Library row sublines and status sentences ("Loading
+    Images", "Images needs media permission", "Showing first {}
+    items", …) ride the existing host-literal status/row projection
+    in `gui/android/src/mobile.rs`, counted separately per 03 §8.4 —
+    that tree is not counted by the freeze script. The ListView
+    empty-folder line reuses `This folder is empty` (msgid 73).
+  - Justification: Explorer slice 3 (01 FR-LIB, 03 §4.4/§4.5 phone
+    Library states) replaces the Library placeholder rows with real
+    MediaStore-backed collection drill-ins; their loading and error
+    states are new user-visible strings that must be `@tr` msgids in
+    all catalogues, and an error must never render as the existing
+    empty-folder line. Counted with `check_string_freeze.py`:
+    checks (a)/(b) PASS at 103/114, (c) unchanged (term 1212, tui
+    283, gui 508).
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); opening `content://`
+    items via Intent and an in-list permission action are later
+    slices (tapping a row re-requests permission today).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -328,6 +358,8 @@ label values are unchanged.
 | 110 | `Network tab` | accessible-label, mobile Network destination button | 2133, 2243 |
 | 111 | `Destinations` | accessible-label, mobile tab bar + tablet rail containers | 2109, 2218 |
 | 112 | `Places` | accessible-label, mobile landing entry list | 2380 |
+| 113 | `Loading…` | mobile Library drill-in loading state text (added 2026-12-12 break-glass, Explorer mobile Library slice) | 2477 |
+| 114 | `Cannot load items` | mobile Library drill-in error state text (status line carries the collection-named detail) | 2490 |
 
 ## Excluded (not msgids, with reasons)
 

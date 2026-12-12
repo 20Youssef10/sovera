@@ -344,3 +344,9 @@ msgstr "Destinations"
 
 msgid "Places"
 msgstr "Emplacements"
+
+msgid "Loading…"
+msgstr "Chargement…"
+
+msgid "Cannot load items"
+msgstr "Impossible de charger les éléments"

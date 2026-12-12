@@ -344,3 +344,9 @@ msgstr "目的地"
 
 msgid "Places"
 msgstr "位置"
+
+msgid "Loading…"
+msgstr "正在加载…"
+
+msgid "Cannot load items"
+msgstr "无法加载项目"
