@@ -332,15 +332,20 @@ pub fn backend_caps_for_roots(envelopes: &BTreeMap<String, SafCaps>) -> SafCaps 
 /// itself stays keyed by the exact root string.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn root_storage_key_for_uri(uri: &str) -> Option<String> {
-    if uri.contains(":Android/data")
-        || uri.contains(":Android%2Fdata")
-        || uri.contains(":Android%2fdata")
-    {
+    // The volume separator in a raw tree URI is usually the encoded
+    // colon (`%3A`), not a literal `:` — both must be recognised, with
+    // the slash raw or encoded (`%2F`), before the generic primary
+    // alias below is allowed to claim the root.
+    let has_segment = |name: &str| {
+        [":", "%3A", "%3a"].iter().any(|separator| {
+            uri.contains(&format!("{separator}Android/{name}"))
+                || uri.contains(&format!("{separator}Android%2F{name}"))
+                || uri.contains(&format!("{separator}Android%2f{name}"))
+        })
+    };
+    if has_segment("data") {
         Some(RootId::AndroidData.as_storage_key())
-    } else if uri.contains(":Android/obb")
-        || uri.contains(":Android%2Fobb")
-        || uri.contains(":Android%2fobb")
-    {
+    } else if has_segment("obb") {
         Some(RootId::AndroidObb.as_storage_key())
     } else if is_tree_uri(uri) && uri.contains("primary") {
         Some(RootId::AndroidPrimary.as_storage_key())
