@@ -350,3 +350,27 @@ msgstr "Cargando…"
 
 msgid "Cannot load items"
 msgstr "No se pueden cargar los elementos"
+
+msgid "There is no recycle bin on this backend, so this item will be permanently deleted."
+msgstr "No hay papelera en este backend, así que este elemento se eliminará permanentemente."
+
+msgid "Add network location"
+msgstr "Añadir ubicación de red"
+
+msgid "URI"
+msgstr "URI"
+
+msgid "Label"
+msgstr "Etiqueta"
+
+msgid "Leave empty to use a name from the URI."
+msgstr "Déjela vacía para usar un nombre de la URI."
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Remove {}?"
+msgstr "¿Quitar {}?"
+
+msgid "Only the saved location is removed. Nothing is deleted."
+msgstr "Solo se quita la ubicación guardada. No se borra nada."

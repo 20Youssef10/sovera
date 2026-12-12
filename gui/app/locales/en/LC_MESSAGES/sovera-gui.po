@@ -350,3 +350,27 @@ msgstr "Loading…"
 
 msgid "Cannot load items"
 msgstr "Cannot load items"
+
+msgid "There is no recycle bin on this backend, so this item will be permanently deleted."
+msgstr "There is no recycle bin on this backend, so this item will be permanently deleted."
+
+msgid "Add network location"
+msgstr "Add network location"
+
+msgid "URI"
+msgstr "URI"
+
+msgid "Label"
+msgstr "Label"
+
+msgid "Leave empty to use a name from the URI."
+msgstr "Leave empty to use a name from the URI."
+
+msgid "Save"
+msgstr "Save"
+
+msgid "Remove {}?"
+msgstr "Remove {}?"
+
+msgid "Only the saved location is removed. Nothing is deleted."
+msgstr "Only the saved location is removed. Nothing is deleted."

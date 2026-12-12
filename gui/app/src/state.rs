@@ -10,8 +10,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use sovera_core::roots::{RootAvailability, RootEntry, RootId};
-use sovera_vfs::{TrashCaps, TrashEntry};
+use sovera_core::roots::{NetworkLocation, RootAvailability, RootEntry, RootId, RootRoute};
+use sovera_core::{BehaviourConfig, Op, OperationPlan, OpsEngine};
+use sovera_vfs::{RemoveMode, TrashCaps, TrashEntry, VfsError, VfsPath};
 
 use crate::{GuiAction, GuiError, GuiSnapshot};
 
@@ -96,6 +97,82 @@ fn root_label(id: &RootId) -> String {
         RootId::AndroidData => String::from("Android/data"),
         RootId::AndroidObb => String::from("Android/obb"),
     }
+}
+
+/// Suggested display label for a saved network location whose label
+/// field was left empty: the last path segment of the URI, or the host
+/// segment when the URI has no path (`smb://server/share` → `share`,
+/// `smb://server` → `server`). Pure string work; the caller has already
+/// validated the URI, and an empty result keeps the core fallback
+/// (the URI itself) in `network_location_entries`.
+pub(crate) fn suggested_network_label(uri: &str) -> String {
+    let trimmed = uri.trim();
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let after_scheme = after_scheme.trim_end_matches('/');
+    if after_scheme.is_empty() {
+        return trimmed.to_owned();
+    }
+    match after_scheme.rsplit('/').next() {
+        Some(segment) if !segment.is_empty() => segment.to_owned(),
+        _ => after_scheme.to_owned(),
+    }
+}
+
+/// Validates a user-typed network URI before it may reach the store:
+/// the store layer accepts any label/URI verbatim, so the face refuses
+/// garbage here instead of storing it. The URI must contain `://`
+/// with a non-empty scheme (a letter followed by letters, digits,
+/// `+`, `-` or `.` — the same rule core applies when it maps a stored
+/// URI onto a catalogue entry) and a non-empty remainder. Returns the
+/// trimmed URI on success, or the status sentence to show on failure.
+fn validate_network_uri(uri: &str) -> Result<String, String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Cannot add network location: enter a URI"));
+    }
+    let Some((scheme, remainder)) = trimmed.split_once("://") else {
+        return Err(String::from(
+            "Cannot add network location: URI must contain \"://\"",
+        ));
+    };
+    let mut scheme_chars = scheme.chars();
+    let scheme_is_valid = matches!(scheme_chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_is_valid {
+        return Err(String::from(
+            "Cannot add network location: URI scheme is invalid",
+        ));
+    }
+    if remainder.is_empty() {
+        return Err(String::from(
+            "Cannot add network location: URI ends after \"://\"",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Display name for a delete batch: the last path segment of the
+/// first target, with a count suffix naming the rest of the batch.
+fn remove_display_name(paths: &[String]) -> String {
+    let Some(first) = paths.first() else {
+        return String::new();
+    };
+    let segment = first
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(first.as_str());
+    if paths.len() > 1 {
+        format!("{segment} and {} more", paths.len() - 1)
+    } else {
+        segment.to_owned()
+    }
+}
+
+/// Parses delete targets through the core VFS facade (the same pure
+/// validation every navigation path goes through).
+fn parse_paths(paths: &[String]) -> Result<Vec<VfsPath>, VfsError> {
+    paths.iter().map(|path| VfsPath::parse(path)).collect()
 }
 
 /// The centre-column views cycled by `NextView`.
@@ -197,6 +274,59 @@ pub enum TrashConfirm {
     Empty,
 }
 
+/// A removal from a directory listing queued by the delete flow for
+/// the face wiring to execute through the core ops engine. `mode` is
+/// the *resolved* mode: the state machine plans delete requests
+/// through `OpsEngine::plan_remove_with_policy`, so the worker
+/// executes exactly the mode the policy produced (trash where a
+/// listable bin exists, permanent only where the user confirmed it
+/// or opted out of the trash altogether).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveCommand {
+    Remove {
+        paths: Vec<String>,
+        mode: RemoveMode,
+    },
+}
+
+/// A delete-from-listing awaiting permanent-deletion confirmation.
+///
+/// Armed only when the recycle policy refuses a trash deletion: the
+/// backend has no listable bin, the user is on the trash-by-default
+/// path, and no permanent deletion was confirmed yet. Nothing is
+/// queued while this is armed; confirming re-plans the removal with
+/// `permanent_confirmed = true` (see `GuiApp::confirm_trash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveConfirm {
+    Permanent {
+        paths: Vec<String>,
+        name: String,
+        caps: TrashCaps,
+    },
+}
+
+/// A saved-network-location mutation queued by [`GuiApp::handle_action`]
+/// for the face wiring to apply to the store, then re-list into the
+/// catalogue mirror. Add carries the already-validated, trimmed URI
+/// and the effective label (an empty label field became the suggested
+/// label in the state machine; when even that is empty the core entry
+/// mapping falls back to the URI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkCommand {
+    Add { uri: String, label: String },
+    Remove { uri: String },
+}
+
+/// A saved network location removal awaiting confirmation. Removal is
+/// deliberately two-step like the recycle-bin discard: the first
+/// action only arms this, and nothing reaches the store until the
+/// confirmation is taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkRemoveConfirm {
+    pub uri: String,
+    pub label: String,
+}
+
 /// All mutable state behind the native shell.
 #[derive(Debug)]
 pub struct GuiApp {
@@ -257,6 +387,27 @@ pub struct GuiApp {
     pub(crate) trash_confirm: Option<TrashConfirm>,
     /// Recycle-bin mutations queued for the face wiring to run off-thread.
     pub(crate) trash_commands: Vec<TrashCommand>,
+    /// Behaviour toggles seeded by the face wiring from the on-disk
+    /// config. `trash_by_default` and `confirm_permanent_delete`
+    /// drive delete policy; the core defaults stand until seeded.
+    pub(crate) behaviour: BehaviourConfig,
+    /// Directory-listing removals queued for the face wiring to run
+    /// off-thread through the ops engine.
+    pub(crate) remove_commands: Vec<RemoveCommand>,
+    /// A delete-from-listing awaiting permanent-deletion confirmation.
+    pub(crate) remove_confirm: Option<RemoveConfirm>,
+    /// Whether the desktop "Add network location" dialog is showing.
+    /// Purely a desktop-face concern: Android never opens it, and the
+    /// state machine holds no draft text (the dialog passes its field
+    /// values with the save action itself).
+    pub(crate) network_add_open: bool,
+    /// A saved network location removal awaiting confirmation, if any.
+    pub(crate) network_remove_confirm: Option<NetworkRemoveConfirm>,
+    /// Saved-network-location mutations queued for the face wiring to
+    /// apply to the store (like `ext_commands`, on the UI thread: the
+    /// store is a local SQLite file and the operations are single
+    /// statements, so no worker is needed).
+    pub(crate) network_commands: Vec<NetworkCommand>,
 }
 
 impl GuiApp {
@@ -299,6 +450,12 @@ impl GuiApp {
             trash_error: None,
             trash_confirm: None,
             trash_commands: Vec::new(),
+            behaviour: BehaviourConfig::default(),
+            remove_commands: Vec::new(),
+            remove_confirm: None,
+            network_add_open: false,
+            network_remove_confirm: None,
+            network_commands: Vec::new(),
         })
     }
 
@@ -315,7 +472,7 @@ impl GuiApp {
         // or the Recycle Bin view.
         self.home_open = false;
         self.trash_open = false;
-        self.trash_confirm = None;
+        self.clear_confirms();
         self.set_current_root(target, "Root");
         Ok(())
     }
@@ -375,6 +532,21 @@ impl GuiApp {
         self.extensions = extensions;
     }
 
+    /// Replaces the behaviour toggles with the face wiring's loaded
+    /// configuration. The desktop face seeds this from
+    /// `sovera_core::config::load_or_default` before the first frame
+    /// (the same mirror pattern as extensions and roots); headless
+    /// tests seed it directly. Until seeded, the conservative core
+    /// defaults apply (trash by default, confirm permanent deletion).
+    pub fn set_behaviour(&mut self, behaviour: BehaviourConfig) {
+        self.behaviour = behaviour;
+    }
+
+    /// The behaviour toggles currently driving delete policy.
+    pub fn behaviour(&self) -> &BehaviourConfig {
+        &self.behaviour
+    }
+
     /// Replaces the storage-roots mirror with the core catalogue.
     ///
     /// The desktop face feeds this from `sovera_core::roots::discover_roots`
@@ -383,6 +555,29 @@ impl GuiApp {
     /// this catalogue, never through display-label joins.
     pub fn set_roots(&mut self, roots: Vec<RootEntry>) {
         self.roots = roots;
+    }
+
+    /// Merges the store's saved network locations into the catalogue
+    /// mirror with core's [`merge_network_locations`]: the Network
+    /// singleton stays the landing entry, the locations follow it as
+    /// its children, and Trash follows them. The supplied list is
+    /// authoritative — a location removed from the store disappears
+    /// on the next merge, exactly like the volumes merge.
+    pub fn set_network_locations(&mut self, locations: Vec<NetworkLocation>) {
+        self.roots = sovera_core::roots::merge_network_locations(
+            std::mem::take(&mut self.roots),
+            &locations,
+        );
+    }
+
+    /// Whether the desktop "Add network location" dialog is showing.
+    pub fn network_add_open(&self) -> bool {
+        self.network_add_open
+    }
+
+    /// The saved-location removal awaiting confirmation, if any.
+    pub fn network_remove_confirm(&self) -> Option<&NetworkRemoveConfirm> {
+        self.network_remove_confirm.as_ref()
     }
 
     /// Whether the Home landing (rather than a directory listing) is the
@@ -433,6 +628,17 @@ impl GuiApp {
         self.trash_confirm.as_ref()
     }
 
+    /// Saved network locations in catalogue order (Network singleton
+    /// first is a separate localised sidebar button, so this lists
+    /// only the locations themselves). The sidebar renders them under
+    /// its NETWORK heading, after that singleton.
+    pub(crate) fn sidebar_network_entries(&self) -> Vec<&RootEntry> {
+        self.roots
+            .iter()
+            .filter(|entry| matches!(entry.id, RootId::NetworkLocation { .. }))
+            .collect()
+    }
+
     /// Catalogue entries flagged as bookmarks that are neither primary
     /// folders nor volumes (those have their own sidebar sections), in
     /// catalogue order. The sidebar renders them under Quick Access after
@@ -478,7 +684,7 @@ impl GuiApp {
             }
         }
         for entry in &self.roots {
-            if matches!(entry.id, RootId::Network) {
+            if matches!(entry.id, RootId::Network | RootId::NetworkLocation { .. }) {
                 entries.push((HomeSection::Network, entry));
             }
         }
@@ -563,6 +769,97 @@ impl GuiApp {
         std::mem::take(&mut self.trash_commands)
     }
 
+    /// Drains the pending saved-network-location commands queued by
+    /// [`GuiApp::handle_action`], oldest first.
+    ///
+    /// The desktop face wiring applies each command to the store and
+    /// then applies the outcome plus a fresh
+    /// [`Store::list_network_locations`](sovera_core::Store::list_network_locations)
+    /// through [`GuiApp::apply_network_result`], so the catalogue the
+    /// user sees is always store truth, never an optimistic guess.
+    pub fn take_network_commands(&mut self) -> Vec<NetworkCommand> {
+        std::mem::take(&mut self.network_commands)
+    }
+
+    /// Applies one store-executed network command plus the fresh
+    /// location list taken after it. Success merges the list into the
+    /// catalogue and names the affected location; failure surfaces
+    /// the backend error and leaves the catalogue untouched.
+    pub fn apply_network_result(
+        &mut self,
+        command: &NetworkCommand,
+        result: Result<(), String>,
+        locations: Vec<NetworkLocation>,
+    ) {
+        // The display name is captured before any merge: a successful
+        // removal drops the catalogue entry that carried the label.
+        let display = match command {
+            NetworkCommand::Add { uri, label } => {
+                let shown = label.trim();
+                if shown.is_empty() {
+                    uri.clone()
+                } else {
+                    shown.to_owned()
+                }
+            }
+            NetworkCommand::Remove { uri } => self
+                .roots
+                .iter()
+                .find(|entry| {
+                    matches!(&entry.id, RootId::NetworkLocation { uri: saved } if saved == uri)
+                })
+                .map(|entry| entry.label.clone())
+                .unwrap_or_else(|| uri.clone()),
+        };
+        match (command, result) {
+            (_, Err(error)) => {
+                self.status = match command {
+                    NetworkCommand::Add { .. } => {
+                        format!("Cannot save network location: {error}")
+                    }
+                    NetworkCommand::Remove { .. } => {
+                        format!("Cannot remove network location: {error}")
+                    }
+                };
+            }
+            (NetworkCommand::Add { .. }, Ok(())) => {
+                self.set_network_locations(locations);
+                self.network_add_open = false;
+                self.status = format!("Saved network location: {display}");
+            }
+            (NetworkCommand::Remove { .. }, Ok(())) => {
+                self.set_network_locations(locations);
+                self.network_remove_confirm = None;
+                self.status = format!("Removed network location: {display}");
+            }
+        }
+    }
+
+    /// Drains the pending directory-listing removals queued by the
+    /// delete flow, oldest first.
+    ///
+    /// The face wiring executes each removal through the core ops
+    /// engine on a worker thread, then applies the outcome through
+    /// [`GuiApp::apply_remove_result`].
+    pub fn take_remove_commands(&mut self) -> Vec<RemoveCommand> {
+        std::mem::take(&mut self.remove_commands)
+    }
+
+    /// The delete-from-listing awaiting permanent-deletion confirmation.
+    pub fn remove_confirm(&self) -> Option<&RemoveConfirm> {
+        self.remove_confirm.as_ref()
+    }
+
+    /// Disarms all confirmation dialogs (recycle-bin actions,
+    /// delete-from-listing, and saved-location removal): leaving the
+    /// view or location that armed one must never leave a live
+    /// confirmation behind.
+    pub(crate) fn clear_confirms(&mut self) {
+        self.trash_confirm = None;
+        self.remove_confirm = None;
+        self.network_remove_confirm = None;
+    }
+
     /// Replaces the recycle-bin mirror with a fresh worker-thread listing
     /// and reports the resulting state in the status line: unsupported
     /// (`caps.list == false`) and empty are distinct sentences, neither
@@ -631,6 +928,26 @@ impl GuiApp {
         };
     }
 
+    /// Applies one worker-executed directory-listing removal. Success
+    /// names the affected entry and says plainly whether it was
+    /// recycled or permanently deleted; a trash removal whose undo
+    /// inverse the engine recorded (core records `RestoreTrash` only
+    /// where restore is supported and a bin entry was verified)
+    /// names the Ctrl+Z restore affordance. Failure surfaces the
+    /// entry name and the execution error.
+    pub fn apply_remove_result(&mut self, command: &RemoveCommand, result: Result<bool, String>) {
+        let RemoveCommand::Remove { paths, mode } = command;
+        let name = remove_display_name(paths);
+        self.status = match (mode, result) {
+            (RemoveMode::Trash, Ok(true)) => {
+                format!("Moved {name} to Recycle Bin — Ctrl+Z to restore")
+            }
+            (RemoveMode::Trash, Ok(false)) => format!("Moved {name} to Recycle Bin"),
+            (RemoveMode::Permanent, Ok(_)) => format!("Permanently deleted {name}"),
+            (_, Err(error)) => format!("Cannot delete {name}: {error}"),
+        };
+    }
+
     /// Shared mirror replacement for listings and post-operation refreshes.
     fn apply_trash_listing(&mut self, entries: Vec<TrashEntryView>, caps: TrashCaps) {
         self.trash_entries = entries;
@@ -663,7 +980,7 @@ impl GuiApp {
                     self.forward.clear();
                     self.home_open = true;
                     self.trash_open = false;
-                    self.trash_confirm = None;
+                    self.clear_confirms();
                     self.selected = 0;
                     self.marks.clear();
                     self.status = String::from("Home");
@@ -675,9 +992,19 @@ impl GuiApp {
             GuiAction::EmptyTrash => self.request_empty_trash(),
             GuiAction::ConfirmTrash => self.confirm_trash(),
             GuiAction::CancelTrash => {
-                self.trash_confirm = None;
+                self.clear_confirms();
                 self.status = String::from("Trash action cancelled");
             }
+            GuiAction::OpenNetworkAdd => self.open_network_add(),
+            GuiAction::SaveNetworkLocation { uri, label } => {
+                self.save_network_location(&uri, &label)
+            }
+            GuiAction::CancelNetworkAdd => self.cancel_network_add(),
+            GuiAction::RequestRemoveNetworkLocation(uri) => {
+                self.request_remove_network_location(&uri)
+            }
+            GuiAction::ConfirmRemoveNetworkLocation => self.confirm_remove_network_location(),
+            GuiAction::CancelRemoveNetworkLocation => self.cancel_remove_network_location(),
             GuiAction::Up => {
                 if self.home_open || self.trash_open {
                     // Home has no parent directory; say so instead of
@@ -707,7 +1034,7 @@ impl GuiApp {
                     } else {
                         self.home_open = false;
                         self.trash_open = false;
-                        self.trash_confirm = None;
+                        self.clear_confirms();
                         self.set_current_root(previous, "Back");
                     }
                 } else {
@@ -724,7 +1051,7 @@ impl GuiApp {
                     } else {
                         self.home_open = false;
                         self.trash_open = false;
-                        self.trash_confirm = None;
+                        self.clear_confirms();
                         self.set_current_root(next, "Forward");
                     }
                 } else {
@@ -861,7 +1188,7 @@ impl GuiApp {
     fn show_home(&mut self, verb: &str) {
         self.home_open = true;
         self.trash_open = false;
-        self.trash_confirm = None;
+        self.clear_confirms();
         self.selected = 0;
         self.marks.clear();
         self.status = format!("{verb}: Home");
@@ -890,7 +1217,7 @@ impl GuiApp {
     fn show_trash(&mut self, verb: &str) {
         self.trash_open = true;
         self.home_open = false;
-        self.trash_confirm = None;
+        self.clear_confirms();
         self.trash_loading = true;
         self.trash_stale = true;
         self.selected = 0;
@@ -938,6 +1265,7 @@ impl GuiApp {
         let (id, name) = (entry.id.clone(), entry.name.clone());
         self.selected = index;
         self.status = format!("Permanently delete {name}?");
+        self.remove_confirm = None;
         self.trash_confirm = Some(TrashConfirm::Discard { id, name });
     }
 
@@ -957,12 +1285,130 @@ impl GuiApp {
             return;
         }
         self.status = String::from("Empty the Recycle Bin?");
+        self.remove_confirm = None;
         self.trash_confirm = Some(TrashConfirm::Empty);
+    }
+
+    /// Requests deletion of `paths` from the directory listing,
+    /// resolving the effective remove mode through the core recycle
+    /// policy (`OpsEngine::plan_remove_with_policy`) against the
+    /// owning backend's trash capabilities and the seeded behaviour
+    /// toggles.
+    ///
+    /// The face wiring resolves `paths` (selected listing rows joined
+    /// onto the current root) and `caps` (the mount-table backend for
+    /// the first target) off the state machine, exactly as it resolves
+    /// open targets; this method owns only the policy outcome:
+    ///
+    /// - resolved `Trash` (a listable bin exists): one
+    ///   `RemoveCommand` is queued immediately — the trash-by-default
+    ///   fast path, with no confirmation;
+    /// - resolved `Permanent` (the user opted out of the trash via
+    ///   `trash_by_default = false`, or turned
+    ///   `confirm_permanent_delete` off, which is folded into
+    ///   `permanent_confirmed` below): one `RemoveCommand` is queued;
+    /// - refused with `PermissionDenied` (no bin, trash-by-default
+    ///   on, unconfirmed): nothing is queued and the
+    ///   permanent-deletion confirmation is armed instead; confirming
+    ///   re-plans with `permanent_confirmed = true`.
+    pub fn request_remove(&mut self, paths: Vec<String>, caps: TrashCaps) {
+        if self.trash_open || self.home_open || paths.is_empty() {
+            self.status = String::from("No file selected to delete");
+            return;
+        }
+        let name = remove_display_name(&paths);
+        let entries = match parse_paths(&paths) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.status = format!("Cannot delete {name}: {error}");
+                return;
+            }
+        };
+        // Fold the confirm preference in up front: a user who turned
+        // "confirm permanent delete" off has already answered yes to
+        // the degraded-permanent case, so the policy need not refuse.
+        let permanent_confirmed = !self.behaviour.confirm_permanent_delete;
+        // A delete request supersedes any armed bin confirmation: the
+        // bin view is not showing, so its dialog must not linger.
+        self.clear_confirms();
+        match OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            caps,
+            &self.behaviour,
+            permanent_confirmed,
+        ) {
+            Ok(plan) => self.queue_resolved_remove(&paths, &name, &plan),
+            Err(VfsError::PermissionDenied(_)) => {
+                self.status = format!("Permanently delete {name}?");
+                self.remove_confirm = Some(RemoveConfirm::Permanent { paths, name, caps });
+            }
+            Err(error) => {
+                self.status = format!("Cannot delete {name}: {error}");
+            }
+        }
+    }
+
+    /// Queues the removal a successful policy plan resolved to and
+    /// reports it in the status line. The plan's first removal action
+    /// carries the effective mode (the policy resolves one mode for
+    /// the whole batch); a plan without one queues nothing.
+    fn queue_resolved_remove(&mut self, paths: &[String], name: &str, plan: &OperationPlan) {
+        let mode = plan.actions.iter().find_map(|action| match action {
+            Op::Remove { mode, .. } => Some(*mode),
+            _ => None,
+        });
+        let Some(mode) = mode else {
+            self.status = String::from("No file selected to delete");
+            return;
+        };
+        self.remove_commands.push(RemoveCommand::Remove {
+            paths: paths.to_vec(),
+            mode,
+        });
+        self.status = match mode {
+            RemoveMode::Trash => format!("Moving {name} to Recycle Bin…"),
+            RemoveMode::Permanent => format!("Permanently deleting {name}…"),
+        };
+    }
+
+    /// Executes the confirmed permanent-deletion path: re-plans the
+    /// armed targets with `permanent_confirmed = true`, which the
+    /// policy resolves to `Permanent` on a bin-less backend, and
+    /// queues exactly that plan. An unexpected re-plan refusal queues
+    /// nothing and surfaces in the status line.
+    fn confirm_remove_permanent(&mut self, paths: Vec<String>, name: String, caps: TrashCaps) {
+        let entries = match parse_paths(&paths) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.status = format!("Cannot delete {name}: {error}");
+                return;
+            }
+        };
+        match OpsEngine::plan_remove_with_policy(
+            &entries,
+            RemoveMode::Trash,
+            caps,
+            &self.behaviour,
+            true,
+        ) {
+            Ok(plan) => self.queue_resolved_remove(&paths, &name, &plan),
+            Err(error) => {
+                self.status = format!("Cannot delete {name}: {error}");
+            }
+        }
     }
 
     /// Confirms the armed destructive action: queues exactly one command
     /// for the face wiring to run on a worker thread.
     fn confirm_trash(&mut self) {
+        // A pending delete-from-listing confirmation re-plans through
+        // the same policy with the confirmation folded in; only the
+        // re-plan's resolved mode is ever queued.
+        if let Some(RemoveConfirm::Permanent { paths, name, caps }) = self.remove_confirm.take() {
+            self.confirm_remove_permanent(paths, name, caps);
+            return;
+        }
         match self.trash_confirm.take() {
             Some(TrashConfirm::Discard { id, name }) => {
                 self.trash_commands.push(TrashCommand::Discard(id));
@@ -978,6 +1424,94 @@ impl GuiApp {
         }
     }
 
+    /// Opens the "Add network location" dialog (and disarms any
+    /// pending removal confirmation, so the two dialogs never stack).
+    fn open_network_add(&mut self) {
+        self.network_add_open = true;
+        self.network_remove_confirm = None;
+        self.status = String::from("Add network location");
+    }
+
+    /// Closes the "Add network location" dialog without queueing
+    /// anything; the typed text is discarded with the dialog.
+    fn cancel_network_add(&mut self) {
+        self.network_add_open = false;
+        self.status = String::from("Add network location cancelled");
+    }
+
+    /// Validates and queues one new saved network location. An
+    /// invalid URI is reported in the status line and queues nothing
+    /// (the dialog stays open so the text can be corrected); a valid
+    /// one is trimmed, an empty label field takes the suggested label
+    /// from the URI, and exactly one command is queued for the face
+    /// wiring to persist.
+    fn save_network_location(&mut self, uri: &str, label: &str) {
+        let uri = match validate_network_uri(uri) {
+            Ok(uri) => uri,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let label = label.trim();
+        let label = if label.is_empty() {
+            suggested_network_label(&uri)
+        } else {
+            label.to_owned()
+        };
+        let display = if label.is_empty() {
+            uri.clone()
+        } else {
+            label.clone()
+        };
+        self.network_commands
+            .push(NetworkCommand::Add { uri, label });
+        self.network_add_open = false;
+        self.status = format!("Adding network location: {display}");
+    }
+
+    /// Arms the removal confirmation for the saved location with
+    /// `uri`. Nothing reaches the store until
+    /// [`GuiApp::confirm_remove_network_location`]; an unknown URI
+    /// explains itself instead of arming a confirmation for a row
+    /// that does not exist.
+    fn request_remove_network_location(&mut self, uri: &str) {
+        let Some(entry) = self.roots.iter().find(
+            |entry| matches!(&entry.id, RootId::NetworkLocation { uri: saved } if saved == uri),
+        ) else {
+            self.status = format!("{uri}: not found");
+            return;
+        };
+        let label = entry.label.clone();
+        self.network_add_open = false;
+        self.status = format!("Remove {label}?");
+        self.network_remove_confirm = Some(NetworkRemoveConfirm {
+            uri: uri.to_owned(),
+            label,
+        });
+    }
+
+    /// Confirms the armed removal: queues exactly one command for
+    /// the face wiring to apply to the store.
+    fn confirm_remove_network_location(&mut self) {
+        match self.network_remove_confirm.take() {
+            Some(confirm) => {
+                self.status = format!("Removing network location: {}", confirm.label);
+                self.network_commands
+                    .push(NetworkCommand::Remove { uri: confirm.uri });
+            }
+            None => {
+                self.status = String::from("Nothing to confirm");
+            }
+        }
+    }
+
+    /// Cancels the armed removal; the location stays saved.
+    fn cancel_remove_network_location(&mut self) {
+        self.network_remove_confirm = None;
+        self.status = String::from("Remove network location cancelled");
+    }
+
     fn navigate_to(&mut self, target: String, verb: &str) {
         // From Home or the Recycle Bin, opening the startup root itself
         // is still a real navigation (a volume may root at "/"), so the
@@ -991,7 +1525,7 @@ impl GuiApp {
         self.forward.clear();
         self.home_open = false;
         self.trash_open = false;
-        self.trash_confirm = None;
+        self.clear_confirms();
         self.set_current_root(target, verb);
     }
 
@@ -1002,9 +1536,10 @@ impl GuiApp {
     /// root. Every other state explains itself in the status line and
     /// leaves the current location (Home or directory) unchanged:
     /// grant-needed and revoked name the missing access, missing and
-    /// unmounted say so plainly, the virtual Trash root opens the
-    /// Recycle Bin view (a backend listing, not a directory), and the
-    /// virtual Network root reports its placeholder destination.
+    /// unmounted say so plainly, an unsupported-protocol location
+    /// quotes core's own denied reason, the virtual Trash root opens
+    /// the Recycle Bin view (a backend listing, not a directory), and
+    /// the virtual Network root reports its placeholder destination.
     fn open_root(&mut self, id: &RootId) {
         let Some(entry) = self.roots.iter().find(|entry| &entry.id == id) else {
             self.status = format!("{}: not found", root_label(id));
@@ -1024,6 +1559,20 @@ impl GuiApp {
         );
         let is_trash = matches!(entry.id, RootId::Trash);
         let is_network = matches!(entry.id, RootId::Network);
+        let unsupported = matches!(entry.availability, RootAvailability::UnsupportedProtocol);
+        if unsupported {
+            // Core owns the exact wording ("unsupported protocol"):
+            // its routing verdict for this availability is a denial
+            // carrying that reason, and the face quotes it verbatim
+            // rather than inventing its own sentence. No protocol
+            // client is contacted and the user stays put.
+            let reason = match sovera_core::roots::route_for_entry(entry) {
+                RootRoute::Denied(reason) => reason,
+                _ => String::from("unsupported protocol"),
+            };
+            self.status = format!("{label}: {reason}");
+            return;
+        }
         if needs_grant {
             self.status = format!("{label} needs access granted");
             return;
@@ -1079,7 +1628,7 @@ impl GuiApp {
     fn set_current_root(&mut self, target: String, verb: &str) {
         // A directory root is neither the Home landing nor the bin.
         self.trash_open = false;
-        self.trash_confirm = None;
+        self.clear_confirms();
         self.root = target.clone();
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             *tab = target.clone();

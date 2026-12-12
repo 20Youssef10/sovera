@@ -350,3 +350,27 @@ msgstr "⟦Lóádíng…•••⟧"
 
 msgid "Cannot load items"
 msgstr "⟦Cánnót lóád ítéms••••••⟧"
+
+msgid "There is no recycle bin on this backend, so this item will be permanently deleted."
+msgstr "⟦Théré ís nó récyclé bín ón thís báckénd, só thís ítém wíll bé pérmánéntly délétéd.••••••••••••••••••••••••••••••⟧"
+
+msgid "Add network location"
+msgstr "⟦Ádd nétwórk lócátíón•••••••••⟧"
+
+msgid "URI"
+msgstr "⟦ÚRÍ•••⟧"
+
+msgid "Label"
+msgstr "⟦Lábél•••⟧"
+
+msgid "Leave empty to use a name from the URI."
+msgstr "⟦Léávé émpty tó úsé á námé fróm thé ÚRÍ.•••••••••••••••⟧"
+
+msgid "Save"
+msgstr "⟦Sávé•••⟧"
+
+msgid "Remove {}?"
+msgstr "⟦Rémóvé {}?••••••⟧"
+
+msgid "Only the saved location is removed. Nothing is deleted."
+msgstr "⟦Ónly thé sávéd lócátíón ís rémóvéd. Nóthíng ís délétéd.•••••••••••••••••••••⟧"

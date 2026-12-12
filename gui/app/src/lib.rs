@@ -27,7 +27,10 @@ use thiserror::Error;
 
 pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};
 pub use preview::theme_tokens;
-pub use state::{ExtCommand, ExtView, GuiApp, TrashCommand, TrashConfirm, TrashEntryView};
+pub use state::{
+    ExtCommand, ExtView, GuiApp, NetworkCommand, NetworkRemoveConfirm, RemoveCommand,
+    RemoveConfirm, TrashCommand, TrashConfirm, TrashEntryView,
+};
 
 slint::include_modules!();
 
@@ -142,6 +145,17 @@ impl GuiApp {
             // the bin, so it takes the canonical dialog node as well.
             snapshot.dialog_open = true;
             snapshot.dialog_label = String::from("Recycle Bin");
+        } else if let Some(state::RemoveConfirm::Permanent { name, .. }) = &self.remove_confirm {
+            // A delete-from-listing that would degrade to permanent
+            // deletion is modal too, and its label must say so.
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = format!("Permanently delete {name}?");
+        } else if self.network_add_open {
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Add network location");
+        } else if self.network_remove_confirm.is_some() {
+            snapshot.dialog_open = true;
+            snapshot.dialog_label = String::from("Remove network location");
         }
         snapshot
     }
@@ -173,6 +187,21 @@ pub enum GuiAction {
     ConfirmTrash,
     /// Cancels the armed discard/empty action.
     CancelTrash,
+    /// Opens the desktop "Add network location" dialog.
+    OpenNetworkAdd,
+    /// Saves one network location from the dialog's URI and label
+    /// fields. Validation lives in the state machine; the store
+    /// effect is queued as a [`NetworkCommand`] for the face wiring.
+    SaveNetworkLocation { uri: String, label: String },
+    /// Closes the "Add network location" dialog, queueing nothing.
+    CancelNetworkAdd,
+    /// Arms the removal confirmation for the saved location with
+    /// this URI (two-step: nothing is removed until confirmed).
+    RequestRemoveNetworkLocation(String),
+    /// Confirms the armed saved-location removal.
+    ConfirmRemoveNetworkLocation,
+    /// Cancels the armed saved-location removal.
+    CancelRemoveNetworkLocation,
     Up,
     Back,
     Forward,
@@ -346,8 +375,14 @@ fn format_bytes(bytes: u64) -> String {
 /// `has_capacity` (and therefore the bar) is set only when both total
 /// and free bytes are known and the total is non-zero — never a
 /// fabricated percentage. `selected` is the Home keyboard highlight.
+/// Saved network locations show their URI as the subline (the label is
+/// the display name; the URI is what identifies the place, and for a
+/// `file://` location it also names the scheme that will open it).
 fn root_row(entry: &RootEntry, selected: bool) -> RootRow {
-    let path_text = entry.path.clone().unwrap_or_default();
+    let path_text = match &entry.id {
+        RootId::NetworkLocation { uri } => uri.clone(),
+        _ => entry.path.clone().unwrap_or_default(),
+    };
     let (has_capacity, used_fraction, detail_text) = match (entry.capacity_bytes, entry.free_bytes)
     {
         (Some(total), Some(free)) if total > 0 => {
@@ -502,14 +537,30 @@ pub fn run_gui() -> Result<(), GuiError> {
         eprintln!("sovera-gui: locale selection failed ({error}); continuing in English");
     }
     let mut initial = GuiApp::new()?;
+    // Delete policy (Explorer slice 2 follow-up): seed the behaviour
+    // toggles from the on-disk config before the first frame, following
+    // the roots/extensions mirror pattern. A malformed config is
+    // logged and the conservative core defaults stand.
+    match sovera_core::config::load_or_default(&sovera_core::config::default_path()) {
+        Ok(config) => initial.set_behaviour(config.behaviour),
+        Err(error) => {
+            eprintln!("sovera-gui: configuration unavailable ({error}); using defaults");
+        }
+    }
     // Explorer slice 1: seed the roots catalogue once, before the first
     // frame. `discover_roots` is metadata-only enumeration (user dirs
     // plus the OS mount list); directory listings themselves still run
     // on the worker below, never on the UI thread.
-    let mut discovered = sovera_core::roots::discover_roots();
-    annotate_roots_with_bookmarks(&mut discovered);
+    let discovered = sovera_core::roots::discover_roots();
+    let discovered = seed_roots_with_store(discovered);
     initial.set_roots(discovered);
     let controller = Arc::new(Mutex::new(initial));
+    // One ops engine for the session, shared by every remove/undo
+    // worker: its undo log is what makes Ctrl+Z after a trash removal
+    // restore through core's recorded `RestoreTrash` inverse.
+    let ops_engine: SharedOpsEngine = Arc::new(Mutex::new(sovera_core::OpsEngine::with_mounts(
+        sovera_core::MountTable::with_local_backend(),
+    )));
     // Shared with every callback/hotkey: listing and preview work happens
     // on worker threads into this cache, never synchronously on the UI
     // thread (see `refresh_ui`).
@@ -536,6 +587,7 @@ pub fn run_gui() -> Result<(), GuiError> {
         manager.clone(),
         Arc::clone(&directory_cache),
         Arc::clone(&trash_state),
+        Arc::clone(&ops_engine),
     );
     register_hotkeys(
         ui.as_weak(),
@@ -543,6 +595,7 @@ pub fn run_gui() -> Result<(), GuiError> {
         manager,
         directory_cache,
         trash_state,
+        ops_engine,
     );
     ui.run()?;
     Ok(())
@@ -584,7 +637,7 @@ fn extension_manager() -> Option<ExtensionManagerHandle> {
     // module): one file holding the grants table and the audit chain.
     // `GrantStore` and the audit `Store` are separate connections to it,
     // used sequentially on the UI thread.
-    let state_db = config_dir.join("state.db");
+    let state_db = state_db_path();
     let store = match sovera_core::Store::open(&state_db) {
         Ok(store) => Arc::new(store),
         Err(error) => {
@@ -611,23 +664,51 @@ fn extension_manager() -> Option<ExtensionManagerHandle> {
     Some(Arc::new(manager))
 }
 
-/// Flags catalogue entries that stored bookmarks point at, so Quick
-/// Access can show them (FR-DSK-14). Best-effort like the extensions
-/// mirror above: a store that cannot be opened simply leaves every
-/// flag clear, and the primary folders still list without bookmarks.
-fn annotate_roots_with_bookmarks(roots: &mut [RootEntry]) {
+/// The canonical `state.db` path beside the config document (the
+/// same layout [`extension_manager`] opens for grants/audit).
+fn state_db_path() -> std::path::PathBuf {
     let config_dir = sovera_core::config::default_path()
         .parent()
         .map(|parent| parent.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from(".sovera"));
-    let state_db = config_dir.join("state.db");
-    let Ok(store) = sovera_core::Store::open(&state_db) else {
-        return;
+    config_dir.join("state.db")
+}
+
+/// Opens the canonical state store, logging (never failing) when it
+/// cannot be opened: every caller is a best-effort mirror seed or a
+/// queued-command drain, and the shell must start without the store.
+fn open_state_store() -> Option<sovera_core::Store> {
+    match sovera_core::Store::open(&state_db_path()) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            eprintln!("sovera-gui: store unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// Seeds one discovered catalogue with store user data, in order:
+/// bookmark flags first (Quick Access, FR-DSK-14), then the saved
+/// network locations merged after the Network singleton (core's
+/// Network → locations → Trash order). Best-effort like the
+/// extensions mirror above: a store that cannot be opened leaves the
+/// plain discovered catalogue standing, and a failed location list
+/// leaves it standing without locations — never a panic, never a
+/// half-merged catalogue.
+fn seed_roots_with_store(mut roots: Vec<RootEntry>) -> Vec<RootEntry> {
+    let Some(store) = open_state_store() else {
+        return roots;
     };
-    let Ok(bookmarks) = store.list_bookmarks() else {
-        return;
-    };
-    sovera_core::roots::annotate_bookmarks(roots, &bookmarks);
+    if let Ok(bookmarks) = store.list_bookmarks() {
+        sovera_core::roots::annotate_bookmarks(&mut roots, &bookmarks);
+    }
+    match store.list_network_locations() {
+        Ok(locations) => roots = sovera_core::roots::merge_network_locations(roots, &locations),
+        Err(error) => {
+            eprintln!("sovera-gui: network locations unavailable: {error}");
+        }
+    }
+    roots
 }
 
 /// Maps one manager status onto the value-free mirror view: capability
@@ -696,12 +777,56 @@ fn drain_ext_commands(app: &mut GuiApp, manager: &Option<ExtensionManagerHandle>
     refresh_extensions(app, manager);
 }
 
+/// Applies queued saved-network-location commands to the store, then
+/// merges the store's fresh list back into the catalogue mirror so
+/// the sidebar/Home sections update live. Each operation and its
+/// re-list travel together into [`GuiApp::apply_network_result`]: a
+/// failed write (or a failed re-list after a successful write)
+/// surfaces in the status line and merges nothing. With no store
+/// available every queued command fails honestly instead of being
+/// dropped silently. Called on the event-loop thread after every
+/// dispatch, like [`drain_ext_commands`].
+fn drain_network_commands(app: &mut GuiApp) {
+    let commands = app.take_network_commands();
+    if commands.is_empty() {
+        return;
+    }
+    let store = open_state_store();
+    for command in &commands {
+        let (result, locations) = match &store {
+            None => (Err(String::from("store unavailable")), Vec::new()),
+            Some(store) => {
+                let operation = match command {
+                    NetworkCommand::Add { uri, label } => {
+                        store.add_network_location(uri, label)
+                    }
+                    NetworkCommand::Remove { uri } => {
+                        store.remove_network_location(uri).map(|_| ())
+                    }
+                };
+                match operation
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| {
+                        store
+                            .list_network_locations()
+                            .map_err(|error| error.to_string())
+                    }) {
+                    Ok(locations) => (Ok(()), locations),
+                    Err(error) => (Err(error), Vec::new()),
+                }
+            }
+        };
+        app.apply_network_result(command, result, locations);
+    }
+}
+
 fn wire_callbacks(
     ui: &AppWindow,
     controller: Arc<Mutex<GuiApp>>,
     manager: Option<ExtensionManagerHandle>,
     directory_cache: SharedDirectoryCache,
     trash_state: SharedTrashState,
+    ops_engine: SharedOpsEngine,
 ) {
     let weak = ui.as_weak();
 
@@ -711,16 +836,39 @@ fn wire_callbacks(
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
+        let ops_engine = Arc::clone(&ops_engine);
         move |command| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            // Ctrl+Z applies the shared engine's undo inverse on a
+            // worker; it is not a state-machine action, so it never
+            // takes the controller lock on this thread.
+            if &*command == "undo" {
+                spawn_remove_undo(
+                    Arc::clone(&controller),
+                    ui.as_weak(),
+                    Arc::clone(&directory_cache),
+                    Arc::clone(&trash_state),
+                    Arc::clone(&ops_engine),
+                );
+                return;
+            }
             let Ok(mut app) = controller.lock() else {
                 eprintln!("sovera-gui: GUI state lock poisoned; action dropped");
                 return;
             };
             dispatch(&ui, &mut app, &command);
             drain_ext_commands(&mut app, &manager);
+            drain_remove_commands(
+                &mut app,
+                &controller,
+                &ui.as_weak(),
+                &directory_cache,
+                &trash_state,
+                &ops_engine,
+            );
+            drain_network_commands(&mut app);
             let quitting = app.quitting;
             refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
             if quitting {
@@ -788,6 +936,31 @@ fn wire_callbacks(
         }
     });
 
+    // The "Add network location" dialog passes both field values in
+    // one callback (a URI contains ':' characters, so packing them
+    // into the `request-action(string)` channel would be ambiguous).
+    ui.on_request_save_network({
+        let weak = weak.clone();
+        let controller = Arc::clone(&controller);
+        let directory_cache = Arc::clone(&directory_cache);
+        let trash_state = Arc::clone(&trash_state);
+        move |uri, label| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut app) = controller.lock() else {
+                eprintln!("sovera-gui: GUI state lock poisoned; network save dropped");
+                return;
+            };
+            app.handle_action(GuiAction::SaveNetworkLocation {
+                uri: uri.to_string(),
+                label: label.to_string(),
+            });
+            drain_network_commands(&mut app);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+        }
+    });
+
     ui.on_request_select({
         let weak = weak.clone();
         let controller = Arc::clone(&controller);
@@ -839,7 +1012,7 @@ fn wire_callbacks(
                 .unwrap_or_else(|| app.root.clone());
             // A tab switch is a directory view: leave the bin behind.
             app.trash_open = false;
-            app.trash_confirm = None;
+            app.clear_confirms();
             app.status = format!("Tab {}", app.active_tab + 1);
             refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }
@@ -855,6 +1028,7 @@ fn register_hotkeys(
     manager: Option<ExtensionManagerHandle>,
     directory_cache: SharedDirectoryCache,
     trash_state: SharedTrashState,
+    ops_engine: SharedOpsEngine,
 ) {
     use sovera_gui_native::HotkeyAction;
 
@@ -871,6 +1045,7 @@ fn register_hotkeys(
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
+        let ops_engine = Arc::clone(&ops_engine);
         if let Err(error) = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -881,6 +1056,15 @@ fn register_hotkeys(
             };
             dispatch(&ui, &mut app, command);
             drain_ext_commands(&mut app, &manager);
+            drain_remove_commands(
+                &mut app,
+                &controller,
+                &weak,
+                &directory_cache,
+                &trash_state,
+                &ops_engine,
+            );
+            drain_network_commands(&mut app);
             refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
@@ -957,6 +1141,19 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         return;
     }
 
+    // Saved-network-location row removal rides the same channel,
+    // carrying the row's stable root key ("network:<uri>"); stripping
+    // that one prefix recovers the URI verbatim, colons and all.
+    if let Some(key) = command.strip_prefix("network-remove:") {
+        match key.strip_prefix("network:") {
+            Some(uri) => {
+                app.handle_action(GuiAction::RequestRemoveNetworkLocation(uri.to_owned()))
+            }
+            None => eprintln!("sovera-gui: malformed network remove command '{command}'"),
+        }
+        return;
+    }
+
     match command {
         "palette" => {
             app.palette_open = !app.palette_open;
@@ -970,8 +1167,10 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             app.palette_open = false;
             app.help_open = false;
             app.extensions_open = false;
-            // Esc also disarms a pending trash confirmation.
-            app.trash_confirm = None;
+            // Esc also disarms every pending confirmation and closes
+            // the "Add network location" dialog.
+            app.clear_confirms();
+            app.network_add_open = false;
             app.status = String::from("Ready");
         }
         "next-pane" => {
@@ -984,7 +1183,7 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
                 app.root = tab;
             }
             app.trash_open = false;
-            app.trash_confirm = None;
+            app.clear_confirms();
             app.status = format!("Pane {}", app.active_tab + 1);
         }
         "down" => {
@@ -1045,6 +1244,30 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         "trash-cancel" => app.handle_action(GuiAction::CancelTrash),
         "trash-restore-selected" => app.handle_action(GuiAction::RestoreTrash(app.selected)),
         "trash-discard-selected" => app.handle_action(GuiAction::DiscardTrash(app.selected)),
+        "network-add-open" => app.handle_action(GuiAction::OpenNetworkAdd),
+        "network-add-cancel" => app.handle_action(GuiAction::CancelNetworkAdd),
+        "network-remove-confirm" => app.handle_action(GuiAction::ConfirmRemoveNetworkLocation),
+        "network-remove-cancel" => app.handle_action(GuiAction::CancelRemoveNetworkLocation),
+        "delete-selected" => {
+            // Delete key in the directory view: resolve the highlighted
+            // row (the same model read `open` uses) and hand the state
+            // machine the target plus its backend's trash capabilities;
+            // the recycle-policy outcome lives there.
+            if app.trash_open() || app.home_open {
+                app.set_status("No file selected to delete");
+            } else if let Some(row) = ui.get_rows().row_data(app.selected) {
+                let name = row.name.to_string();
+                if name.is_empty() || name.starts_with('↑') {
+                    app.set_status("No file selected to delete");
+                } else {
+                    let target = resolve_open_target(&app.root, &name);
+                    let caps = remove_caps_for(&target);
+                    app.request_remove(vec![target], caps);
+                }
+            } else {
+                app.set_status("No file selected to delete");
+            }
+        }
         "Open file…" => match sovera_gui_native::NativeBridge::open_file() {
             // Actually open the picked file's parent listing selection:
             // merely writing the path into the status line opened nothing
@@ -1279,6 +1502,213 @@ fn spawn_trash_op(
     });
 }
 
+/// Trash capabilities of the backend that owns `target`, resolved
+/// through the mount-table seam (a pure scheme lookup, no I/O, so it
+/// is safe on the dispatch path). An unresolvable target fails closed
+/// to `unsupported`: the recycle policy then asks before any
+/// permanent deletion instead of assuming a bin exists.
+fn remove_caps_for(target: &str) -> sovera_vfs::TrashCaps {
+    let mounts = sovera_core::MountTable::with_local_backend();
+    sovera_core::VfsPath::parse(target)
+        .ok()
+        .and_then(|path| mounts.backend_for(&path).ok())
+        .map_or_else(sovera_vfs::TrashCaps::unsupported, |backend| {
+            backend.trash_caps()
+        })
+}
+
+/// The session ops engine shared by the remove and undo workers.
+type SharedOpsEngine = Arc<Mutex<sovera_core::OpsEngine>>;
+
+/// Drains queued directory-listing removals and spawns one execution
+/// worker per command, oldest first (the drain pattern the extension
+/// commands use). Called on the event-loop thread after every
+/// dispatch; performs no I/O itself.
+fn drain_remove_commands(
+    app: &mut GuiApp,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+    engine: &SharedOpsEngine,
+) {
+    for command in app.take_remove_commands() {
+        spawn_remove_op(controller, weak, cache, trash_state, engine, command);
+    }
+}
+
+/// Spawns the worker for one queued removal: the command's already
+/// policy-resolved mode is executed through the shared ops engine
+/// against the mount-table backend, then the outcome (including
+/// whether an undo inverse was recorded) is applied on the UI thread
+/// and the directory cache invalidated so the listing re-reads.
+fn spawn_remove_op(
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+    engine: &SharedOpsEngine,
+    command: RemoveCommand,
+) {
+    let worker_engine = Arc::clone(engine);
+    let handler_controller = Arc::clone(controller);
+    let handler_cache = Arc::clone(cache);
+    let handler_trash_state = Arc::clone(trash_state);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = execute_remove(&worker_engine, &command);
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_remove_op_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_cache,
+                &handler_trash_state,
+                command,
+                result,
+            );
+        }) {
+            eprintln!("sovera-gui: remove wake-up failed: {error}");
+        }
+    });
+}
+
+/// Executes one queued removal on the worker thread and reports
+/// whether the shared engine recorded a new undo inverse (for a
+/// trash removal, core's verified `RestoreTrash`). The depth is
+/// compared before and after execution, so a stale inverse from an
+/// earlier operation never masquerades as this removal's restore.
+fn execute_remove(engine: &SharedOpsEngine, command: &RemoveCommand) -> Result<bool, String> {
+    let RemoveCommand::Remove { paths, mode } = command;
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        entries.push(sovera_core::VfsPath::parse(path).map_err(|error| error.to_string())?);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut guard = engine
+        .lock()
+        .map_err(|_| String::from("ops engine lock poisoned"))?;
+    let before = guard.undo_len();
+    let plan = sovera_core::OpsEngine::plan_remove(&entries, *mode);
+    let journal = runtime
+        .block_on(guard.execute(plan))
+        .map_err(|error| error.to_string())?;
+    let undo_available = guard.undo_len() > before;
+    drop(guard);
+    if let Some((_, message)) = journal.failed.first() {
+        return Err(message.clone());
+    }
+    Ok(undo_available)
+}
+
+/// UI-thread completion for one removal worker: applies the outcome
+/// to the state machine, invalidates the directory cache (the removed
+/// row must leave the listing), repaints, and drives follow-up work.
+fn apply_remove_op_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+    command: RemoveCommand,
+    result: Result<bool, String>,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; remove result dropped");
+        return;
+    };
+    app.apply_remove_result(&command, result);
+    invalidate_directory_cache(cache);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+}
+
+/// Drops the cached listing so the next refresh re-reads the
+/// directory from the backend (used after a removal or an undo
+/// changed what is on disk).
+fn invalidate_directory_cache(cache: &SharedDirectoryCache) {
+    let mut guard = lock_cache(cache);
+    guard.root = None;
+    guard.preview_key = None;
+    guard.preview_kind.clear();
+    guard.preview_detail.clear();
+    guard.error = None;
+}
+
+/// Ctrl+Z: applies the shared engine's most recent undo inverse on a
+/// worker (for a trash removal that is core's recorded
+/// `RestoreTrash`), then reports the outcome in the status line.
+fn spawn_remove_undo(
+    controller: Arc<Mutex<GuiApp>>,
+    weak: slint::Weak<AppWindow>,
+    cache: SharedDirectoryCache,
+    trash_state: SharedTrashState,
+    engine: SharedOpsEngine,
+) {
+    std::thread::spawn(move || {
+        let result = execute_undo(&engine);
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_undo_result(&weak, &controller, &cache, &trash_state, result);
+        }) {
+            eprintln!("sovera-gui: undo wake-up failed: {error}");
+        }
+    });
+}
+
+/// Runs one engine undo on the worker thread, reporting the restored
+/// entry's path when the applied inverse was a trash restore.
+fn execute_undo(engine: &SharedOpsEngine) -> Result<Option<String>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut guard = engine
+        .lock()
+        .map_err(|_| String::from("ops engine lock poisoned"))?;
+    let applied = runtime
+        .block_on(guard.undo())
+        .map_err(|error| error.to_string())?;
+    Ok(applied.map(|op| match op {
+        sovera_core::Op::RestoreTrash { path } => path.as_str().to_owned(),
+        other => format!("{other:?}"),
+    }))
+}
+
+/// UI-thread completion for one undo worker: reports the outcome in
+/// the status line, invalidates the listing, and repaints.
+fn apply_undo_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+    result: Result<Option<String>, String>,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; undo result dropped");
+        return;
+    };
+    app.set_status(match result {
+        Ok(Some(path)) => {
+            let name = path
+                .rsplit('/')
+                .next()
+                .filter(|segment| !segment.is_empty())
+                .unwrap_or(path.as_str());
+            format!("Restored {name}")
+        }
+        Ok(None) => String::from("Nothing to undo"),
+        Err(error) => format!("Cannot undo: {error}"),
+    });
+    invalidate_directory_cache(cache);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+}
+
 type TrashListingResult = Result<(Vec<TrashEntryView>, sovera_vfs::TrashCaps), String>;
 
 /// UI-thread completion for one trash listing: applies the mirror (or
@@ -1451,6 +1881,27 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
             .map(|entry| root_row(entry, false))
             .collect(),
     ));
+    ui.set_sidebar_network(roots_model(
+        app.sidebar_network_entries()
+            .into_iter()
+            .map(|entry| root_row(entry, false))
+            .collect(),
+    ));
+    // "Add network location" dialog state. The field texts are owned
+    // by the Slint tree while the dialog is open (typing never round-
+    // trips through a refresh), and cleared here whenever it closes,
+    // so the next opening starts empty and a validation error keeps
+    // the typed text for correction.
+    ui.set_network_add_open(app.network_add_open());
+    if !app.network_add_open() {
+        ui.set_network_uri_text(SharedString::from(""));
+        ui.set_network_label_text(SharedString::from(""));
+    }
+    ui.set_network_remove_confirm_open(app.network_remove_confirm().is_some());
+    ui.set_network_remove_name(SharedString::from(
+        app.network_remove_confirm()
+            .map_or("", |confirm| confirm.label.as_str()),
+    ));
     if app.home_open {
         // The breadcrumb names the landing itself; typing a path there
         // still opens it through the ordinary request-open channel.
@@ -1469,19 +1920,28 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     ui.set_trash_can_discard(app.trash_caps().discard);
     ui.set_trash_can_empty(app.trash_caps().empty);
     ui.set_trash_list_error(SharedString::from(app.trash_error().unwrap_or("")));
-    match app.trash_confirm() {
-        Some(TrashConfirm::Discard { name, .. }) => {
-            ui.set_trash_confirm_kind(1);
+    match app.remove_confirm() {
+        // Kind 3 is the delete-from-listing permanent confirmation:
+        // the same dialog component, framed as a permanent deletion
+        // because no recycle bin exists on the owning backend.
+        Some(RemoveConfirm::Permanent { name, .. }) => {
+            ui.set_trash_confirm_kind(3);
             ui.set_trash_confirm_name(SharedString::from(name.as_str()));
         }
-        Some(TrashConfirm::Empty) => {
-            ui.set_trash_confirm_kind(2);
-            ui.set_trash_confirm_name(SharedString::from(""));
-        }
-        None => {
-            ui.set_trash_confirm_kind(0);
-            ui.set_trash_confirm_name(SharedString::from(""));
-        }
+        None => match app.trash_confirm() {
+            Some(TrashConfirm::Discard { name, .. }) => {
+                ui.set_trash_confirm_kind(1);
+                ui.set_trash_confirm_name(SharedString::from(name.as_str()));
+            }
+            Some(TrashConfirm::Empty) => {
+                ui.set_trash_confirm_kind(2);
+                ui.set_trash_confirm_name(SharedString::from(""));
+            }
+            None => {
+                ui.set_trash_confirm_kind(0);
+                ui.set_trash_confirm_name(SharedString::from(""));
+            }
+        },
     }
     let item_total = if app.trash_open {
         app.trash_entries().len()

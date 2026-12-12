@@ -232,6 +232,77 @@ label values are unchanged.
     Rust-face externalisation (ADR-0018 D1C); opening `content://`
     items via Intent and an in-list permission action are later
     slices (tapping a row re-requests permission today).
+- **2026-12-12 — break-glass: Explorer slice 2 follow-up (GUI delete
+  recycle-policy wiring) — 1 new msgid (catalogues 114 → 115),
+  `gui/app/src` 508 → 586 (parallel network-location slice literals in
+  the same tree included; counted on the combined tree).**
+  - File(s): `gui/app/ui/app.slint` (TrashConfirmDialog kind 3 body,
+    Delete-key and Ctrl+Z bindings), `gui/app/src/state.rs`,
+    `gui/app/src/lib.rs` (policy-resolved delete flow, status
+    sentences, ops-engine remove/undo workers, in-file references),
+    `gui/app/tests/delete.rs` (not counted: outside `src/`),
+    `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgid `There is no recycle bin on this backend, so
+    this item will be permanently deleted.` — en msgid == msgstr;
+    de/fr/es/zh-CN authored. It is the kind-3 body copy of the shared
+    confirmation dialog: the delete flow arms that dialog, framed as
+    a permanent deletion, exactly when the core recycle policy
+    refuses a trash removal on a bin-less backend. The dialog title
+    (`Permanently delete {}?`) and confirm button (`Delete
+    permanently`) reuse existing msgids. Rust-face literals added:
+    delete status sentences ("Moving … to Recycle Bin…",
+    "Permanently deleting …", "Moved … — Ctrl+Z to restore", … — the
+    existing host-literal status pattern) and dispatch protocol
+    strings, all counted alike (see counting note above).
+  - Justification: Explorer slice 2 follow-up (02 §S2 frontend
+    integration) wires GUI delete actions to core's
+    `plan_remove_with_policy`: where no recycle bin exists, a
+    trash-by-default deletion must be confirmed as permanent before
+    it executes, and that confirmation needs honest body copy naming
+    the missing bin — no inventoried msgid expresses it. Counted
+    with `check_string_freeze.py --print-counts`; appendix updated to
+    match.
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C).
+- **2026-12-12 — break-glass: Explorer network slice (desktop saved
+  network locations) — 7 new msgids (catalogues 115 → 122),
+  `gui/app/src` unchanged at 586 (this slice's literals were already
+  included in the parallel slice-2-follow-up recount above; verified
+  on the combined tree).**
+  - File(s): `gui/app/ui/app.slint` (SidebarNetworkRow/NetworkEntryRow,
+    sidebar + Home NETWORK sections, NetworkAddDialog,
+    NetworkRemoveConfirmDialog, AppWindow network state/callbacks),
+    `gui/app/src/state.rs`, `gui/app/src/lib.rs` (store seeding and
+    drain, add/remove actions and confirmation flow, dispatch verbs,
+    status sentences), `gui/app/tests/network.rs` (not counted:
+    outside `src/`),
+    `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `Add network location`, `URI`, `Label`,
+    `Leave empty to use a name from the URI.`, `Save`, `Remove {}?`,
+    `Only the saved location is removed. Nothing is deleted.` — en
+    msgid == msgstr; de/fr/es/zh-CN authored for all seven. The Slint
+    tree now carries 111 distinct `@tr` msgids against 122 catalogue
+    entries. Row remove buttons reuse the existing `Remove` /
+    `Remove {}` msgids. Rust-face literals added by this slice (the
+    validation and saved/removed status sentences, dispatch protocol
+    strings, and store-unavailable diagnostics — the existing
+    host-literal status pattern) were counted in the combined-tree
+    recount recorded by the entry above, so the frozen ceiling does
+    not move again here.
+  - Justification: the network slice (02 §4 catalogue + 01 FR-NET
+    desktop half) lands the saved-locations surface — sidebar and
+    Home NETWORK sections listing store-backed locations, an add
+    dialog with URI/label fields, and a two-step remove confirmation
+    — whose button captions, field labels, hint and confirmation copy
+    are new user-visible strings that must be `@tr` msgids in all
+    catalogues. Counted with `check_string_freeze.py`: checks (a)/(b)
+    PASS at 111/122 and (c) unchanged (term 1212, tui 283, gui 586).
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C); protocol clients for
+    non-`file` schemes remain future backend work (locations for
+    them explain themselves via core's unsupported-protocol denial).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -360,6 +431,14 @@ label values are unchanged.
 | 112 | `Places` | accessible-label, mobile landing entry list | 2380 |
 | 113 | `Loading…` | mobile Library drill-in loading state text (added 2026-12-12 break-glass, Explorer mobile Library slice) | 2477 |
 | 114 | `Cannot load items` | mobile Library drill-in error state text (status line carries the collection-named detail) | 2490 |
+| 115 | `There is no recycle bin on this backend, so this item will be permanently deleted.` | delete-confirmation body text, kind 3 (added 2026-12-12 break-glass, Explorer slice 2 follow-up) | TrashConfirmDialog |
+| 116 | `Add network location` | sidebar NETWORK add button caption, Home add button, add-dialog heading + accessible-label (added 2026-12-12 break-glass, Explorer network slice) | 430, 1052, 1468 |
+| 117 | `URI` | add-dialog URI field label | 1481 |
+| 118 | `Label` | add-dialog label field label | 1491 |
+| 119 | `Leave empty to use a name from the URI.` | add-dialog label hint text | 1501 |
+| 120 | `Save` | add-dialog save button text/label | 1542, 1544 |
+| 121 | `Remove {}?` | saved-location removal confirmation title + accessible-label | 1574, 1580 |
+| 122 | `Only the saved location is removed. Nothing is deleted.` | saved-location removal confirmation body text | 1587 |
 
 ## Excluded (not msgids, with reasons)
 
@@ -382,4 +461,4 @@ fails if a count *increases* without a break-glass entry above.
 |---|---|
 | crates/sovera-term/src | 1212 |
 | crates/sovera-tui/src | 283 |
-| gui/app/src | 508 |
+| gui/app/src | 586 |

@@ -350,3 +350,27 @@ msgstr "正在加载…"
 
 msgid "Cannot load items"
 msgstr "无法加载项目"
+
+msgid "There is no recycle bin on this backend, so this item will be permanently deleted."
+msgstr "此后端没有回收站，因此该项目将被永久删除。"
+
+msgid "Add network location"
+msgstr "添加网络位置"
+
+msgid "URI"
+msgstr "URI"
+
+msgid "Label"
+msgstr "标签"
+
+msgid "Leave empty to use a name from the URI."
+msgstr "留空以从 URI 生成名称。"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Remove {}?"
+msgstr "移除 {}？"
+
+msgid "Only the saved location is removed. Nothing is deleted."
+msgstr "仅移除已保存的位置，不会删除任何内容。"

@@ -255,6 +255,94 @@ component PaletteButton inherits Rectangle {
     }
 }
 
+// One saved network location in the sidebar NETWORK section: glyph,
+// label and URI subline, plus its own Remove button (which only arms
+// the confirmation dialog host-side). The activation touch area is
+// declared first so the button sits above it and a Remove click
+// never also opens the location (the TrashRowView pattern). In rail
+// mode the row is glyph-only like every other sidebar destination;
+// removal stays available in the full sidebar and on Home.
+component SidebarNetworkRow inherits Rectangle {
+    in property <RootRow> item;
+    in property <bool> rail: false;
+    callback activated();
+    callback remove-activated();
+
+    height: root.rail ? 48px : 46px;
+    border-radius: SoveraTheme.radius;
+    background: area.has-hover ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.item.label;
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.activated(); }
+    }
+
+    if root.rail : Text {
+        text: root.item.glyph;
+        color: SoveraTheme.accent;
+        font-size: SoveraTheme.body-size;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if !root.rail : HorizontalLayout {
+        spacing: 10px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 8px;
+        Text {
+            text: root.item.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.item.label;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                overflow: elide;
+            }
+            if root.item.path-text != "" : Text {
+                text: root.item.path-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            width: 88px;
+            height: 30px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-input;
+            background: remove-area.has-hover ? SoveraTheme.bg-selected : transparent;
+            accessible-role: AccessibleRole.button;
+            accessible-label: @tr("Remove {}", root.item.label);
+            Text {
+                text: @tr("Remove");
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: parent.width - 12px;
+                overflow: elide;
+            }
+            remove-area := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.remove-activated(); }
+            }
+        }
+    }
+}
+
 // Data-driven navigation (Explorer slice 1): primary folders are the
 // localised buttons below dispatching stable root keys, volumes and
 // non-primary bookmarks come from the host catalogue models, and every
@@ -268,8 +356,11 @@ component Sidebar inherits Rectangle {
     in property <bool> rail: false;
     in property <[RootRow]> sidebar-bookmarked: [];
     in property <[RootRow]> sidebar-partitions: [];
+    in property <[RootRow]> sidebar-network: [];
     callback open-root(string);
     callback open-home();
+    callback add-network();
+    callback remove-network(string);
 
     width: root.rail ? 72px : 212px;
     background: SoveraTheme.bg-pane;
@@ -330,6 +421,13 @@ component Sidebar inherits Rectangle {
             overflow: elide;
         }
         NavButton { rail: root.rail; caption: @tr("Network"); glyph: "◎"; clicked => { root.open-root("network"); } }
+        for entry in root.sidebar-network : SidebarNetworkRow {
+            rail: root.rail;
+            item: entry;
+            activated => { root.open-root(entry.id-key); }
+            remove-activated => { root.remove-network(entry.id-key); }
+        }
+        NavButton { rail: root.rail; caption: @tr("Add network location"); glyph: "+"; clicked => { root.add-network(); } }
 
         if !root.rail : Text {
             text: @tr("TRASH");
@@ -794,6 +892,85 @@ component RootEntryRow inherits Rectangle {
     }
 }
 
+// One saved network location on Home: glyph, label and URI subline,
+// plus its own Remove button (which only arms the confirmation
+// dialog host-side; the row touch area is declared first, exactly
+// like SidebarNetworkRow, so Remove never also opens the location).
+component NetworkEntryRow inherits Rectangle {
+    in property <RootRow> item;
+    // False only for the Network singleton landing row (stable key
+    // "network"), which is not a saved location and cannot be removed.
+    in property <bool> show-remove: true;
+    callback activated();
+    callback remove-activated();
+
+    height: max(SoveraTheme.row-height, 44px);
+    border-radius: SoveraTheme.radius;
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: @tr("Open {}", root.item.label);
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.activated(); }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 7px;
+        Text {
+            text: root.item.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.item.label;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.item.path-text != "" : Text {
+                text: root.item.path-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+        }
+        if root.show-remove : Rectangle {
+            width: 88px;
+            height: 30px;
+            border-radius: SoveraTheme.radius;
+            border-width: SoveraTheme.focus-width;
+            border-color: SoveraTheme.border-input;
+            background: remove-area.has-hover ? SoveraTheme.bg-selected : transparent;
+            accessible-role: AccessibleRole.button;
+            accessible-label: @tr("Remove {}", root.item.label);
+            Text {
+                text: @tr("Remove");
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: parent.width - 12px;
+                overflow: elide;
+            }
+            remove-area := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.remove-activated(); }
+            }
+        }
+    }
+}
+
 // The Home landing (Explorer slice 1): catalogue sections in the
 // host's flattened order — Quick Access (bookmarked roots), Partitions
 // (volumes), Primary folders, Network, Trash. A section with no
@@ -807,6 +984,8 @@ component HomeView inherits Rectangle {
     in property <[RootRow]> network;
     in property <[RootRow]> trash;
     callback open-root(string);
+    callback add-network();
+    callback remove-network(string);
 
     background: SoveraTheme.bg-pane;
     accessible-role: AccessibleRole.list;
@@ -856,9 +1035,35 @@ component HomeView inherits Rectangle {
                 font-size: SoveraTheme.mono-size;
                 overflow: elide;
             }
-            for entry in root.network : RootEntryRow {
+            for entry in root.network : NetworkEntryRow {
                 item: entry;
+                show-remove: entry.id-key != "network";
                 activated => { root.open-root(entry.id-key); }
+                remove-activated => { root.remove-network(entry.id-key); }
+            }
+            if root.network.length > 0 : Rectangle {
+                width: 248px;
+                height: 32px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: area-network-add.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Add network location");
+                Text {
+                    text: @tr("Add network location");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-network-add := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.add-network(); }
+                }
             }
 
             if root.trash.length > 0 : Text {
@@ -1142,11 +1347,15 @@ component TrashView inherits Rectangle {
     }
 }
 
-// Confirmation for the two destructive bin actions, following the
-// help/palette overlay pattern: instantiated only while armed, with
-// Cancel as the safe default and an explicit permanent-action button.
+// Confirmation for the destructive bin actions and for a
+// delete-from-listing that the recycle policy refused to trash,
+// following the help/palette overlay pattern: instantiated only while
+// armed, with Cancel as the safe default and an explicit
+// permanent-action button.
 component TrashConfirmDialog inherits Rectangle {
-    // 1 = discard the named entry, 2 = empty the whole bin.
+    // 1 = discard the named entry, 2 = empty the whole bin,
+    // 3 = permanently delete a listing entry because its backend has
+    // no recycle bin (the body copy says so plainly).
     in property <int> kind;
     in property <string> item-name;
     callback confirm();
@@ -1155,20 +1364,32 @@ component TrashConfirmDialog inherits Rectangle {
     background: #0b1326;
     opacity: 0.96;
     accessible-role: AccessibleRole.groupbox;
-    accessible-label: root.kind == 1 ? @tr("Permanently delete {}?", root.item-name) : @tr("Empty the Recycle Bin?");
+    accessible-label: root.kind == 2 ? @tr("Empty the Recycle Bin?") : @tr("Permanently delete {}?", root.item-name);
 
     VerticalLayout {
         spacing: 12px;
         padding: 24px;
         Text {
-            text: root.kind == 1 ? @tr("Permanently delete {}?", root.item-name) : @tr("Empty the Recycle Bin?");
+            text: root.kind == 2 ? @tr("Empty the Recycle Bin?") : @tr("Permanently delete {}?", root.item-name);
             color: #dae2fd;
             font-size: 20px;
             font-weight: 700;
             overflow: elide;
         }
-        Text {
-            text: root.kind == 1 ? @tr("This cannot be undone.") : @tr("Every item in the Recycle Bin will be permanently deleted.");
+        if root.kind == 3 : Text {
+            text: @tr("There is no recycle bin on this backend, so this item will be permanently deleted.");
+            color: #dae2fd;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if root.kind == 1 : Text {
+            text: @tr("This cannot be undone.");
+            color: #dae2fd;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if root.kind == 2 : Text {
+            text: @tr("Every item in the Recycle Bin will be permanently deleted.");
             color: #dae2fd;
             font-size: 14px;
             wrap: word-wrap;
@@ -1209,9 +1430,204 @@ component TrashConfirmDialog inherits Rectangle {
                 border-color: #94a3b8;
                 background: area-confirm.has-hover ? #164e63 : transparent;
                 accessible-role: AccessibleRole.button;
-                accessible-label: root.kind == 1 ? @tr("Delete permanently") : @tr("Empty trash");
+                accessible-label: root.kind == 2 ? @tr("Empty trash") : @tr("Delete permanently");
                 Text {
-                    text: root.kind == 1 ? @tr("Delete permanently") : @tr("Empty trash");
+                    text: root.kind == 2 ? @tr("Empty trash") : @tr("Delete permanently");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-confirm := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
+
+// "Add network location" dialog, following the trash-confirmation
+// overlay pattern: instantiated only while open, with Cancel as the
+// safe default. The two fields pass their values with the save
+// callback itself; validation (scheme, emptiness) is host-side and
+// reports in the status line, keeping this dialog open on error.
+component NetworkAddDialog inherits Rectangle {
+    in-out property <string> uri-text;
+    in-out property <string> label-text;
+    callback save(string, string);
+    callback cancel();
+
+    background: #0b1326;
+    opacity: 0.96;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: @tr("Add network location");
+
+    VerticalLayout {
+        spacing: 12px;
+        padding: 24px;
+        Text {
+            text: @tr("Add network location");
+            color: #dae2fd;
+            font-size: 20px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: @tr("URI");
+            color: #dae2fd;
+            font-size: 14px;
+        }
+        LineEdit {
+            text <=> root.uri-text;
+            font-size: 14px;
+            accepted(text) => { root.save(text, root.label-text); }
+        }
+        Text {
+            text: @tr("Label");
+            color: #dae2fd;
+            font-size: 14px;
+        }
+        LineEdit {
+            text <=> root.label-text;
+            font-size: 14px;
+            accepted(text) => { root.save(root.uri-text, text); }
+        }
+        Text {
+            text: @tr("Leave empty to use a name from the URI.");
+            color: #bcc9cd;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 96px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-cancel.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Cancel");
+                Text {
+                    text: @tr("Cancel");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-cancel := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.cancel(); }
+                }
+            }
+            Rectangle {
+                width: 96px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-save.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Save");
+                Text {
+                    text: @tr("Save");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-save := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.save(root.uri-text, root.label-text); }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
+
+// Confirmation for removing one saved network location, in the
+// trash-confirmation pattern but with its own copy: removal only
+// deletes the saved entry, never anything at the location itself.
+component NetworkRemoveConfirmDialog inherits Rectangle {
+    in property <string> item-name;
+    callback confirm();
+    callback cancel();
+
+    background: #0b1326;
+    opacity: 0.96;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: @tr("Remove {}?", root.item-name);
+
+    VerticalLayout {
+        spacing: 12px;
+        padding: 24px;
+        Text {
+            text: @tr("Remove {}?", root.item-name);
+            color: #dae2fd;
+            font-size: 20px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: @tr("Only the saved location is removed. Nothing is deleted.");
+            color: #dae2fd;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 96px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-cancel.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Cancel");
+                Text {
+                    text: @tr("Cancel");
+                    color: #dae2fd;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-cancel := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.cancel(); }
+                }
+            }
+            Rectangle {
+                width: 96px;
+                height: 36px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: #94a3b8;
+                background: area-confirm.has-hover ? #164e63 : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Remove {}", root.item-name);
+                Text {
+                    text: @tr("Remove");
                     color: #dae2fd;
                     font-size: SoveraTheme.body-size;
                     horizontal-alignment: center;
@@ -1259,6 +1675,8 @@ component WorkArea inherits Rectangle {
     callback trash-discard-clicked(int);
     callback trash-empty-clicked();
     callback trash-back-clicked();
+    callback network-add-clicked();
+    callback network-remove-clicked(string);
 
     // The Recycle Bin replaces the whole work area (both Pro panes
     // included) while it shows; Back returns through the sentinel stack.
@@ -1345,6 +1763,8 @@ component WorkArea inherits Rectangle {
         network: root.home-network;
         trash: root.home-trash;
         open-root(key) => { root.open-root(key); }
+        add-network => { root.network-add-clicked(); }
+        remove-network(key) => { root.network-remove-clicked(key); }
     }
 
     if !root.pro && !root.home-open && !root.trash-open : FilePane {
@@ -1675,6 +2095,16 @@ export component AppWindow inherits Window {
     in property <string> trash-list-error: "";
     in property <int> trash-confirm-kind: 0;
     in property <string> trash-confirm-name: "";
+    // Saved network locations (Explorer network slice): sidebar rows,
+    // the add-dialog open flag plus its field texts (owned by this
+    // tree while the dialog is open; the host clears them on close),
+    // and the removal confirmation state.
+    in property <[RootRow]> sidebar-network: [];
+    in-out property <bool> network-add-open: false;
+    in-out property <string> network-uri-text: "";
+    in-out property <string> network-label-text: "";
+    in property <bool> network-remove-confirm-open: false;
+    in property <string> network-remove-name: "";
 
     callback request-action(string);
     callback request-open(string);
@@ -1682,6 +2112,7 @@ export component AppWindow inherits Window {
     callback request-tab(int);
     callback request-open-root(string);
     callback request-open-home();
+    callback request-save-network(string, string);
 
     keys := FocusScope {
         width: 100%;
@@ -1691,6 +2122,10 @@ export component AppWindow inherits Window {
             else if (event.text == Key.F7) { root.request-action("next-pane"); accept }
             else if (event.modifiers.control && (event.text == "k" || event.text == "p")) {
                 root.request-action("palette");
+                accept
+            }
+            else if (event.modifiers.control && event.text == "z") {
+                root.request-action("undo");
                 accept
             }
             else if (event.text == Key.Escape) { root.request-action("escape"); accept }
@@ -1704,6 +2139,10 @@ export component AppWindow inherits Window {
             // confirmation for it.
             else if (root.trash-open && event.text == " ") { root.request-action("trash-restore-selected"); accept }
             else if (root.trash-open && event.text == Key.Delete) { root.request-action("trash-discard-selected"); accept }
+            // Delete in the directory view starts a policy-resolved
+            // removal (trash where a bin exists, confirmed permanent
+            // where it does not).
+            else if (!root.trash-open && !root.home-open && event.text == Key.Delete) { root.request-action("delete-selected"); accept }
             else { reject }
         }
     }
@@ -1734,8 +2173,11 @@ export component AppWindow inherits Window {
                 rail: root.width < 1024px;
                 sidebar-bookmarked: root.sidebar-bookmarked;
                 sidebar-partitions: root.sidebar-partitions;
+                sidebar-network: root.sidebar-network;
                 open-root(key) => { root.request-open-root(key); }
                 open-home => { root.request-open-home(); }
+                add-network => { root.request-action("network-add-open"); }
+                remove-network(key) => { root.request-action("network-remove:" + key); }
             }
             WorkArea {
                 rows: root.rows;
@@ -1766,6 +2208,8 @@ export component AppWindow inherits Window {
                 trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }
                 trash-empty-clicked => { root.request-action("trash-empty"); }
                 trash-back-clicked => { root.request-action("back"); }
+                network-add-clicked => { root.request-action("network-add-open"); }
+                network-remove-clicked(key) => { root.request-action("network-remove:" + key); }
             }
             if root.width >= 1024px : PreviewPane {
                 preview-name: root.preview-name;
@@ -1811,14 +2255,19 @@ export component AppWindow inherits Window {
                 trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }
                 trash-empty-clicked => { root.request-action("trash-empty"); }
                 trash-back-clicked => { root.request-action("back"); }
+                network-add-clicked => { root.request-action("network-add-open"); }
+                network-remove-clicked(key) => { root.request-action("network-remove:" + key); }
             }
             if root.width >= 600px : Sidebar {
                 mirrored: true;
                 rail: root.width < 1024px;
                 sidebar-bookmarked: root.sidebar-bookmarked;
                 sidebar-partitions: root.sidebar-partitions;
+                sidebar-network: root.sidebar-network;
                 open-root(key) => { root.request-open-root(key); }
                 open-home => { root.request-open-home(); }
+                add-network => { root.request-action("network-add-open"); }
+                remove-network(key) => { root.request-action("network-remove:" + key); }
             }
         }
 
@@ -1864,6 +2313,19 @@ export component AppWindow inherits Window {
         item-name: root.trash-confirm-name;
         confirm => { root.request-action("trash-confirm"); }
         cancel => { root.request-action("trash-cancel"); }
+    }
+
+    if root.network-add-open : NetworkAddDialog {
+        uri-text <=> root.network-uri-text;
+        label-text <=> root.network-label-text;
+        save(uri, label) => { root.request-save-network(uri, label); }
+        cancel => { root.request-action("network-add-cancel"); }
+    }
+
+    if root.network-remove-confirm-open : NetworkRemoveConfirmDialog {
+        item-name: root.network-remove-name;
+        confirm => { root.request-action("network-remove-confirm"); }
+        cancel => { root.request-action("network-remove-cancel"); }
     }
 
     if root.extensions-open : ExtensionsPanel {
