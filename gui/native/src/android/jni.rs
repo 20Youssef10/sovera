@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, JniFacade, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, SafRequestKind, SafRoot, SAF_GRANT_READ,
+    SAF_GRANT_WRITE,
 };
-use jni::JNIEnv;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
 use jni::sys::{jclass, jint};
+use jni::JNIEnv;
+use jni::JavaVM;
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1101,7 +1101,7 @@ fn media_query_impl(
         let class = load_app_class(env, activity.as_obj(), "com.exapps.sovera.MediaBridge")?;
         let jni_collection = new_string(env, collection, "allocate collection")
             .map_err(|error| JniBridgeError::Jni(error.to_string()))?;
-        let args: &[jni::objects::JValueGen<&JString<'_>>] =
+        let args: &[jni::objects::JValueGen<&JObject<'_>>] =
             &[(&jni_collection).into(), limit.into(), since_sec.into()];
         let value = match env.call_static_method(
             class,
