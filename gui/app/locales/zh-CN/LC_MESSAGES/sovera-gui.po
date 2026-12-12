@@ -374,3 +374,24 @@ msgstr "移除 {}？"
 
 msgid "Only the saved location is removed. Nothing is deleted."
 msgstr "仅移除已保存的位置，不会删除任何内容。"
+
+msgid "LIBRARY"
+msgstr "资料库"
+
+msgid "Library view"
+msgstr "资料库视图"
+
+msgid "Library item {}"
+msgstr "资料库条目 {}"
+
+msgid "Open {} library"
+msgstr "打开{}资料库"
+
+msgid "{} is empty"
+msgstr "{} 为空"
+
+msgid "Showing first {} items"
+msgstr "显示前 {} 项"
+
+msgid "Path"
+msgstr "路径"

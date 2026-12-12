@@ -20,16 +20,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use slint::{ComponentHandle, Global, Model as _, ModelRc, SharedString, VecModel};
 use sovera_a11y::{A11yIntent, A11ySnapshot, DIALOG_ID, LIST_ID, STATUS_ID, TAB_ID_BASE};
 use sovera_core::roots::{RootEntry, RootId};
-
+use sovera_core::{LibraryCollection, LibraryPage};
 use sovera_theme::ThemeTokens;
-use state::HomeSection;
+use state::{HomeEntry, HomeSection};
 use thiserror::Error;
 
 pub use i18n::{I18nError, SUPPORTED_LOCALES, apply_locale, resolve_locale};
-pub use preview::theme_tokens;
+pub use preview::{library_query, library_query_with_provider, theme_tokens};
 pub use state::{
-    ExtCommand, ExtView, GuiApp, NetworkCommand, NetworkRemoveConfirm, RemoveCommand,
-    RemoveConfirm, TrashCommand, TrashConfirm, TrashEntryView,
+    ExtCommand, ExtView, GuiApp, HomeActivation, LibraryItemView, NetworkCommand,
+    NetworkRemoveConfirm, RemoveCommand, RemoveConfirm, TrashCommand, TrashConfirm,
+    TrashEntryView,
 };
 
 slint::include_modules!();
@@ -176,6 +177,12 @@ pub enum GuiAction {
     /// The listing itself runs on a worker thread; the state machine
     /// only marks the mirror stale.
     OpenTrash,
+    /// Shows one library collection view (Home Library section). The
+    /// query itself runs on a worker thread; the state machine only
+    /// marks the mirror stale.
+    OpenLibrary(LibraryCollection),
+    /// Opens the mirrored library item at the row index by its path.
+    OpenLibraryItem(usize),
     /// Restores the deleted entry at the row index (no confirmation:
     /// restore is reversible).
     RestoreTrash(usize),
@@ -411,29 +418,77 @@ fn root_row(entry: &RootEntry, selected: bool) -> RootRow {
     }
 }
 
-/// The five Home section models plus the flattened entry count, built
+/// Decorative glyph and subline per library collection for its Home
+/// row (the mobile Library landing copy, 03 §6).
+fn library_home_parts(collection: LibraryCollection) -> (&'static str, &'static str) {
+    match collection {
+        LibraryCollection::Images => ("◧", "Photos and pictures"),
+        LibraryCollection::Audio => ("♪", "Music and audio"),
+        LibraryCollection::Videos => ("▶", "Films and video"),
+        LibraryCollection::Documents => ("▤", "Documents and files"),
+        LibraryCollection::Recent => ("◷", "Recently changed"),
+    }
+}
+
+/// Projects one library collection onto its Home row. The dispatch
+/// key (`library:<slug>`) is the Home model vocabulary for a
+/// collection activation; it never reaches the root resolver.
+fn library_home_row(collection: LibraryCollection, selected: bool) -> RootRow {
+    let (glyph, detail) = library_home_parts(collection);
+    RootRow {
+        id_key: SharedString::from(
+            format!("library:{}", state::library_collection_slug(collection)).as_str(),
+        ),
+        label: SharedString::from(state::library_collection_label(collection)),
+        glyph: SharedString::from(glyph),
+        path_text: SharedString::from(""),
+        detail_text: SharedString::from(detail),
+        has_capacity: false,
+        used_fraction: 0.0,
+        selected,
+    }
+}
+
+/// The six Home section models plus the flattened entry count, built
 /// from the one state-machine enumeration so section order, keyboard
 /// clamp and Enter activation agree.
-fn home_models(app: &GuiApp) -> ([Vec<RootRow>; 5], usize) {
+fn home_models(app: &GuiApp) -> ([Vec<RootRow>; 6], usize) {
     let mut quick_access = Vec::new();
     let mut partitions = Vec::new();
     let mut primary_folders = Vec::new();
+    let mut library = Vec::new();
     let mut network = Vec::new();
     let mut trash = Vec::new();
-    let entries = app.home_section_entries();
+    let entries = app.home_entries();
     let total = entries.len();
     for (index, (section, entry)) in entries.into_iter().enumerate() {
-        let row = root_row(entry, index == app.selected);
-        match section {
-            HomeSection::QuickAccess => quick_access.push(row),
-            HomeSection::Partitions => partitions.push(row),
-            HomeSection::PrimaryFolders => primary_folders.push(row),
-            HomeSection::Network => network.push(row),
-            HomeSection::Trash => trash.push(row),
+        let selected = index == app.selected;
+        match entry {
+            HomeEntry::Root(root) => {
+                let row = root_row(root, selected);
+                match section {
+                    HomeSection::QuickAccess => quick_access.push(row),
+                    HomeSection::Partitions => partitions.push(row),
+                    HomeSection::PrimaryFolders => primary_folders.push(row),
+                    HomeSection::Network => network.push(row),
+                    HomeSection::Trash => trash.push(row),
+                    HomeSection::Library => {
+                        unreachable!("library section entries are collections, not roots")
+                    }
+                }
+            }
+            HomeEntry::Library(collection) => library.push(library_home_row(collection, selected)),
         }
     }
     (
-        [quick_access, partitions, primary_folders, network, trash],
+        [
+            quick_access,
+            partitions,
+            primary_folders,
+            library,
+            network,
+            trash,
+        ],
         total,
     )
 }
@@ -456,6 +511,31 @@ fn trash_rows_model(app: &GuiApp) -> ModelRc<TrashRow> {
                 name: SharedString::from(entry.name.as_str()),
                 original_path: SharedString::from(entry.original_path.as_deref().unwrap_or("—")),
                 deleted: SharedString::from(preview::format_modified(entry.deleted_at).as_str()),
+                size: SharedString::from(
+                    entry
+                        .size
+                        .map(format_bytes)
+                        .unwrap_or_else(|| String::from("—"))
+                        .as_str(),
+                ),
+                selected: index == app.selected,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Projects the mirrored library entries onto their Slint rows.
+/// Unknown dates and sizes render as an em dash (never a fabricated
+/// zero), matching the trash rows.
+fn library_rows_model(app: &GuiApp) -> ModelRc<LibraryRow> {
+    ModelRc::new(VecModel::from(
+        app.library_entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| LibraryRow {
+                name: SharedString::from(entry.name.as_str()),
+                path: SharedString::from(entry.path.as_str()),
+                modified: SharedString::from(preview::format_modified(entry.modified).as_str()),
                 size: SharedString::from(
                     entry
                         .size
@@ -571,6 +651,9 @@ pub fn run_gui() -> Result<(), GuiError> {
     // Single-flight bookkeeping for recycle-bin listings/operations:
     // same worker discipline as the directory cache above.
     let trash_state: SharedTrashState = Arc::new(Mutex::new(TrashWorkerState::new()));
+    // Single-flight bookkeeping for library queries: same worker
+    // discipline as the recycle-bin state above.
+    let library_state: SharedLibraryState = Arc::new(Mutex::new(LibraryWorkerState::new()));
     // Desktop-only (ADR-0017 D5): seed the extensions mirror from the
     // manager before the first frame. `None` (store unavailable) simply
     // leaves the mirror empty; the shell still starts.
@@ -582,7 +665,7 @@ pub fn run_gui() -> Result<(), GuiError> {
         if let Some(manager) = &manager {
             refresh_extensions(&mut guard, manager);
         }
-        refresh_ui(&ui, &mut guard, &controller, &directory_cache, &trash_state);
+        refresh_ui(&ui, &mut guard, &controller, &directory_cache, &trash_state, &library_state);
     }
     wire_callbacks(
         &ui,
@@ -591,6 +674,7 @@ pub fn run_gui() -> Result<(), GuiError> {
         Arc::clone(&directory_cache),
         Arc::clone(&trash_state),
         Arc::clone(&ops_engine),
+        Arc::clone(&library_state),
     );
     register_hotkeys(
         ui.as_weak(),
@@ -599,6 +683,7 @@ pub fn run_gui() -> Result<(), GuiError> {
         directory_cache,
         trash_state,
         ops_engine,
+        library_state,
     );
     ui.run()?;
     Ok(())
@@ -826,6 +911,7 @@ fn wire_callbacks(
     directory_cache: SharedDirectoryCache,
     trash_state: SharedTrashState,
     ops_engine: SharedOpsEngine,
+    library_state: SharedLibraryState,
 ) {
     let weak = ui.as_weak();
 
@@ -836,6 +922,7 @@ fn wire_callbacks(
         let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
         let ops_engine = Arc::clone(&ops_engine);
+        let library_state = Arc::clone(&library_state);
         move |command| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -850,6 +937,7 @@ fn wire_callbacks(
                     Arc::clone(&directory_cache),
                     Arc::clone(&trash_state),
                     Arc::clone(&ops_engine),
+                    Arc::clone(&library_state),
                 );
                 return;
             }
@@ -866,10 +954,11 @@ fn wire_callbacks(
                 &directory_cache,
                 &trash_state,
                 &ops_engine,
+                &library_state,
             );
             drain_network_commands(&mut app);
             let quitting = app.quitting;
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
             if quitting {
                 let _ = slint::quit_event_loop();
             }
@@ -881,6 +970,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move |path| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -892,7 +982,7 @@ fn wire_callbacks(
             // Bare names join the current root; absolute paths pass through.
             let target = resolve_open_target(&app.root, path.as_ref());
             app.handle_action(GuiAction::Open(target));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 
@@ -904,6 +994,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move |key| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -913,7 +1004,7 @@ fn wire_callbacks(
                 return;
             };
             app.open_root_by_key(key.as_ref());
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 
@@ -922,6 +1013,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -931,7 +1023,7 @@ fn wire_callbacks(
                 return;
             };
             app.handle_action(GuiAction::OpenHome);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 
@@ -943,6 +1035,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move |uri, label| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -956,7 +1049,7 @@ fn wire_callbacks(
                 label: label.to_string(),
             });
             drain_network_commands(&mut app);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 
@@ -965,6 +1058,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -975,9 +1069,12 @@ fn wire_callbacks(
             };
             // The face knows the row count; the state machine does not.
             // Clamp here so the snapshot can never report a phantom row.
-            // On the Recycle Bin view the rows are trash entries.
+            // On the Recycle Bin view the rows are trash entries; in a
+            // library view they are the mirrored collection items.
             let count = if app.trash_open() {
                 app.trash_entries().len()
+            } else if app.library_open.is_some() {
+                app.library_entries().len()
             } else {
                 ui.get_rows().row_count()
             };
@@ -986,7 +1083,7 @@ fn wire_callbacks(
                 selected = count - 1;
             }
             app.handle_action(GuiAction::Select(selected));
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 
@@ -995,6 +1092,7 @@ fn wire_callbacks(
         let controller = Arc::clone(&controller);
         let directory_cache = Arc::clone(&directory_cache);
         let trash_state = Arc::clone(&trash_state);
+        let library_state = Arc::clone(&library_state);
         move |index| {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1009,11 +1107,13 @@ fn wire_callbacks(
                 .get(app.active_tab)
                 .cloned()
                 .unwrap_or_else(|| app.root.clone());
-            // A tab switch is a directory view: leave the bin behind.
+            // A tab switch is a directory view: leave the bin and any
+            // library collection behind.
             app.trash_open = false;
+            app.library_open = None;
             app.clear_confirms();
             app.status = format!("Tab {}", app.active_tab + 1);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }
     });
 }
@@ -1028,6 +1128,7 @@ fn register_hotkeys(
     directory_cache: SharedDirectoryCache,
     trash_state: SharedTrashState,
     ops_engine: SharedOpsEngine,
+    library_state: SharedLibraryState,
 ) {
     use sovera_gui_native::HotkeyAction;
 
@@ -1045,6 +1146,7 @@ fn register_hotkeys(
         let trash_state = Arc::clone(&trash_state);
         let manager = manager.clone();
         let ops_engine = Arc::clone(&ops_engine);
+        let library_state = Arc::clone(&library_state);
         if let Err(error) = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1062,9 +1164,10 @@ fn register_hotkeys(
                 &directory_cache,
                 &trash_state,
                 &ops_engine,
+                &library_state,
             );
             drain_network_commands(&mut app);
-            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state);
+            refresh_ui(&ui, &mut app, &controller, &directory_cache, &trash_state, &library_state);
         }) {
             eprintln!("sovera-gui: could not deliver hotkey: {error}");
         }
@@ -1151,6 +1254,24 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
         return;
     }
 
+    // Library row activations ride the same channel: Home rows carry
+    // their `library:<slug>` key, library items carry a row index
+    // into the mirrored page (the state machine resolves the path).
+    if let Some(key) = command.strip_prefix("library-open:") {
+        match state::library_collection_for_key(key) {
+            Some(collection) => app.handle_action(GuiAction::OpenLibrary(collection)),
+            None => eprintln!("sovera-gui: malformed library open command '{command}'"),
+        }
+        return;
+    }
+    if let Some(index) = command.strip_prefix("library-open-item:") {
+        match index.parse::<usize>() {
+            Ok(index) => app.handle_action(GuiAction::OpenLibraryItem(index)),
+            Err(_) => eprintln!("sovera-gui: malformed library item command '{command}'"),
+        }
+        return;
+    }
+
     match command {
         "palette" => {
             app.palette_open = !app.palette_open;
@@ -1180,17 +1301,22 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
                 app.root = tab;
             }
             app.trash_open = false;
+            app.library_open = None;
             app.clear_confirms();
             app.status = format!("Pane {}", app.active_tab + 1);
         }
         "down" => {
-            // On Home the selection walks the flattened landing entries,
-            // not file rows (which the Home view does not show); on the
-            // Recycle Bin it walks the mirrored trash entries.
+            // On Home the selection walks the flattened landing entries
+            // (roots and library collections), not file rows (which the
+            // Home view does not show); on the Recycle Bin it walks the
+            // mirrored trash entries; in a library view it walks the
+            // mirrored collection items.
             let count = if app.trash_open() {
                 app.trash_entries().len()
+            } else if app.library_open.is_some() {
+                app.library_entries().len()
             } else if app.home_open {
-                app.home_root_ids().len()
+                app.home_activations().len()
             } else {
                 ui.get_rows().row_count()
             };
@@ -1211,12 +1337,22 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
                 // trash row restores the highlighted entry, mirroring
                 // Enter opening the highlighted file row.
                 app.handle_action(GuiAction::RestoreTrash(app.selected));
+            } else if app.library_open.is_some() {
+                // `l`/Enter in a library view opens the highlighted
+                // item by its path, exactly like a row tap.
+                app.handle_action(GuiAction::OpenLibraryItem(app.selected));
             } else if app.home_open {
                 // `l`/Enter on Home activates the highlighted landing
-                // entry through the same catalogue resolution as a click.
-                let ids = app.home_root_ids();
-                if let Some(id) = ids.get(app.selected).cloned() {
-                    app.handle_action(GuiAction::OpenRoot(id));
+                // entry through the same resolution as a click: a
+                // catalogue root, or a library collection.
+                match app.home_activation_at(app.selected) {
+                    Some(HomeActivation::Root(id)) => {
+                        app.handle_action(GuiAction::OpenRoot(id))
+                    }
+                    Some(HomeActivation::Library(collection)) => {
+                        app.handle_action(GuiAction::OpenLibrary(collection))
+                    }
+                    None => {}
                 }
             } else {
                 let action = open_action(ui, app);
@@ -1250,7 +1386,7 @@ fn dispatch(ui: &AppWindow, app: &mut GuiApp, command: &str) {
             // row (the same model read `open` uses) and hand the state
             // machine the target plus its backend's trash capabilities;
             // the recycle-policy outcome lives there.
-            if app.trash_open() || app.home_open {
+            if app.trash_open() || app.home_open || app.library_open.is_some() {
                 app.set_status("No file selected to delete");
             } else if let Some(row) = ui.get_rows().row_data(app.selected) {
                 let name = row.name.to_string();
@@ -1394,6 +1530,130 @@ fn lock_trash_state(state: &Mutex<TrashWorkerState>) -> MutexGuard<'_, TrashWork
     state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Single-flight bookkeeping for desktop library queries.
+///
+/// Mirrors the directory/trash discipline: at most one query runs
+/// at a time, results carry the generation that spawned them, and a
+/// page whose generation (or collection) no longer matches is
+/// stale-dropped instead of repainting over the current view.
+struct LibraryWorkerState {
+    generation: u64,
+    in_flight: Option<u64>,
+}
+
+impl LibraryWorkerState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            in_flight: None,
+        }
+    }
+}
+
+type SharedLibraryState = Arc<Mutex<LibraryWorkerState>>;
+
+fn lock_library_state(
+    state: &Mutex<LibraryWorkerState>,
+) -> MutexGuard<'_, LibraryWorkerState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Spawns the library query for the showing collection when the
+/// mirror is stale and no query is in flight. Called from
+/// `refresh_ui` on the UI thread; performs no I/O itself — the
+/// walk runs on the spawned worker thread through
+/// [`preview::library_query`].
+fn drive_library_work(
+    app: &mut GuiApp,
+    controller: &Arc<Mutex<GuiApp>>,
+    weak: &slint::Weak<AppWindow>,
+    library_state: &SharedLibraryState,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+) {
+    let Some(collection) = app.library_open() else {
+        return;
+    };
+    if !app.library_stale() {
+        return;
+    }
+    let generation = {
+        let mut guard = lock_library_state(library_state);
+        if guard.in_flight.is_some() {
+            return;
+        }
+        guard.generation += 1;
+        guard.in_flight = Some(guard.generation);
+        guard.generation
+    };
+    let worker_state = Arc::clone(library_state);
+    let handler_state = Arc::clone(library_state);
+    let handler_controller = Arc::clone(controller);
+    let handler_cache = Arc::clone(cache);
+    let handler_trash_state = Arc::clone(trash_state);
+    let handler_weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = preview::library_query(collection);
+        {
+            let mut guard = lock_library_state(&worker_state);
+            if guard.in_flight == Some(generation) {
+                guard.in_flight = None;
+            }
+        }
+        if let Err(error) = slint::invoke_from_event_loop(move || {
+            apply_library_result(
+                &handler_weak,
+                &handler_controller,
+                &handler_state,
+                &handler_cache,
+                &handler_trash_state,
+                generation,
+                collection,
+                result,
+            );
+        }) {
+            eprintln!("sovera-gui: library wake-up failed: {error}");
+        }
+    });
+}
+
+/// UI-thread completion for one library generation: stale results
+/// are dropped, the current generation applies its page (or error)
+/// through the state machine's still-open guard, then the normal
+/// refresh drives any follow-up the user queued meanwhile (for
+/// example a newer collection opened during the query).
+#[allow(clippy::too_many_arguments)]
+fn apply_library_result(
+    weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<GuiApp>>,
+    library_state: &SharedLibraryState,
+    cache: &SharedDirectoryCache,
+    trash_state: &SharedTrashState,
+    generation: u64,
+    collection: LibraryCollection,
+    result: Result<LibraryPage, String>,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let Ok(mut app) = controller.lock() else {
+        eprintln!("sovera-gui: GUI state lock poisoned; library result dropped");
+        return;
+    };
+    if lock_library_state(library_state).generation == generation {
+        match result {
+            Ok(page) => {
+                app.set_library_page(collection, page);
+            }
+            Err(error) => {
+                eprintln!("sovera-gui: Cannot load library collection: {error}");
+                app.set_library_error(collection, error);
+            }
+        }
+    }
+    refresh_ui(&ui, &mut app, controller, cache, trash_state, library_state);
+}
+
 /// Drains queued commands from the state machine and spawns the next
 /// trash worker when the bin is showing and none is in flight: queued
 /// operations first (each ending in a fresh listing), then a stale
@@ -1404,6 +1664,7 @@ fn drive_trash_work(
     weak: &slint::Weak<AppWindow>,
     trash_state: &SharedTrashState,
     cache: &SharedDirectoryCache,
+    library_state: &SharedLibraryState,
 ) {
     let commands = app.take_trash_commands();
     if !commands.is_empty() {
@@ -1429,8 +1690,8 @@ fn drive_trash_work(
         }
     };
     match command {
-        Some(command) => spawn_trash_op(trash_state, controller, weak, cache, command),
-        None => spawn_trash_listing(trash_state, controller, weak, cache),
+        Some(command) => spawn_trash_op(trash_state, controller, weak, cache, library_state, command),
+        None => spawn_trash_listing(trash_state, controller, weak, cache, library_state),
     }
 }
 
@@ -1443,12 +1704,14 @@ fn spawn_trash_listing(
     controller: &Arc<Mutex<GuiApp>>,
     weak: &slint::Weak<AppWindow>,
     cache: &SharedDirectoryCache,
+    library_state: &SharedLibraryState,
 ) {
     let worker_state = Arc::clone(trash_state);
     let handler_state = Arc::clone(trash_state);
     let handler_controller = Arc::clone(controller);
     let handler_cache = Arc::clone(cache);
     let handler_weak = weak.clone();
+    let handler_library_state = Arc::clone(library_state);
     std::thread::spawn(move || {
         let result = preview::trash_listing();
         lock_trash_state(&worker_state).in_flight = false;
@@ -1459,6 +1722,7 @@ fn spawn_trash_listing(
                 &handler_state,
                 &handler_cache,
                 result,
+                &handler_library_state,
             );
         }) {
             eprintln!("sovera-gui: trash listing wake-up failed: {error}");
@@ -1474,6 +1738,7 @@ fn spawn_trash_op(
     controller: &Arc<Mutex<GuiApp>>,
     weak: &slint::Weak<AppWindow>,
     cache: &SharedDirectoryCache,
+    library_state: &SharedLibraryState,
     command: TrashCommand,
 ) {
     let worker_state = Arc::clone(trash_state);
@@ -1481,6 +1746,7 @@ fn spawn_trash_op(
     let handler_controller = Arc::clone(controller);
     let handler_cache = Arc::clone(cache);
     let handler_weak = weak.clone();
+    let handler_library_state = Arc::clone(library_state);
     std::thread::spawn(move || {
         let result = preview::trash_op_and_list(&command);
         lock_trash_state(&worker_state).in_flight = false;
@@ -1492,6 +1758,7 @@ fn spawn_trash_op(
                 &handler_cache,
                 command,
                 result,
+                &handler_library_state,
             );
         }) {
             eprintln!("sovera-gui: trash operation wake-up failed: {error}");
@@ -1528,9 +1795,10 @@ fn drain_remove_commands(
     cache: &SharedDirectoryCache,
     trash_state: &SharedTrashState,
     engine: &SharedOpsEngine,
+    library_state: &SharedLibraryState,
 ) {
     for command in app.take_remove_commands() {
-        spawn_remove_op(controller, weak, cache, trash_state, engine, command);
+        spawn_remove_op(controller, weak, cache, trash_state, engine, library_state, command);
     }
 }
 
@@ -1545,6 +1813,7 @@ fn spawn_remove_op(
     cache: &SharedDirectoryCache,
     trash_state: &SharedTrashState,
     engine: &SharedOpsEngine,
+    library_state: &SharedLibraryState,
     command: RemoveCommand,
 ) {
     let worker_engine = Arc::clone(engine);
@@ -1552,6 +1821,7 @@ fn spawn_remove_op(
     let handler_cache = Arc::clone(cache);
     let handler_trash_state = Arc::clone(trash_state);
     let handler_weak = weak.clone();
+    let handler_library_state = Arc::clone(library_state);
     std::thread::spawn(move || {
         let result = execute_remove(&worker_engine, &command);
         if let Err(error) = slint::invoke_from_event_loop(move || {
@@ -1562,6 +1832,7 @@ fn spawn_remove_op(
                 &handler_trash_state,
                 command,
                 result,
+                &handler_library_state,
             );
         }) {
             eprintln!("sovera-gui: remove wake-up failed: {error}");
@@ -1610,6 +1881,7 @@ fn apply_remove_op_result(
     trash_state: &SharedTrashState,
     command: RemoveCommand,
     result: Result<bool, String>,
+    library_state: &SharedLibraryState,
 ) {
     let Some(ui) = weak.upgrade() else {
         return;
@@ -1620,7 +1892,7 @@ fn apply_remove_op_result(
     };
     app.apply_remove_result(&command, result);
     invalidate_directory_cache(cache);
-    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state, library_state);
 }
 
 /// Drops the cached listing so the next refresh re-reads the
@@ -1644,11 +1916,12 @@ fn spawn_remove_undo(
     cache: SharedDirectoryCache,
     trash_state: SharedTrashState,
     engine: SharedOpsEngine,
+    library_state: SharedLibraryState,
 ) {
     std::thread::spawn(move || {
         let result = execute_undo(&engine);
         if let Err(error) = slint::invoke_from_event_loop(move || {
-            apply_undo_result(&weak, &controller, &cache, &trash_state, result);
+            apply_undo_result(&weak, &controller, &cache, &trash_state, result, &library_state);
         }) {
             eprintln!("sovera-gui: undo wake-up failed: {error}");
         }
@@ -1682,6 +1955,7 @@ fn apply_undo_result(
     cache: &SharedDirectoryCache,
     trash_state: &SharedTrashState,
     result: Result<Option<String>, String>,
+    library_state: &SharedLibraryState,
 ) {
     let Some(ui) = weak.upgrade() else {
         return;
@@ -1703,7 +1977,7 @@ fn apply_undo_result(
         Err(error) => format!("Cannot undo: {error}"),
     });
     invalidate_directory_cache(cache);
-    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state, library_state);
 }
 
 type TrashListingResult = Result<(Vec<TrashEntryView>, sovera_vfs::TrashCaps), String>;
@@ -1716,6 +1990,7 @@ fn apply_trash_listing_result(
     trash_state: &SharedTrashState,
     cache: &SharedDirectoryCache,
     result: TrashListingResult,
+    library_state: &SharedLibraryState,
 ) {
     let Some(ui) = weak.upgrade() else {
         return;
@@ -1731,7 +2006,7 @@ fn apply_trash_listing_result(
             app.set_trash_listing_error(error);
         }
     }
-    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state, library_state);
 }
 
 /// UI-thread completion for one trash operation: applies the refreshed
@@ -1743,6 +2018,7 @@ fn apply_trash_op_result(
     cache: &SharedDirectoryCache,
     command: TrashCommand,
     result: preview::TrashOpOutcome,
+    library_state: &SharedLibraryState,
 ) {
     let Some(ui) = weak.upgrade() else {
         return;
@@ -1765,7 +2041,7 @@ fn apply_trash_op_result(
             app.set_trash_listing_error(detail);
         }
     }
-    refresh_ui(&ui, &mut app, controller, cache, trash_state);
+    refresh_ui(&ui, &mut app, controller, cache, trash_state, library_state);
 }
 
 /// Refreshes the window from the cache (purely in-memory) and, when the
@@ -1778,9 +2054,18 @@ fn refresh_ui(
     controller: &Arc<Mutex<GuiApp>>,
     cache: &SharedDirectoryCache,
     trash_state: &SharedTrashState,
+    library_state: &SharedLibraryState,
 ) {
     apply_cached_ui(ui, app, cache);
-    drive_trash_work(app, controller, &ui.as_weak(), trash_state, cache);
+    drive_trash_work(app, controller, &ui.as_weak(), trash_state, cache, library_state);
+    drive_library_work(
+        app,
+        controller,
+        &ui.as_weak(),
+        library_state,
+        cache,
+        trash_state,
+    );
     let request = ListingRequest {
         root: app.root.clone(),
         selected: app.selected,
@@ -1792,8 +2077,9 @@ fn refresh_ui(
     };
     // The Home landing is catalogue data, not a directory listing: while
     // it shows, no listing work is queued for the startup root. The same
-    // holds for the Recycle Bin view, whose listing is driven above.
-    if needs && !app.home_open && !app.trash_open {
+    // holds for the Recycle Bin and library views, whose work is
+    // driven above.
+    if needs && !app.home_open && !app.trash_open && app.library_open.is_none() {
         maybe_spawn_listing(cache, controller, &ui.as_weak(), request);
     }
 }
@@ -1835,15 +2121,26 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     };
     // The face knows the row count; clamp the selection to it so the
     // snapshot never reports a phantom row-head. On Home the selection
-    // indexes landing entries instead, and on the Recycle Bin it indexes
-    // trash entries, so the file-row clamp must not reset it there.
-    if !app.home_open && !app.trash_open && app.selected >= rows.len() {
+    // indexes landing entries instead, on the Recycle Bin it indexes
+    // trash entries and in a library view it indexes collection
+    // items, so the file-row clamp must not reset it there (the
+    // mirror setters clamp against their own rows).
+    if !app.home_open
+        && !app.trash_open
+        && app.library_open.is_none()
+        && app.selected >= rows.len()
+    {
         app.selected = rows.len().saturating_sub(1);
     }
     // A listing that just recovered clears its stale error status (errors
-    // themselves are set once, by `apply_listing_result`). The bin view
-    // owns its status sentences while it shows.
-    if !app.trash_open && hit && !has_error && app.status.starts_with("Cannot list ") {
+    // themselves are set once, by `apply_listing_result`). The bin and
+    // library views own their status sentences while they show.
+    if !app.trash_open
+        && app.library_open.is_none()
+        && hit
+        && !has_error
+        && app.status.starts_with("Cannot list ")
+    {
         app.set_status("Ready");
     }
     let _ = apply_snapshot(ui, &app.snapshot_state());
@@ -1864,11 +2161,12 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     // from the seeded catalogue on every refresh — a handful of rows —
     // so selection highlight and capacity text always match the state.
     let (sections, home_total) = home_models(app);
-    let [quick_access, partitions, primary_folders, network, trash] = sections;
+    let [quick_access, partitions, primary_folders, library, network, trash] = sections;
     ui.set_home_open(app.home_open);
     ui.set_home_quick_access(roots_model(quick_access));
     ui.set_home_partitions(roots_model(partitions.clone()));
     ui.set_home_primary_folders(roots_model(primary_folders));
+    ui.set_home_library(roots_model(library));
     ui.set_home_network(roots_model(network));
     ui.set_home_trash(roots_model(trash));
     ui.set_sidebar_partitions(roots_model(partitions));
@@ -1907,6 +2205,23 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     if app.trash_open {
         ui.set_breadcrumb_text(SharedString::from("Recycle Bin"));
     }
+    if let Some(collection) = app.library_open() {
+        ui.set_breadcrumb_text(SharedString::from(state::library_collection_label(
+            collection,
+        )));
+    }
+    // Library view models and state, projected from the mirror on
+    // every refresh like the trash models above.
+    ui.set_library_open(app.library_open.is_some());
+    ui.set_library_title(SharedString::from(
+        app.library_open()
+            .map(state::library_collection_label)
+            .unwrap_or(""),
+    ));
+    ui.set_library_rows(library_rows_model(app));
+    ui.set_library_loading(app.library_loading());
+    ui.set_library_truncated(app.library_truncated());
+    ui.set_library_list_error(SharedString::from(app.library_error().unwrap_or("")));
     // Recycle Bin view models and confirmation state, projected from the
     // mirror on every refresh like the Home models above.
     ui.set_trash_open(app.trash_open);
@@ -1942,6 +2257,8 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     }
     let item_total = if app.trash_open {
         app.trash_entries().len()
+    } else if app.library_open.is_some() {
+        app.library_entries().len()
     } else if app.home_open {
         home_total
     } else {
@@ -1951,9 +2268,10 @@ fn apply_cached_ui(ui: &AppWindow, app: &mut GuiApp, cache: &SharedDirectoryCach
     ui.set_view_name(SharedString::from(app.view.label()));
     ui.set_active_pane(SharedString::from(format!("Pane {}", app.active_tab + 1)));
 
-    // On Home and on the Recycle Bin there is no file selection to
-    // preview, whatever a stale directory cache still holds.
-    let selection = if app.home_open || app.trash_open {
+    // On Home, on the Recycle Bin and in a library view there is no
+    // file selection to preview, whatever a stale directory cache
+    // still holds.
+    let selection = if app.home_open || app.trash_open || app.library_open.is_some() {
         None
     } else {
         rows.get(app.selected)

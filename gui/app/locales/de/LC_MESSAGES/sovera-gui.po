@@ -374,3 +374,24 @@ msgstr "{} entfernen?"
 
 msgid "Only the saved location is removed. Nothing is deleted."
 msgstr "Nur der gespeicherte Ort wird entfernt. Es wird nichts gelöscht."
+
+msgid "LIBRARY"
+msgstr "MEDIATHEK"
+
+msgid "Library view"
+msgstr "Mediatheksansicht"
+
+msgid "Library item {}"
+msgstr "Mediathekselement {}"
+
+msgid "Open {} library"
+msgstr "{} in der Mediathek öffnen"
+
+msgid "{} is empty"
+msgstr "{} ist leer"
+
+msgid "Showing first {} items"
+msgstr "Es werden die ersten {} Elemente angezeigt"
+
+msgid "Path"
+msgstr "Pfad"

@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use sovera_core::roots::{NetworkLocation, RootAvailability, RootEntry, RootId, RootRoute};
-use sovera_core::{BehaviourConfig, Op, OperationPlan, OpsEngine};
+use sovera_core::{
+    BehaviourConfig, LibraryCollection, LibraryItem, LibraryPage, Op, OperationPlan, OpsEngine,
+};
 use sovera_vfs::{RemoveMode, TrashCaps, TrashEntry, VfsError, VfsPath};
 
 use crate::{GuiAction, GuiError, GuiSnapshot};
@@ -33,9 +35,80 @@ const HOME_STACK_ENTRY: &str = "sovera://home";
 /// without it ever becoming `root` or a tab entry.
 const TRASH_STACK_ENTRY: &str = "sovera://trash";
 
+/// Back/forward stack sentinel prefix for a Library collection view.
+///
+/// Like Home and Trash, a library collection is a view over a query,
+/// not a directory: the sentinel `sovera://library/<collection>`
+/// rides the same stacks, and `location_entry` emits it while a
+/// collection shows so Back/Forward restore the view (and re-query)
+/// without the sentinel ever becoming `root` or a tab entry.
+const LIBRARY_STACK_PREFIX: &str = "sovera://library/";
+
+/// The five desktop library collections in Home section order.
+pub(crate) const LIBRARY_COLLECTIONS: [LibraryCollection; 5] = [
+    LibraryCollection::Images,
+    LibraryCollection::Audio,
+    LibraryCollection::Videos,
+    LibraryCollection::Documents,
+    LibraryCollection::Recent,
+];
+
+/// Collection slug: the one vocabulary shared by the stack sentinel
+/// (`sovera://library/<slug>`), the Home row key
+/// (`library:<slug>`) and the dispatch protocol strings.
+pub(crate) fn library_collection_slug(collection: LibraryCollection) -> &'static str {
+    match collection {
+        LibraryCollection::Images => "images",
+        LibraryCollection::Audio => "audio",
+        LibraryCollection::Videos => "videos",
+        LibraryCollection::Documents => "documents",
+        LibraryCollection::Recent => "recent",
+    }
+}
+
+fn library_collection_for_slug(slug: &str) -> Option<LibraryCollection> {
+    match slug {
+        "images" => Some(LibraryCollection::Images),
+        "audio" => Some(LibraryCollection::Audio),
+        "videos" => Some(LibraryCollection::Videos),
+        "documents" => Some(LibraryCollection::Documents),
+        "recent" => Some(LibraryCollection::Recent),
+        _ => None,
+    }
+}
+
+/// Host-English label per collection (row captions, view title and
+/// status sentences; the localised section heading lives in Slint).
+pub(crate) fn library_collection_label(collection: LibraryCollection) -> &'static str {
+    match collection {
+        LibraryCollection::Images => "Images",
+        LibraryCollection::Audio => "Audio",
+        LibraryCollection::Videos => "Videos",
+        LibraryCollection::Documents => "Documents",
+        LibraryCollection::Recent => "Recent",
+    }
+}
+
+fn library_stack_entry(collection: LibraryCollection) -> String {
+    format!("sovera://library/{}", library_collection_slug(collection))
+}
+
+/// The collection a stack sentinel names, if `entry` is one.
+pub(crate) fn library_collection_for_stack_entry(entry: &str) -> Option<LibraryCollection> {
+    entry
+        .strip_prefix(LIBRARY_STACK_PREFIX)
+        .and_then(library_collection_for_slug)
+}
+
+/// The collection a Home library row key (`library:<slug>`) names.
+pub(crate) fn library_collection_for_key(key: &str) -> Option<LibraryCollection> {
+    key.strip_prefix("library:")
+        .and_then(library_collection_for_slug)
+}
+
 /// The Home landing sections, in visual order (Explorer desktop slice 1).
 ///
-/// One flattened enumeration of [`GuiApp::home_section_entries`] drives both
+/// One flattened enumeration of [`GuiApp::home_entries`] drives both
 /// the section models and Home keyboard navigation, so the highlighted row,
 /// the `j`/`k` clamp and `l`/Enter activation can never disagree about
 /// which entry a selection index names.
@@ -44,8 +117,25 @@ pub(crate) enum HomeSection {
     QuickAccess,
     Partitions,
     PrimaryFolders,
+    Library,
     Network,
     Trash,
+}
+
+/// One activatable Home entry: a catalogue root, or one library
+/// collection (collections are not roots and have no `RootId`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeActivation {
+    Root(RootId),
+    Library(LibraryCollection),
+}
+
+/// One Home entry as the face projects it: a borrowed catalogue root
+/// or an owned library collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeEntry<'a> {
+    Root(&'a RootEntry),
+    Library(LibraryCollection),
 }
 
 /// Fixed order of the primary user folders wherever they are listed
@@ -257,6 +347,30 @@ impl From<&TrashEntry> for TrashEntryView {
     }
 }
 
+/// Value-free mirror of one desktop library item: display fields
+/// plus the openable path. Unknown size/date stay `None` (the face
+/// renders an em dash, never a fabricated zero).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryItemView {
+    pub path: String,
+    pub name: String,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+    pub collection: LibraryCollection,
+}
+
+impl From<&LibraryItem> for LibraryItemView {
+    fn from(item: &LibraryItem) -> Self {
+        Self {
+            path: item.path.clone(),
+            name: item.name.clone(),
+            size: item.size,
+            modified: item.modified,
+            collection: item.collection,
+        }
+    }
+}
+
 /// A recycle-bin mutation queued by [`GuiApp::handle_action`] for the face
 /// wiring to run on a worker thread against the backend, then re-list into
 /// the mirror. Discard and empty are queued only after confirmation.
@@ -387,6 +501,22 @@ pub struct GuiApp {
     pub(crate) trash_confirm: Option<TrashConfirm>,
     /// Recycle-bin mutations queued for the face wiring to run off-thread.
     pub(crate) trash_commands: Vec<TrashCommand>,
+    /// The library collection whose view is showing, if any. Like
+    /// Home/Trash it is a view, not a directory: `root` keeps its
+    /// last directory value while it shows, and the back stack
+    /// carries the `sovera://library/<collection>` sentinel.
+    pub(crate) library_open: Option<LibraryCollection>,
+    /// Mirror of the open collection's last worker page, seeded by
+    /// the face wiring (never listed on the UI thread).
+    pub(crate) library_entries: Vec<LibraryItemView>,
+    /// Whether a library query is in flight (the loading state).
+    pub(crate) library_loading: bool,
+    /// The face wiring owes the mirror a fresh query on a worker.
+    pub(crate) library_stale: bool,
+    /// The last query failure, kept distinct from the empty state.
+    pub(crate) library_error: Option<String>,
+    /// Whether the mirrored page is partial (scan/limit truncated).
+    pub(crate) library_truncated: bool,
     /// Behaviour toggles seeded by the face wiring from the on-disk
     /// config. `trash_by_default` and `confirm_permanent_delete`
     /// drive delete policy; the core defaults stand until seeded.
@@ -450,6 +580,12 @@ impl GuiApp {
             trash_error: None,
             trash_confirm: None,
             trash_commands: Vec::new(),
+            library_open: None,
+            library_entries: Vec::new(),
+            library_loading: false,
+            library_stale: false,
+            library_error: None,
+            library_truncated: false,
             behaviour: BehaviourConfig::default(),
             remove_commands: Vec::new(),
             remove_confirm: None,
@@ -468,10 +604,11 @@ impl GuiApp {
         let target = parsed.as_str().to_owned();
         self.back.clear();
         self.forward.clear();
-        // An explicit root is a directory view, never the Home landing
-        // or the Recycle Bin view.
+        // An explicit root is a directory view, never the Home landing,
+        // the Recycle Bin view or a library collection view.
         self.home_open = false;
         self.trash_open = false;
+        self.library_open = None;
         self.clear_confirms();
         self.set_current_root(target, "Root");
         Ok(())
@@ -628,6 +765,87 @@ impl GuiApp {
         self.trash_confirm.as_ref()
     }
 
+    /// The library collection currently showing, if any.
+    pub fn library_open(&self) -> Option<LibraryCollection> {
+        self.library_open
+    }
+
+    /// The mirrored entries of the open collection's last page.
+    pub fn library_entries(&self) -> &[LibraryItemView] {
+        &self.library_entries
+    }
+
+    /// Whether a library query is in flight (the loading state).
+    pub fn library_loading(&self) -> bool {
+        self.library_loading
+    }
+
+    /// Whether the face wiring owes the mirror a fresh query.
+    pub fn library_stale(&self) -> bool {
+        self.library_stale
+    }
+
+    /// The last query failure, distinct from the empty state.
+    pub fn library_error(&self) -> Option<&str> {
+        self.library_error.as_deref()
+    }
+
+    /// Whether the mirrored page is partial (truncated).
+    pub fn library_truncated(&self) -> bool {
+        self.library_truncated
+    }
+
+    /// Applies one worker page for `collection`. Returns `false`
+    /// (and changes nothing) when that collection is no longer the
+    /// open view — a late page must never overwrite the status or
+    /// rows of wherever the user has since navigated. Loading,
+    /// empty and truncated outcomes each get their own status
+    /// sentence, so none masquerades as another.
+    pub fn set_library_page(&mut self, collection: LibraryCollection, page: LibraryPage) -> bool {
+        if self.library_open != Some(collection) {
+            return false;
+        }
+        let count = page.items.len();
+        self.library_entries = page.items.iter().map(LibraryItemView::from).collect();
+        self.library_truncated = page.truncated;
+        self.library_loading = false;
+        self.library_stale = false;
+        self.library_error = None;
+        self.clamp_selected(self.library_entries.len());
+        let label = library_collection_label(collection);
+        self.status = if self.library_entries.is_empty() {
+            format!("{label} is empty")
+        } else if self.library_truncated {
+            format!("Showing first {count} items")
+        } else {
+            format!("{label}: {count} items")
+        };
+        true
+    }
+
+    /// Records a query failure for `collection`, under the same
+    /// still-open guard as [`GuiApp::set_library_page`]: the error
+    /// state is distinct from empty and never overwrites a view the
+    /// user has since left.
+    pub fn set_library_error(
+        &mut self,
+        collection: LibraryCollection,
+        error: impl Into<String>,
+    ) -> bool {
+        if self.library_open != Some(collection) {
+            return false;
+        }
+        let error = error.into();
+        self.library_loading = false;
+        self.library_stale = false;
+        self.status = format!(
+            "Cannot load {}: {error}",
+            library_collection_label(collection)
+        );
+        self.library_error = Some(error);
+        true
+    }
+
     /// Saved network locations in catalogue order (Network singleton
     /// first is a separate localised sidebar button, so this lists
     /// only the locations themselves). The sidebar renders them under
@@ -655,19 +873,20 @@ impl GuiApp {
     }
 
     /// Home sections in visual order: Quick Access (bookmarked roots),
-    /// Partitions (volumes), Primary folders (fixed order), Network,
-    /// Trash. This single enumeration backs the Home section models, the
-    /// keyboard clamp and Enter activation, so they cannot drift apart.
-    pub(crate) fn home_section_entries(&self) -> Vec<(HomeSection, &RootEntry)> {
-        let mut entries: Vec<(HomeSection, &RootEntry)> = Vec::new();
+    /// Partitions (volumes), Primary folders (fixed order), Library
+    /// (the five collections), Network, Trash. This single enumeration
+    /// backs the Home section models, the keyboard clamp and Enter
+    /// activation, so they cannot drift apart.
+    pub(crate) fn home_entries(&self) -> Vec<(HomeSection, HomeEntry<'_>)> {
+        let mut entries: Vec<(HomeSection, HomeEntry<'_>)> = Vec::new();
         for entry in &self.roots {
             if entry.bookmarked {
-                entries.push((HomeSection::QuickAccess, entry));
+                entries.push((HomeSection::QuickAccess, HomeEntry::Root(entry)));
             }
         }
         for entry in &self.roots {
             if matches!(entry.id, RootId::Volume { .. }) {
-                entries.push((HomeSection::Partitions, entry));
+                entries.push((HomeSection::Partitions, HomeEntry::Root(entry)));
             }
         }
         let mut primaries: Vec<(usize, &RootEntry)> = self
@@ -680,28 +899,66 @@ impl GuiApp {
         for (order, entry) in primaries {
             if !seen.contains(&order) {
                 seen.push(order);
-                entries.push((HomeSection::PrimaryFolders, entry));
+                entries.push((HomeSection::PrimaryFolders, HomeEntry::Root(entry)));
             }
+        }
+        for collection in LIBRARY_COLLECTIONS {
+            entries.push((HomeSection::Library, HomeEntry::Library(collection)));
         }
         for entry in &self.roots {
             if matches!(entry.id, RootId::Network | RootId::NetworkLocation { .. }) {
-                entries.push((HomeSection::Network, entry));
+                entries.push((HomeSection::Network, HomeEntry::Root(entry)));
             }
         }
         for entry in &self.roots {
             if matches!(entry.id, RootId::Trash) {
-                entries.push((HomeSection::Trash, entry));
+                entries.push((HomeSection::Trash, HomeEntry::Root(entry)));
             }
         }
         entries
     }
 
-    /// Root ids in Home visual order, for keyboard navigation (`j`/`k`
-    /// clamp and `l`/Enter activation on the Home view).
-    pub fn home_root_ids(&self) -> Vec<RootId> {
-        self.home_section_entries()
+    /// Catalogue-root Home entries in visual order (the Library
+    /// collections excluded). Kept for callers that only walk roots;
+    /// Home keyboard navigation uses [`GuiApp::home_activations`],
+    /// whose indices also cover the Library rows.
+    pub(crate) fn home_section_entries(&self) -> Vec<(HomeSection, &RootEntry)> {
+        self.home_entries()
             .into_iter()
-            .map(|(_, entry)| entry.id.clone())
+            .filter_map(|(section, entry)| match entry {
+                HomeEntry::Root(root) => Some((section, root)),
+                HomeEntry::Library(_) => None,
+            })
+            .collect()
+    }
+
+    /// Activatable Home entries in visual order (roots and library
+    /// collections interleaved by section), for keyboard navigation
+    /// (`j`/`k` clamp and `l`/Enter activation on the Home view).
+    pub fn home_activations(&self) -> Vec<HomeActivation> {
+        self.home_entries()
+            .into_iter()
+            .map(|(_, entry)| match entry {
+                HomeEntry::Root(root) => HomeActivation::Root(root.id.clone()),
+                HomeEntry::Library(collection) => HomeActivation::Library(collection),
+            })
+            .collect()
+    }
+
+    /// The activatable Home entry at `index`, if any.
+    pub fn home_activation_at(&self, index: usize) -> Option<HomeActivation> {
+        self.home_activations().get(index).cloned()
+    }
+
+    /// Root ids in Home visual order (Library collections excluded),
+    /// for callers that only walk catalogue roots.
+    pub fn home_root_ids(&self) -> Vec<RootId> {
+        self.home_entries()
+            .into_iter()
+            .filter_map(|(_, entry)| match entry {
+                HomeEntry::Root(root) => Some(root.id.clone()),
+                HomeEntry::Library(_) => None,
+            })
             .collect()
     }
 
@@ -980,12 +1237,15 @@ impl GuiApp {
                     self.forward.clear();
                     self.home_open = true;
                     self.trash_open = false;
+                    self.library_open = None;
                     self.clear_confirms();
                     self.selected = 0;
                     self.marks.clear();
                     self.status = String::from("Home");
                 }
             }
+            GuiAction::OpenLibrary(collection) => self.open_library_view(collection, "Open"),
+            GuiAction::OpenLibraryItem(index) => self.open_library_item_at(index),
             GuiAction::OpenTrash => self.open_trash_view("Open"),
             GuiAction::RestoreTrash(index) => self.restore_trash_at(index),
             GuiAction::DiscardTrash(index) => self.request_discard_at(index),
@@ -1006,7 +1266,7 @@ impl GuiApp {
             GuiAction::ConfirmRemoveNetworkLocation => self.confirm_remove_network_location(),
             GuiAction::CancelRemoveNetworkLocation => self.cancel_remove_network_location(),
             GuiAction::Up => {
-                if self.home_open || self.trash_open {
+                if self.home_open || self.trash_open || self.library_open.is_some() {
                     // Home has no parent directory; say so instead of
                     // silently listing the startup root.
                     self.status = String::from("Already at the top level");
@@ -1031,9 +1291,12 @@ impl GuiApp {
                         self.show_home("Back");
                     } else if previous == TRASH_STACK_ENTRY {
                         self.show_trash("Back");
+                    } else if let Some(collection) = library_collection_for_stack_entry(&previous) {
+                        self.show_library(collection, "Back");
                     } else {
                         self.home_open = false;
                         self.trash_open = false;
+                        self.library_open = None;
                         self.clear_confirms();
                         self.set_current_root(previous, "Back");
                     }
@@ -1048,9 +1311,12 @@ impl GuiApp {
                         self.show_home("Forward");
                     } else if next == TRASH_STACK_ENTRY {
                         self.show_trash("Forward");
+                    } else if let Some(collection) = library_collection_for_stack_entry(&next) {
+                        self.show_library(collection, "Forward");
                     } else {
                         self.home_open = false;
                         self.trash_open = false;
+                        self.library_open = None;
                         self.clear_confirms();
                         self.set_current_root(next, "Forward");
                     }
@@ -1168,11 +1434,14 @@ impl GuiApp {
         }
     }
 
-    /// The stack entry naming the current location: the trash sentinel
+    /// The stack entry naming the current location: the library
+    /// sentinel while a collection view shows, the trash sentinel
     /// while the Recycle Bin view shows, the Home sentinel while the
     /// Home view shows, otherwise the current root.
     fn location_entry(&self) -> String {
-        if self.trash_open {
+        if let Some(collection) = self.library_open {
+            library_stack_entry(collection)
+        } else if self.trash_open {
             String::from(TRASH_STACK_ENTRY)
         } else if self.home_open {
             String::from(HOME_STACK_ENTRY)
@@ -1188,6 +1457,7 @@ impl GuiApp {
     fn show_home(&mut self, verb: &str) {
         self.home_open = true;
         self.trash_open = false;
+        self.library_open = None;
         self.clear_confirms();
         self.selected = 0;
         self.marks.clear();
@@ -1217,12 +1487,68 @@ impl GuiApp {
     fn show_trash(&mut self, verb: &str) {
         self.trash_open = true;
         self.home_open = false;
+        self.library_open = None;
         self.clear_confirms();
         self.trash_loading = true;
         self.trash_stale = true;
         self.selected = 0;
         self.marks.clear();
         self.status = format!("{verb}: Recycle Bin");
+    }
+
+    /// Opens one library collection view, pushing the current
+    /// location (Home sentinel, trash sentinel, library sentinel or
+    /// directory root) so Back returns to exactly where the user came
+    /// from. Re-opening the showing collection simply marks the
+    /// mirror stale for a worker refresh.
+    fn open_library_view(&mut self, collection: LibraryCollection, verb: &str) {
+        if self.library_open == Some(collection) {
+            self.library_loading = true;
+            self.library_stale = true;
+            self.status = format!("{verb}: {}", library_collection_label(collection));
+            return;
+        }
+        self.back.push(self.location_entry());
+        self.forward.clear();
+        self.show_library(collection, verb);
+    }
+
+    /// Shows one collection view after an open or a Back/Forward pop
+    /// landed on its sentinel. The mirror is cleared and marked
+    /// stale so the face queries on a worker thread; a previous
+    /// collection's items are never shown under the new title.
+    /// `root` keeps its last directory value, exactly as Home does.
+    fn show_library(&mut self, collection: LibraryCollection, verb: &str) {
+        self.library_open = Some(collection);
+        self.home_open = false;
+        self.trash_open = false;
+        self.clear_confirms();
+        self.library_loading = true;
+        self.library_stale = true;
+        self.library_error = None;
+        self.library_truncated = false;
+        self.library_entries.clear();
+        self.selected = 0;
+        self.marks.clear();
+        self.status = format!("{verb}: {}", library_collection_label(collection));
+    }
+
+    /// Opens the mirrored library item at `index` through the
+    /// ordinary open-by-path navigation. The library sentinel rides
+    /// the back stack (`navigate_to` pushes `location_entry`), so
+    /// Back returns to this collection view.
+    fn open_library_item_at(&mut self, index: usize) {
+        if self.library_open.is_none() {
+            self.status = String::from("Library is not open");
+            return;
+        }
+        let Some(item) = self.library_entries.get(index) else {
+            self.status = String::from("No library item selected");
+            return;
+        };
+        let path = item.path.clone();
+        self.selected = index;
+        self.navigate_to(path, "Open");
     }
 
     /// Queues a restore for the entry at `index`. Restore is reversible,
@@ -1312,7 +1638,7 @@ impl GuiApp {
     ///   permanent-deletion confirmation is armed instead; confirming
     ///   re-plans with `permanent_confirmed = true`.
     pub fn request_remove(&mut self, paths: Vec<String>, caps: TrashCaps) {
-        if self.trash_open || self.home_open || paths.is_empty() {
+        if self.trash_open || self.home_open || self.library_open.is_some() || paths.is_empty() {
             self.status = String::from("No file selected to delete");
             return;
         }
@@ -1517,7 +1843,8 @@ impl GuiApp {
         // is still a real navigation (a volume may root at "/"), so the
         // already-there short-circuit only applies inside the directory
         // view.
-        if target == self.root && !self.home_open && !self.trash_open {
+        if target == self.root && !self.home_open && !self.trash_open && self.library_open.is_none()
+        {
             self.status = format!("{verb}: already at {target}");
             return;
         }
@@ -1525,6 +1852,7 @@ impl GuiApp {
         self.forward.clear();
         self.home_open = false;
         self.trash_open = false;
+        self.library_open = None;
         self.clear_confirms();
         self.set_current_root(target, verb);
     }
@@ -1626,8 +1954,10 @@ impl GuiApp {
     }
 
     fn set_current_root(&mut self, target: String, verb: &str) {
-        // A directory root is neither the Home landing nor the bin.
+        // A directory root is neither the Home landing, the bin nor
+        // a library collection view.
         self.trash_open = false;
+        self.library_open = None;
         self.clear_confirms();
         self.root = target.clone();
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1836,6 +2166,143 @@ mod tests {
             snapshot.status.contains("Videos") && snapshot.status.contains("not found"),
             "an unseeded catalogue must explain itself: {}",
             snapshot.status
+        );
+    }
+
+    fn library_page(items: Vec<LibraryItem>, truncated: bool) -> LibraryPage {
+        LibraryPage {
+            items,
+            truncated,
+            skipped_errors: 0,
+        }
+    }
+
+    fn library_item(name: &str, path: &str) -> LibraryItem {
+        LibraryItem {
+            path: String::from(path),
+            name: String::from(name),
+            size: Some(12),
+            modified: Some(1_700_000_000),
+            collection: LibraryCollection::Images,
+        }
+    }
+
+    #[test]
+    fn library_open_item_and_back_roundtrip_through_the_sentinel() {
+        let mut app = GuiApp::new().unwrap();
+        assert!(app.home_open());
+
+        app.handle_action(GuiAction::OpenLibrary(LibraryCollection::Images));
+        assert_eq!(app.library_open(), Some(LibraryCollection::Images));
+        assert!(!app.home_open());
+        assert!(app.library_loading() && app.library_stale());
+        assert_eq!(app.snapshot_state().status, "Open: Images");
+        assert_eq!(
+            library_collection_for_stack_entry("sovera://library/images"),
+            Some(LibraryCollection::Images)
+        );
+
+        assert!(app.set_library_page(
+            LibraryCollection::Images,
+            library_page(
+                vec![library_item("cat.jpg", "/home/test/Pictures/cat.jpg")],
+                false
+            ),
+        ));
+        assert_eq!(app.snapshot_state().status, "Images: 1 items");
+
+        // Opening an item navigates by its path; Back returns to the
+        // collection view (re-querying), then Back again to Home.
+        app.handle_action(GuiAction::OpenLibraryItem(0));
+        assert_eq!(app.library_open(), None);
+        assert_eq!(app.snapshot_state().root, "/home/test/Pictures/cat.jpg");
+
+        app.handle_action(GuiAction::Back);
+        assert_eq!(app.library_open(), Some(LibraryCollection::Images));
+        assert!(app.library_entries().is_empty(), "the view re-queries");
+        assert!(app.library_stale());
+
+        app.handle_action(GuiAction::Back);
+        assert!(app.home_open(), "Back from the collection returns to Home");
+        assert_eq!(app.library_open(), None);
+
+        // OpenLibraryItem outside the view explains itself.
+        app.handle_action(GuiAction::OpenLibraryItem(0));
+        assert_eq!(app.snapshot_state().status, "Library is not open");
+    }
+
+    #[test]
+    fn library_page_states_are_distinct_and_guarded_by_collection() {
+        let mut app = GuiApp::new().unwrap();
+        app.handle_action(GuiAction::OpenLibrary(LibraryCollection::Audio));
+
+        // A page for another collection is dropped whole.
+        assert!(!app.set_library_page(
+            LibraryCollection::Images,
+            library_page(vec![library_item("cat.jpg", "/x/cat.jpg")], false),
+        ));
+        assert!(app.library_entries().is_empty());
+        assert_eq!(app.snapshot_state().status, "Open: Audio");
+
+        // Empty, truncated and error are three different sentences.
+        assert!(app.set_library_page(LibraryCollection::Audio, library_page(vec![], false)));
+        assert_eq!(app.snapshot_state().status, "Audio is empty");
+        assert!(app.set_library_page(
+            LibraryCollection::Audio,
+            library_page(
+                vec![
+                    library_item("a.mp3", "/x/a.mp3"),
+                    library_item("b.mp3", "/x/b.mp3"),
+                ],
+                true,
+            ),
+        ));
+        assert_eq!(app.snapshot_state().status, "Showing first 2 items");
+        assert!(app.library_truncated());
+        assert!(app.set_library_error(LibraryCollection::Audio, "disk gone"));
+        assert_eq!(app.snapshot_state().status, "Cannot load Audio: disk gone");
+        assert_eq!(app.library_error(), Some("disk gone"));
+        assert!(!app.library_loading());
+    }
+
+    #[test]
+    fn home_activations_place_library_between_primaries_and_network() {
+        let mut app = app_with_roots(vec![
+            root_entry(
+                RootId::Desktop,
+                "Desktop",
+                Some("/home/test/Desktop"),
+                RootAvailability::Ready,
+            ),
+            root_entry(RootId::Network, "Network", None, RootAvailability::Ready),
+            root_entry(RootId::Trash, "Recycle Bin", None, RootAvailability::Ready),
+        ]);
+        let activations = app.home_activations();
+        assert_eq!(activations[0], HomeActivation::Root(RootId::Desktop));
+        assert_eq!(
+            activations[1..6],
+            [
+                HomeActivation::Library(LibraryCollection::Images),
+                HomeActivation::Library(LibraryCollection::Audio),
+                HomeActivation::Library(LibraryCollection::Videos),
+                HomeActivation::Library(LibraryCollection::Documents),
+                HomeActivation::Library(LibraryCollection::Recent),
+            ]
+        );
+        assert_eq!(activations[6], HomeActivation::Root(RootId::Network));
+        assert_eq!(activations[7], HomeActivation::Root(RootId::Trash));
+        assert_eq!(
+            app.home_activation_at(3),
+            Some(HomeActivation::Library(LibraryCollection::Videos))
+        );
+        // The roots-only view keeps its pre-Library meaning.
+        assert_eq!(
+            app.home_root_ids(),
+            vec![RootId::Desktop, RootId::Network, RootId::Trash]
+        );
+        assert_eq!(
+            library_collection_for_key("library:recent"),
+            Some(LibraryCollection::Recent)
         );
     }
 }

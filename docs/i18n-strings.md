@@ -303,6 +303,41 @@ label values are unchanged.
     Rust-face externalisation (ADR-0018 D1C); protocol clients for
     non-`file` schemes remain future backend work (locations for
     them explain themselves via core's unsupported-protocol denial).
+- **2026-12-12 — break-glass: Explorer desktop Library slice (slice 4
+  frontend half) — 7 new msgids (catalogues 122 → 129), `gui/app/src`
+  586 → 665.**
+  - File(s): `gui/app/ui/app.slint` (HomeView LIBRARY section,
+    LibraryHomeRow, LibraryView/LibraryRowView, WorkArea/AppWindow
+    library state), `gui/app/src/state.rs`, `gui/app/src/lib.rs`,
+    `gui/app/src/preview.rs` (library mirror, collection actions,
+    sentinel stack, worker query and single-flight drive, Home
+    activations, status sentences, in-file tests),
+    `gui/app/tests/library.rs` (not counted: outside `src/`),
+    `gui/app/locales/{en,de,fr,es,zh-CN}/LC_MESSAGES/sovera-gui.po`
+    (pseudo regenerated with `packaging/i18n/pseudo_localize.py`).
+  - String(s): new msgids `LIBRARY`, `Library view`, `Library item {}`,
+    `Open {} library`, `{} is empty`, `Showing first {} items`, `Path`
+    — en msgid == msgstr; de/fr/es/zh-CN authored for all seven. The
+    Slint tree now carries 118 distinct `@tr` msgids against 129
+    catalogue entries. The Loading (`Loading…`) and error
+    (`Cannot load items`) sentences reuse the mobile Library slice
+    msgids 113/114. Rust-face literals added: library status
+    sentences ("… is empty", "Showing first … items", "Cannot load
+    …: …", "Library is not open" — the existing host-literal status
+    pattern), collection slugs/labels/glyphs, dispatch protocol
+    strings, and state-machine test fixtures, all counted alike
+    (see counting note above).
+  - Justification: Explorer slice 4 (02 §S3 desktop half + 01
+    FR-LIB desktop application) replaces the placeholder-free Home
+    with a real Library section and a paged collection view —
+    loading, error, empty and truncated states are distinct new
+    user-visible strings that must be `@tr` msgids in all
+    catalogues, and the Home activations necessarily widen the
+    counted Rust face. Counted with
+    `check_string_freeze.py --print-counts`; appendix updated to
+    match.
+  - Follow-up: host status sentences stay English-only until the M7
+    Rust-face externalisation (ADR-0018 D1C).
 - **Break-glass format** (append-only, newest last):
 
   ```text
@@ -439,6 +474,13 @@ label values are unchanged.
 | 120 | `Save` | add-dialog save button text/label | 1542, 1544 |
 | 121 | `Remove {}?` | saved-location removal confirmation title + accessible-label | 1574, 1580 |
 | 122 | `Only the saved location is removed. Nothing is deleted.` | saved-location removal confirmation body text | 1587 |
+| 123 | `LIBRARY` | Home section heading (added 2026-12-12 break-glass, Explorer desktop Library slice) | HomeView |
+| 124 | `Library view` | accessible-label, LibraryView container | LibraryView |
+| 125 | `Library item {}` | accessible-label, library row container | LibraryRowView |
+| 126 | `Open {} library` | accessible-label, Home library collection rows (qualified name, 03 §5.1 D6) | LibraryHomeRow |
+| 127 | `{} is empty` | LibraryView empty state text | LibraryView |
+| 128 | `Showing first {} items` | LibraryView truncated-page note | LibraryView |
+| 129 | `Path` | LibraryView path column header | LibraryView |
 
 ## Excluded (not msgids, with reasons)
 
@@ -461,4 +503,4 @@ fails if a count *increases* without a break-glass entry above.
 |---|---|
 | crates/sovera-term/src | 1212 |
 | crates/sovera-tui/src | 283 |
-| gui/app/src | 586 |
+| gui/app/src | 665 |

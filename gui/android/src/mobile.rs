@@ -21,6 +21,7 @@ use sovera_core::{
 use sovera_gui::{ExtView, GuiAction, GuiApp, GuiError, GuiSnapshot, theme_tokens};
 use sovera_vfs::VfsBackend;
 
+use crate::seams::{InstalledApp, SystemEntry, SystemEntryState};
 use crate::{ExtensionRow, FileRow, MobileWindow, RootRow, SoveraTheme};
 
 /// SAF backend installed by the JNI bridge for `content://` roots.
@@ -930,11 +931,22 @@ struct MobileCatalogue {
     /// entry is excluded on Android), so this row is synthesised
     /// here from the primary volume path.
     downloads: Option<String>,
+    /// Installed-apps snapshot for the Apps drill-in, fetched lazily
+    /// through the bridge facade (`FacadeState::installed_apps`) at
+    /// startup seeding. Empty on host builds (no JNI) and when the
+    /// payload could not be read: the Apps list then renders its
+    /// honest empty state instead of fabricated rows.
+    apps: Vec<InstalledApp>,
+    /// Curated System catalogue snapshot for the System drill-in,
+    /// fetched the same way (`FacadeState::system_entries`).
+    system: Vec<SystemEntry>,
 }
 
 static CATALOGUE: Mutex<MobileCatalogue> = Mutex::new(MobileCatalogue {
     roots: Vec::new(),
     downloads: None,
+    apps: Vec::new(),
+    system: Vec::new(),
 });
 
 /// Installs the startup catalogue, probing Downloads existence once
@@ -942,10 +954,16 @@ static CATALOGUE: Mutex<MobileCatalogue> = Mutex::new(MobileCatalogue {
 /// refresh tick — 01 FR-NFR-01). Availability is a launch-time
 /// snapshot for this slice; a listing that later fails still surfaces
 /// through the existing listing-error path.
-fn install_catalogue(roots: Vec<RootEntry>) -> MobileCatalogue {
+fn install_catalogue(
+    roots: Vec<RootEntry>,
+    apps: Vec<InstalledApp>,
+    system: Vec<SystemEntry>,
+) -> MobileCatalogue {
     let catalogue = MobileCatalogue {
         downloads: probe_downloads(&roots),
         roots,
+        apps,
+        system,
     };
     match CATALOGUE.lock() {
         Ok(mut slot) => *slot = catalogue.clone(),
@@ -959,6 +977,38 @@ fn current_catalogue() -> MobileCatalogue {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone()
+}
+
+/// The canonical `state.db` path beside the config document, mirroring
+/// the desktop face's `state_db_path` in `sovera_gui::lib`: saved
+/// network locations live in the core store, and the mobile face must
+/// read the same store shape the desktop face writes.
+fn mobile_state_db_path() -> std::path::PathBuf {
+    let config_dir = sovera_core::config::default_path()
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from(".sovera"));
+    config_dir.join("state.db")
+}
+
+/// Merges the core store's saved network locations into the startup
+/// catalogue (mobile slice 8 frontend half): the bridge catalogue is
+/// `discover_roots()` merged with the volumes snapshot only, and
+/// saved locations live in the store, so the mobile seeding applies
+/// core's `merge_network_locations` here — the same merge the
+/// desktop face performs in `seed_roots_with_store`. Best-effort:
+/// a store that cannot be opened (or read) leaves the plain
+/// catalogue standing and logs data-free (never a URI or path).
+fn seed_network_locations(roots: Vec<RootEntry>) -> Vec<RootEntry> {
+    let locations = sovera_core::Store::open(&mobile_state_db_path())
+        .and_then(|store| store.list_network_locations());
+    match locations {
+        Ok(locations) => sovera_core::merge_network_locations(roots, &locations),
+        Err(_) => {
+            eprintln!("sovera-gui-android: saved network locations unavailable; continuing");
+            roots
+        }
+    }
 }
 
 /// The path the synthesised Downloads row derives from: the primary
@@ -1102,10 +1152,11 @@ fn downloads_row(catalogue: &MobileCatalogue) -> RootRow {
 
 /// Local-tab landing rows in the brief's order: main storage, then
 /// secondary volumes, app storage, Downloads, `Android/data`,
-/// `Android/obb`, the honest System/Apps placeholders (slice 7,
-/// 06-synthesis — no `RootId` exists for them yet, and no listing is
-/// faked), and finally the Recycle Bin row (status-only until the
-/// Android recycle slice; the mobile trash view is a later slice).
+/// `Android/obb`, System and Apps (slice 7 — no `RootId` exists for
+/// either, so each drills into its own sentinel-trail list instead
+/// of a catalogue listing), and finally the Recycle Bin row
+/// (status-only until the Android recycle slice; the mobile trash
+/// view is a later slice).
 fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
     let find = |id: &RootId| catalogue.roots.iter().find(|entry| &entry.id == id);
     let mut rows = Vec::new();
@@ -1133,13 +1184,13 @@ fn local_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
         "mobile-system",
         "System",
         "⚙",
-        "Not available yet",
+        "System folders — read-only where the OS requires",
     ));
     rows.push(synthesised_row(
         "mobile-apps",
         "Apps",
         "⊞",
-        "Not available yet",
+        "Installed applications",
     ));
     match find(&RootId::Trash) {
         Some(entry) => rows.push(catalogue_row(entry, Some("Not available yet"))),
@@ -1182,11 +1233,38 @@ fn library_entry_rows() -> Vec<RootRow> {
     .collect()
 }
 
-/// Network-tab landing rows: the single catalogue Network entry when
-/// present. Catalogue-only this phase (02 §6) — no LAN discovery, no
-/// protocol client, no fake neighbourhood (01 FR-NET-04).
+/// One saved network location as a Network-tab row: the stored label
+/// with the URI as its subline (mirroring the desktop `root_row`
+/// projection — the URI is what identifies the place) and the shared
+/// network glyph. Both `path_text` and `detail_text` carry the URI:
+/// the mobile row renders the detail first, so the URI is the visible
+/// subline for every scheme, `Ready` and unsupported alike.
+fn network_location_row(entry: &RootEntry) -> RootRow {
+    let uri = match &entry.id {
+        RootId::NetworkLocation { uri } => uri.clone(),
+        _ => entry.path.clone().unwrap_or_default(),
+    };
+    RootRow {
+        id_key: SharedString::from(sovera_gui::root_id_key(&entry.id).as_str()),
+        label: SharedString::from(entry.label.as_str()),
+        glyph: SharedString::from(glyph_for_root(&entry.id)),
+        path_text: SharedString::from(uri.as_str()),
+        detail_text: SharedString::from(uri.as_str()),
+        has_capacity: false,
+        used_fraction: 0.0,
+        selected: false,
+    }
+}
+
+/// Network-tab landing rows (01 FR-NET-01/02): the catalogue Network
+/// singleton first (status-only here — the row itself is the landing
+/// header of this tab), then one row per saved network location in
+/// catalogue order. No LAN discovery and no protocol client (01
+/// FR-NET-04): a `file://` location opens its resolved local path,
+/// every other scheme explains itself on activation. Add/remove
+/// management stays desktop-only in this slice.
 fn network_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
-    match catalogue
+    let mut rows = match catalogue
         .roots
         .iter()
         .find(|entry| entry.id == RootId::Network)
@@ -1198,7 +1276,13 @@ fn network_entry_rows(catalogue: &MobileCatalogue) -> Vec<RootRow> {
             "◎",
             "Not available yet",
         )],
+    };
+    for entry in &catalogue.roots {
+        if matches!(entry.id, RootId::NetworkLocation { .. }) {
+            rows.push(network_location_row(entry));
+        }
     }
+    rows
 }
 
 /// Entry rows for one tab's landing, search-filtered by label (the
@@ -1223,6 +1307,343 @@ fn entry_rows(
         row.selected = index == selected;
     }
     rows
+}
+
+/// Trail sentinels for the Local tab's two drill-in lists (Apps and
+/// System, slice 7). Like the Library collection sentinels they are
+/// never filesystem roots: `set_root` must never be called with one,
+/// and back/tab-switch handling restores the list view instead.
+/// Popping a sentinel lands on the Local entry list, exactly like
+/// popping a one-deep directory trail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSentinel {
+    Apps,
+    System,
+}
+
+impl LocalSentinel {
+    fn trail_entry(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::System => "system",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Apps => "Apps",
+            Self::System => "System",
+        }
+    }
+}
+
+fn local_sentinel_for_trail(entry: &str) -> Option<LocalSentinel> {
+    match entry {
+        "apps" => Some(LocalSentinel::Apps),
+        "system" => Some(LocalSentinel::System),
+        _ => None,
+    }
+}
+
+fn push_local_sentinel(nav: &mut MobileNav, sentinel: LocalSentinel) {
+    let entry = sentinel.trail_entry().to_owned();
+    if nav.slot().trail.last() != Some(&entry) {
+        nav.slot_mut().trail.push(entry);
+    }
+}
+
+/// Opens one Local sentinel list from its landing row. Outside the
+/// Local tab (unreachable in the UI) it explains itself instead of
+/// pushing a sentinel onto another tab's trail.
+fn activate_local_sentinel(app: &mut GuiApp, nav: &mut MobileNav, sentinel: LocalSentinel) {
+    if nav.active != MobileTab::Local {
+        app.set_status(format!(
+            "{} is in the Local tab",
+            sentinel.label()
+        ));
+        return;
+    }
+    push_local_sentinel(nav, sentinel);
+    app.set_status(sentinel.label());
+}
+
+/// The installed apps as the Apps list shows them under `search`
+/// (label or package, case-insensitive — the existing mobile search
+/// behaviour, applied to both visible fields).
+fn app_visible_apps(apps: &[InstalledApp], search: &str) -> Vec<InstalledApp> {
+    let needle = search.to_lowercase();
+    apps.iter()
+        .filter(|app| {
+            needle.is_empty()
+                || app.label.to_lowercase().contains(&needle)
+                || app.package.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Apps drill-in rows: label with the package as its subline. The
+/// dispatch key carries the package (`mobile-app:<package>`) so a
+/// search-filtered row still names exactly one app.
+fn app_entry_rows(apps: &[InstalledApp], search: &str, selected: usize) -> Vec<RootRow> {
+    app_visible_apps(apps, search)
+        .iter()
+        .enumerate()
+        .map(|(index, app)| RootRow {
+            id_key: SharedString::from(format!("mobile-app:{}", app.package).as_str()),
+            label: SharedString::from(app.label.as_str()),
+            glyph: SharedString::from("⊞"),
+            path_text: SharedString::from(app.data_rel.as_str()),
+            detail_text: SharedString::from(app.package.as_str()),
+            has_capacity: false,
+            used_fraction: 0.0,
+            selected: index == selected,
+        })
+        .collect()
+}
+
+/// The seed path one app tap would grant or open: the primary volume
+/// path joined with the app's relative `Android/data/<package>`
+/// path (the bridge payload stays relative; the volume path is
+/// prepended here, never fabricated).
+fn app_seed_path(primary: &str, app: &InstalledApp) -> String {
+    format!(
+        "{}/{}",
+        primary.trim_end_matches('/'),
+        app.data_rel.trim_start_matches('/')
+    )
+}
+
+/// What tapping one app row does, decided purely from the app, the
+/// known primary volume path and whether a read grant for the
+/// `android-data` catalogue root is already held. Unit-tested
+/// without any JNI or facade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppActivation {
+    /// A read grant is already held: open the seeded path through
+    /// the ordinary open flow (its listing error, if any, is honest).
+    OpenPath(String),
+    /// No read grant: launch the seeded SAF tree picker for the
+    /// app's folder (the existing grant flow).
+    RequestGrant { label: String, seed: String },
+    /// No primary volume path is known, so no honest seed exists.
+    NoPrimaryPath { label: String },
+}
+
+fn app_activation_for(
+    app: &InstalledApp,
+    primary: Option<&str>,
+    has_read: bool,
+) -> AppActivation {
+    let Some(primary) = primary else {
+        return AppActivation::NoPrimaryPath {
+            label: app.label.clone(),
+        };
+    };
+    let seed = app_seed_path(primary, app);
+    if has_read {
+        AppActivation::OpenPath(seed)
+    } else {
+        AppActivation::RequestGrant {
+            label: app.label.clone(),
+            seed,
+        }
+    }
+}
+
+/// Launches the seeded tree-grant picker for one app folder via the
+/// facade (Android). Returns whether the picker launched; the seed
+/// is a filesystem path handed to Java, which builds the tree URI —
+/// opaque URIs never enter this crate's strings or logs (SAF-3).
+#[cfg(target_os = "android")]
+fn request_app_grant(seed: &str) -> bool {
+    installed_facade()
+        .map(|facade| facade.request_root_grant(seed))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn request_app_grant(_seed: &str) -> bool {
+    false
+}
+
+/// Whether a read grant covering `Android/data` is already held for
+/// `entry`: the `android-data` catalogue classification first (any
+/// held root URI under an `Android/data` segment classifies there),
+/// then the per-package key as stored. Absence is "no claim".
+#[cfg(target_os = "android")]
+fn app_read_granted(entry: &InstalledApp) -> bool {
+    let Some(facade) = installed_facade() else {
+        return false;
+    };
+    facade
+        .root_caps("android-data")
+        .map(|caps| caps.read)
+        .unwrap_or(false)
+        || facade
+            .root_caps(&entry.package)
+            .map(|caps| caps.read)
+            .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn app_read_granted(_entry: &InstalledApp) -> bool {
+    false
+}
+
+/// Applies one [`AppActivation`] decision. `has_read` is injected so
+/// dispatch tests drive the granted path without a facade; the
+/// production caller passes [`app_read_granted`]'s answer.
+fn activate_installed_app(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    catalogue: &MobileCatalogue,
+    entry: &InstalledApp,
+    has_read: bool,
+) {
+    if nav.active != MobileTab::Local {
+        app.set_status(format!("{} is in the Local tab", entry.label));
+        return;
+    }
+    let primary = primary_path_of(&catalogue.roots);
+    match app_activation_for(entry, primary.as_deref(), has_read) {
+        AppActivation::OpenPath(path) => open_path(app, nav, path),
+        AppActivation::RequestGrant { label, seed } => {
+            if request_app_grant(&seed) {
+                app.set_status(format!("{label}: choose the folder to grant access"));
+            } else {
+                app.set_status(format!("{label} needs access granted"));
+            }
+        }
+        AppActivation::NoPrimaryPath { label } => {
+            app.set_status(format!("{label}: app storage is not available yet"));
+        }
+    }
+}
+
+/// Activates the app with `package` (the `mobile-app:` dispatch key
+/// payload); an unknown package explains itself.
+fn activate_app_by_package(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    catalogue: &MobileCatalogue,
+    package: &str,
+) {
+    match catalogue
+        .apps
+        .iter()
+        .find(|candidate| candidate.package == package)
+    {
+        Some(entry) => {
+            let entry = entry.clone();
+            let has_read = app_read_granted(&entry);
+            activate_installed_app(app, nav, catalogue, &entry, has_read);
+        }
+        None => app.set_status("That item is not available"),
+    }
+}
+
+/// Availability subline state for one System row.
+fn system_state_label(state: SystemEntryState) -> &'static str {
+    match state {
+        SystemEntryState::Ready => "Ready",
+        SystemEntryState::Denied => "Access denied",
+        SystemEntryState::Missing => "Not found",
+    }
+}
+
+/// The System entries as the System list shows them under `search`
+/// (label or path, case-insensitive).
+fn system_visible_entries(entries: &[SystemEntry], search: &str) -> Vec<SystemEntry> {
+    let needle = search.to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| {
+            needle.is_empty()
+                || entry.label.to_lowercase().contains(&needle)
+                || entry.path.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// System drill-in rows: label with `path · state` as the subline
+/// (the one subline field carries both facts the brief requires).
+/// The dispatch key carries the display index into the
+/// search-filtered view, exactly like library item taps.
+fn system_entry_rows(
+    entries: &[SystemEntry],
+    search: &str,
+    selected: usize,
+) -> Vec<RootRow> {
+    system_visible_entries(entries, search)
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| RootRow {
+            id_key: SharedString::from(format!("mobile-system-entry:{index}").as_str()),
+            label: SharedString::from(entry.label.as_str()),
+            glyph: SharedString::from("⚙"),
+            path_text: SharedString::from(entry.path.as_str()),
+            detail_text: SharedString::from(
+                format!("{} · {}", entry.path, system_state_label(entry.state)).as_str(),
+            ),
+            has_capacity: false,
+            used_fraction: 0.0,
+            selected: index == selected,
+        })
+        .collect()
+}
+
+/// What tapping one System row does, decided purely from its probed
+/// state. Unit-tested without any JNI or facade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SystemActivation {
+    /// Readable at probe time: attempt the ordinary open-by-path
+    /// listing (a later refusal surfaces as its honest error).
+    OpenPath(String),
+    Denied { label: String },
+    Missing { label: String },
+}
+
+fn system_activation_for(entry: &SystemEntry) -> SystemActivation {
+    match entry.state {
+        SystemEntryState::Ready => SystemActivation::OpenPath(entry.path.clone()),
+        SystemEntryState::Denied => SystemActivation::Denied {
+            label: entry.label.clone(),
+        },
+        SystemEntryState::Missing => SystemActivation::Missing {
+            label: entry.label.clone(),
+        },
+    }
+}
+
+/// Opens the System entry at display `index` (the search-filtered
+/// view, like [`open_library_item_at`]). Denied and missing entries
+/// explain themselves in the status line and never navigate.
+fn activate_system_entry_at(
+    app: &mut GuiApp,
+    nav: &mut MobileNav,
+    catalogue: &MobileCatalogue,
+    index: usize,
+) {
+    let visible = system_visible_entries(&catalogue.system, app.search());
+    let Some(entry) = visible.get(index) else {
+        app.set_status("That item is not available");
+        return;
+    };
+    if nav.active != MobileTab::Local {
+        app.set_status(format!("{} is in the Local tab", entry.label));
+        return;
+    }
+    match system_activation_for(entry) {
+        SystemActivation::OpenPath(path) => open_path(app, nav, path),
+        SystemActivation::Denied { label } => {
+            app.set_status(format!("{label}: access denied"));
+        }
+        SystemActivation::Missing { label } => {
+            app.set_status(format!("{label}: not found"));
+        }
+    }
 }
 
 /// Cached entries for `root` (empty on a miss or a recorded error). The
@@ -1390,7 +1811,21 @@ pub fn run_mobile() -> Result<(), GuiError> {
     let catalogue_roots = bridge.catalogue_roots();
     #[cfg(not(target_os = "android"))]
     let catalogue_roots = sovera_core::discover_roots();
-    let catalogue = install_catalogue(catalogue_roots);
+    // Saved network locations live in the core store, not in the
+    // bridge catalogue (which merges volumes only): merge them in
+    // here so the Network tab and the shared roots mirror list them
+    // (slice 8). Best-effort — see `seed_network_locations`.
+    let catalogue_roots = seed_network_locations(catalogue_roots);
+    // Installed-apps / System snapshots (slice 9 backend half):
+    // fetched lazily through the facade's session caches on Android
+    // (first call probes Java once); host builds have no facade and
+    // seed honest empty lists.
+    #[cfg(target_os = "android")]
+    let (installed_apps, system_entries) =
+        (bridge.installed_apps(), bridge.system_entries());
+    #[cfg(not(target_os = "android"))]
+    let (installed_apps, system_entries) = (Vec::new(), Vec::new());
+    let catalogue = install_catalogue(catalogue_roots, installed_apps, system_entries);
     #[cfg(target_os = "android")]
     install_facade(Arc::clone(&bridge));
     let anchor = {
@@ -1504,6 +1939,23 @@ pub(crate) fn refresh(
     {
         return Ok(());
     }
+    // Apps/System drill-ins: the trail top is a Local sentinel, not
+    // a root to list — its rows are the seeded catalogue snapshot,
+    // rendered in `apply_cached_mobile`; spawning a listing for the
+    // root behind the sentinel would repaint the wrong view.
+    {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        if nav.active == MobileTab::Local
+            && nav
+                .slot()
+                .trail
+                .last()
+                .and_then(|entry| local_sentinel_for_trail(entry))
+                .is_some()
+        {
+            return Ok(());
+        }
+    }
     // Library drill-in: the trail top is a collection sentinel, not
     // a root to list — spawn its worker query instead (single-flight
     // in `maybe_spawn_library_request`), never a directory listing.
@@ -1569,6 +2021,43 @@ fn apply_cached_mobile(
     };
     let landing =
         landing || (tab == MobileTab::Library && !landing && library_collection.is_none());
+    // Apps/System drill-in (slice 7): the Local trail top is a
+    // sentinel, rendered through the same entry-list branch as the
+    // landing (the rows are catalogue data, not a directory
+    // listing) with the sentinel's own name as the breadcrumb.
+    let local_sentinel = if tab == MobileTab::Local && !landing {
+        let nav = nav.lock().unwrap_or_else(|poison| poison.into_inner());
+        nav.slot()
+            .trail
+            .last()
+            .and_then(|entry| local_sentinel_for_trail(entry))
+    } else {
+        None
+    };
+    if let Some(sentinel) = local_sentinel {
+        let snap = app.snapshot_state();
+        apply_mobile_snapshot(ui, &snap)?;
+        ui.set_mobile_tab(tab.index());
+        ui.set_entries_visible(true);
+        ui.set_library_mode(false);
+        ui.set_library_loading(false);
+        ui.set_library_error(false);
+        ui.set_rows(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
+        let catalogue = current_catalogue();
+        let entries = match sentinel {
+            LocalSentinel::Apps => {
+                app_entry_rows(&catalogue.apps, app.search(), saved_selected)
+            }
+            LocalSentinel::System => {
+                system_entry_rows(&catalogue.system, app.search(), saved_selected)
+            }
+        };
+        let count = entries.len();
+        ui.set_entries(ModelRc::new(VecModel::from(entries)));
+        ui.set_breadcrumb_text(SharedString::from(sentinel.label()));
+        ui.set_item_count(SharedString::from(format!("{count} items")));
+        return Ok(());
+    }
     if let Some(collection) = library_collection {
         let view = {
             let guard = lock_library_cache();
@@ -1903,6 +2392,18 @@ fn switch_tab(app: &mut GuiApp, nav: &mut MobileNav, target: MobileTab) {
         }
         return;
     }
+    // An Apps/System sentinel restores its list view, never a
+    // `set_root` of the sentinel (same rule as Library above).
+    if let Some(sentinel) = top
+        .as_deref()
+        .and_then(local_sentinel_for_trail)
+    {
+        if selected > 0 {
+            app.handle_action(GuiAction::Select(selected));
+        }
+        app.set_status(sentinel.label());
+        return;
+    }
     match top {
         Some(path) => {
             let _ = app.set_root(&path);
@@ -1958,6 +2459,14 @@ fn tab_back(app: &mut GuiApp, nav: &mut MobileNav) {
     if !nav.slot().trail.is_empty() {
         nav.slot_mut().trail.pop();
         match nav.slot().trail.last().cloned() {
+            // Back to an Apps/System sentinel restores that list
+            // view; the shared machine's root (a path opened from
+            // the list) is left alone, exactly as Library back
+            // leaves its root alone — the sentinel is never a root.
+            Some(parent) if local_sentinel_for_trail(&parent).is_some() => {
+                let sentinel = local_sentinel_for_trail(&parent).expect("guarded above");
+                app.set_status(sentinel.label());
+            }
             Some(parent) => {
                 let _ = app.set_root(&parent);
                 app.set_status(format!("Back: {parent}"));
@@ -2060,11 +2569,12 @@ fn request_grant_for(entry: &RootEntry, catalogue: &MobileCatalogue) -> bool {
 /// Ready rows open their resolved path in one navigation (01
 /// FR-NAV-01) through the core router — never a display label joined
 /// onto the current root. Grant-needed rows explain themselves in
-/// the status line and stay on the landing (01 FR-NAV-06). This
-/// slice's catalogue-only rows (System, Apps, Recycle Bin, Network)
-/// are honest placeholders: status text, no faked listing (01
-/// FR-GEN-03). Library category rows instead drill into their
-/// collection (see the `mobile-library` arm below).
+/// the status line and stay on the landing (01 FR-NAV-06). System
+/// and Apps rows drill into their sentinel lists (slice 7), and a
+/// saved network location row opens its routed path or quotes
+/// core's denial reason. The Recycle Bin row stays an honest
+/// placeholder until the mobile trash slice. Library category rows
+/// drill into their collection (see the `mobile-library` arm).
 fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue, key: &str) {
     // Synthesised rows first: they have no catalogue entry to route.
     match key {
@@ -2079,11 +2589,29 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
             return;
         }
         "mobile-system" => {
-            app.set_status("System is not available yet");
+            activate_local_sentinel(app, nav, LocalSentinel::System);
             return;
         }
         "mobile-apps" => {
-            app.set_status("Apps is not available yet");
+            activate_local_sentinel(app, nav, LocalSentinel::Apps);
+            return;
+        }
+        _ if key.starts_with("mobile-app:") => {
+            // One installed-app row (slice 7): the package names the
+            // app; activation opens its seeded `Android/data` path
+            // (grant held) or launches the seeded grant picker for
+            // that folder (no grant) — see `activate_installed_app`.
+            let package = &key["mobile-app:".len()..];
+            activate_app_by_package(app, nav, catalogue, package);
+            return;
+        }
+        _ if key.starts_with("mobile-system-entry:") => {
+            // One System catalogue row: a display index into the
+            // search-filtered view (the library-item convention).
+            let index = key["mobile-system-entry:".len()..]
+                .parse::<usize>()
+                .unwrap_or(usize::MAX);
+            activate_system_entry_at(app, nav, catalogue, index);
             return;
         }
         _ if key.starts_with("mobile-library") => {
@@ -2141,11 +2669,22 @@ fn open_entry(app: &mut GuiApp, nav: &mut MobileNav, catalogue: &MobileCatalogue
         RootRoute::NeedsGrant => {
             app.set_status(format!("{label} needs access granted"));
         }
-        RootRoute::Denied(_) => match entry.id {
-            RootId::Trash => app.set_status("Recycle Bin is not available yet"),
-            RootId::Network => app.set_status("Network is not available yet"),
-            _ => app.set_status(format!("{label}: not available")),
-        },
+        RootRoute::Denied(reason) => {
+            if matches!(entry.id, RootId::NetworkLocation { .. }) {
+                // Core owns the denial wording (02 §6: an
+                // unsupported scheme reads "unsupported protocol");
+                // the face quotes the routed reason verbatim after
+                // the location's label, like the desktop face, and
+                // never contacts a protocol client.
+                app.set_status(format!("{label}: {reason}"));
+            } else {
+                match entry.id {
+                    RootId::Trash => app.set_status("Recycle Bin is not available yet"),
+                    RootId::Network => app.set_status("Network is not available yet"),
+                    _ => app.set_status(format!("{label}: not available")),
+                }
+            }
+        }
         RootRoute::MediaStoreQuery => {
             // Reserved for Library collections, which are not
             // catalogue roots (`route_for_entry` never returns it —
@@ -2627,6 +3166,8 @@ mod tests {
                 fixture_entry(RootId::Network, "Network", None, RootAvailability::Ready),
             ],
             downloads: Some(String::from("/storage/emulated/0/Download")),
+            apps: Vec::new(),
+            system: Vec::new(),
         }
     }
 
@@ -2653,7 +3194,12 @@ mod tests {
         assert_eq!(rows[0].detail_text.as_str(), "Grant needed");
         assert!(!rows[1].has_capacity, "unknown capacity must show no bar");
         assert_eq!(rows[6].label.as_str(), "System");
-        assert_eq!(rows[6].detail_text.as_str(), "Not available yet");
+        assert_eq!(
+            rows[6].detail_text.as_str(),
+            "System folders — read-only where the OS requires"
+        );
+        assert_eq!(rows[7].label.as_str(), "Apps");
+        assert_eq!(rows[7].detail_text.as_str(), "Installed applications");
         assert_eq!(rows[8].detail_text.as_str(), "Not available yet");
     }
 
@@ -2789,8 +3335,6 @@ mod tests {
         let root_before = app.snapshot_state().root;
 
         for (command, expected) in [
-            ("mobile-open:mobile-system", "System is not available yet"),
-            ("mobile-open:mobile-apps", "Apps is not available yet"),
             ("mobile-open:trash", "Recycle Bin is not available yet"),
             ("mobile-open:network", "Network is not available yet"),
         ] {
@@ -2877,6 +3421,8 @@ mod tests {
                 RootAvailability::NeedsGrant,
             )],
             downloads: None,
+            apps: Vec::new(),
+            system: Vec::new(),
         };
         assert_eq!(
             grant_seed_path(&bare.roots[0], &bare),
@@ -3328,6 +3874,326 @@ mod tests {
         assert_eq!(nav.library.trail, vec![String::from("library:videos")]);
         assert_eq!(app.selected(), 3, "drill selection restored, not reset");
         assert!(!nav.at_landing());
+    }
+
+    fn fixture_app(package: &str, label: &str) -> InstalledApp {
+        InstalledApp {
+            package: String::from(package),
+            label: String::from(label),
+            data_rel: format!("Android/data/{package}"),
+        }
+    }
+
+    fn fixture_system(label: &str, path: &str, state: SystemEntryState) -> SystemEntry {
+        SystemEntry {
+            label: String::from(label),
+            path: String::from(path),
+            state,
+        }
+    }
+
+    #[test]
+    fn app_rows_seed_and_activation_decisions_are_pure() {
+        let apps = vec![
+            fixture_app("com.example.alpha", "Alpha"),
+            fixture_app("org.other.beta", "Beta"),
+        ];
+        let rows = app_entry_rows(&apps, "", 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label.as_str(), "Alpha");
+        assert_eq!(
+            rows[0].detail_text.as_str(),
+            "com.example.alpha",
+            "the package is the subline"
+        );
+        assert_eq!(
+            rows[0].id_key.as_str(),
+            "mobile-app:com.example.alpha"
+        );
+        assert!(rows[1].selected, "the preserved selection is marked");
+        let by_package = app_entry_rows(&apps, "org.other", 0);
+        assert_eq!(by_package.len(), 1, "search filters by package too");
+        assert_eq!(by_package[0].label.as_str(), "Beta");
+
+        let alpha = &apps[0];
+        assert_eq!(
+            app_seed_path("/storage/emulated/0/", alpha),
+            "/storage/emulated/0/Android/data/com.example.alpha"
+        );
+        assert_eq!(
+            app_activation_for(alpha, Some("/storage/emulated/0"), true),
+            AppActivation::OpenPath(String::from(
+                "/storage/emulated/0/Android/data/com.example.alpha"
+            )),
+            "a held read grant opens the seeded path"
+        );
+        assert_eq!(
+            app_activation_for(alpha, Some("/storage/emulated/0"), false),
+            AppActivation::RequestGrant {
+                label: String::from("Alpha"),
+                seed: String::from("/storage/emulated/0/Android/data/com.example.alpha"),
+            },
+            "no grant seeds the picker at the app folder"
+        );
+        assert_eq!(
+            app_activation_for(alpha, None, true),
+            AppActivation::NoPrimaryPath {
+                label: String::from("Alpha")
+            },
+            "no primary path means no honest seed is invented"
+        );
+    }
+
+    #[test]
+    fn app_tap_granted_opens_the_seed_and_back_returns_to_the_list() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let mut cat = fixture_catalogue();
+        cat.apps = vec![fixture_app("com.example.alpha", "Alpha")];
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-apps");
+        assert_eq!(nav.local.trail, vec![String::from("apps")]);
+        assert_eq!(app.snapshot_state().status, "Apps");
+        assert!(!nav.at_landing());
+
+        let entry = cat.apps[0].clone();
+        activate_installed_app(&mut app, &mut nav, &cat, &entry, true);
+        let seed = "/storage/emulated/0/Android/data/com.example.alpha";
+        assert_eq!(app.snapshot_state().root, seed);
+        assert_eq!(
+            nav.local.trail,
+            vec![String::from("apps"), String::from(seed)]
+        );
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert_eq!(
+            nav.local.trail,
+            vec![String::from("apps")],
+            "back from the opened app returns to the Apps list"
+        );
+        assert_eq!(app.snapshot_state().status, "Apps");
+        assert_eq!(
+            app.snapshot_state().root,
+            seed,
+            "the sentinel is a view, never set as the root"
+        );
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert!(nav.at_landing(), "back from the list lands on Local");
+        assert_eq!(app.snapshot_state().root, "/app-files");
+        nav.sync_external("/app-files");
+        assert!(nav.at_landing(), "the anchor reset is not re-pushed");
+    }
+
+    #[test]
+    fn app_tap_without_a_grant_reports_the_missing_access() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let mut cat = fixture_catalogue();
+        cat.apps = vec![fixture_app("com.example.alpha", "Alpha")];
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-apps");
+        let root_before = app.snapshot_state().root;
+
+        // Host activation: no facade is installed, so the seeded
+        // grant request cannot launch and the tap explains itself
+        // instead of navigating or pretending access was granted.
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-app:com.example.alpha",
+        );
+        assert_eq!(
+            app.snapshot_state().status,
+            "Alpha needs access granted"
+        );
+        assert_eq!(app.snapshot_state().root, root_before);
+        assert_eq!(nav.local.trail, vec![String::from("apps")]);
+
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-app:com.example.missing",
+        );
+        assert_eq!(app.snapshot_state().status, "That item is not available");
+    }
+
+    #[test]
+    fn system_rows_states_and_tap_routing_are_honest() {
+        let entries = vec![
+            fixture_system("System", "/system", SystemEntryState::Ready),
+            fixture_system("Internal data", "/data/system", SystemEntryState::Denied),
+            fixture_system("Vendor", "/vendor/firmware", SystemEntryState::Missing),
+        ];
+        let rows = system_entry_rows(&entries, "", 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].detail_text.as_str(), "/system · Ready");
+        assert_eq!(
+            rows[1].detail_text.as_str(),
+            "/data/system · Access denied"
+        );
+        assert_eq!(rows[2].id_key.as_str(), "mobile-system-entry:2");
+        assert_eq!(
+            system_activation_for(&entries[0]),
+            SystemActivation::OpenPath(String::from("/system"))
+        );
+        assert_eq!(
+            system_activation_for(&entries[1]),
+            SystemActivation::Denied {
+                label: String::from("Internal data")
+            }
+        );
+        assert_eq!(
+            system_activation_for(&entries[2]),
+            SystemActivation::Missing {
+                label: String::from("Vendor")
+            }
+        );
+
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let mut cat = fixture_catalogue();
+        cat.system = entries;
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-system");
+        assert_eq!(nav.local.trail, vec![String::from("system")]);
+        assert_eq!(app.snapshot_state().status, "System");
+
+        // Denied and missing rows explain themselves without moving.
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-system-entry:1",
+        );
+        assert_eq!(
+            app.snapshot_state().status,
+            "Internal data: access denied"
+        );
+        assert_eq!(app.snapshot_state().root, "/");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-system-entry:2",
+        );
+        assert_eq!(app.snapshot_state().status, "Vendor: not found");
+        assert_eq!(nav.local.trail, vec![String::from("system")]);
+
+        // Ready rows take the ordinary open-by-path route; back
+        // returns to the System list, not to a sentinel root.
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:mobile-system-entry:0",
+        );
+        assert_eq!(app.snapshot_state().root, "/system");
+        assert_eq!(
+            nav.local.trail,
+            vec![String::from("system"), String::from("/system")]
+        );
+        dispatch(&mut app, &mut nav, &cat, "mobile-back");
+        assert_eq!(nav.local.trail, vec![String::from("system")]);
+        assert_eq!(app.snapshot_state().status, "System");
+
+        // Display indices address the search-filtered view.
+        app.handle_action(GuiAction::Search(String::from("vendor")));
+        assert_eq!(system_visible_entries(&cat.system, "vendor").len(), 1);
+        activate_system_entry_at(&mut app, &mut nav, &cat, 0);
+        assert_eq!(app.snapshot_state().status, "Vendor: not found");
+    }
+
+    #[test]
+    fn local_sentinel_survives_a_tab_round_trip() {
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        let cat = fixture_catalogue();
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:mobile-apps");
+
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:library");
+        assert_eq!(nav.active, MobileTab::Library);
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:local");
+        assert_eq!(nav.active, MobileTab::Local);
+        assert_eq!(nav.local.trail, vec![String::from("apps")]);
+        assert_eq!(app.snapshot_state().status, "Apps");
+        assert_eq!(
+            app.snapshot_state().root, "/",
+            "restoring the sentinel never sets it as the root"
+        );
+    }
+
+    #[test]
+    fn network_locations_list_and_activate_per_scheme() {
+        let mut cat = fixture_catalogue();
+        cat.roots.push(fixture_entry(
+            RootId::NetworkLocation {
+                uri: String::from("file:///srv/shared"),
+            },
+            "Shared",
+            Some("/srv/shared"),
+            RootAvailability::Ready,
+        ));
+        cat.roots.push(fixture_entry(
+            RootId::NetworkLocation {
+                uri: String::from("smb://server/share"),
+            },
+            "Studio NAS",
+            None,
+            RootAvailability::UnsupportedProtocol,
+        ));
+
+        let rows = entry_rows(MobileTab::Network, &cat, 0, "");
+        assert_eq!(rows.len(), 3, "singleton plus the two saved locations");
+        assert_eq!(rows[0].label.as_str(), "Network");
+        assert_eq!(rows[0].detail_text.as_str(), "Not available yet");
+        assert_eq!(rows[1].label.as_str(), "Shared");
+        assert_eq!(
+            rows[1].detail_text.as_str(),
+            "file:///srv/shared",
+            "the URI is the location row subline"
+        );
+        assert_eq!(rows[1].glyph.as_str(), "◎");
+        assert_eq!(
+            rows[1].id_key.as_str(),
+            "network:file:///srv/shared"
+        );
+        assert_eq!(rows[2].detail_text.as_str(), "smb://server/share");
+
+        // file:// Ready opens its resolved local path in one tap.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:network");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:network:file:///srv/shared",
+        );
+        assert_eq!(app.snapshot_state().root, "/srv/shared");
+        assert_eq!(nav.network.trail, vec![String::from("/srv/shared")]);
+
+        // An unsupported scheme quotes core's denial reason and
+        // stays on the destination; no protocol client is contacted.
+        let mut app = GuiApp::new().unwrap();
+        let mut nav = test_nav();
+        dispatch(&mut app, &mut nav, &cat, "mobile-tab:network");
+        dispatch(
+            &mut app,
+            &mut nav,
+            &cat,
+            "mobile-open:network:smb://server/share",
+        );
+        assert_eq!(
+            app.snapshot_state().status,
+            "Studio NAS: unsupported protocol"
+        );
+        assert_eq!(app.snapshot_state().root, "/");
+        assert!(nav.at_landing(), "an unsupported location must not navigate");
+
+        // The singleton keeps its existing status-only behaviour.
+        dispatch(&mut app, &mut nav, &cat, "mobile-open:network");
+        assert_eq!(app.snapshot_state().status, "Network is not available yet");
     }
 
     #[cfg(not(target_os = "android"))]

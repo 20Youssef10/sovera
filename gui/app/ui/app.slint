@@ -46,6 +46,17 @@ export struct TrashRow {
     selected: bool,
 }
 
+// One library item projected for the desktop Library view: display
+// strings only (already humanised host-side; unknown values arrive
+// as "—", never a zero). Tapping a row opens the item by its path.
+export struct LibraryRow {
+    name: string,
+    path: string,
+    modified: string,
+    size: string,
+    selected: bool,
+}
+
 // Value-free mirror of one extension (ADR-0017 D5): ids and display strings
 // only — capability scopes never reach the UI, just their count.
 export struct ExtensionRow {
@@ -971,9 +982,60 @@ component NetworkEntryRow inherits Rectangle {
     }
 }
 
+// One library collection on Home: glyph, label and subline, like a
+// RootEntryRow but with a qualified accessible name — a collection
+// named "Videos" must never announce identically to the Videos
+// folder row beside it (03 §5.1, deviation D6).
+component LibraryHomeRow inherits Rectangle {
+    in property <RootRow> item;
+    callback activated();
+
+    height: SoveraTheme.row-height;
+    border-radius: SoveraTheme.radius;
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: @tr("Open {} library", root.item.label);
+
+    HorizontalLayout {
+        spacing: 10px;
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.item.glyph;
+            color: SoveraTheme.accent;
+            font-size: SoveraTheme.body-size;
+            width: 18px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.item.label;
+                color: SoveraTheme.fg-primary;
+                font-size: SoveraTheme.body-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.item.detail-text != "" : Text {
+                text: root.item.detail-text;
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.activated(); }
+    }
+}
+
 // The Home landing (Explorer slice 1): catalogue sections in the
 // host's flattened order — Quick Access (bookmarked roots), Partitions
-// (volumes), Primary folders, Network, Trash. A section with no
+// (volumes), Primary folders, Library, Network, Trash. A section with no
 // entries renders no heading at all rather than a heading over a void.
 // Home is a view, not a directory listing; the file pane returns as
 // soon as an entry (or any navigation) opens a real root.
@@ -981,9 +1043,11 @@ component HomeView inherits Rectangle {
     in property <[RootRow]> quick-access;
     in property <[RootRow]> partitions;
     in property <[RootRow]> primary-folders;
+    in property <[RootRow]> library;
     in property <[RootRow]> network;
     in property <[RootRow]> trash;
     callback open-root(string);
+    callback open-library(string);
     callback add-network();
     callback remove-network(string);
 
@@ -1027,6 +1091,17 @@ component HomeView inherits Rectangle {
             for entry in root.primary-folders : RootEntryRow {
                 item: entry;
                 activated => { root.open-root(entry.id-key); }
+            }
+
+            if root.library.length > 0 : Text {
+                text: @tr("LIBRARY");
+                color: SoveraTheme.fg-muted;
+                font-size: SoveraTheme.mono-size;
+                overflow: elide;
+            }
+            for entry in root.library : LibraryHomeRow {
+                item: entry;
+                activated => { root.open-library(entry.id-key); }
             }
 
             if root.network.length > 0 : Text {
@@ -1347,6 +1422,185 @@ component TrashView inherits Rectangle {
     }
 }
 
+// One library item in the Library view. The whole row is the
+// activation: a tap (or Enter, host-side) opens the item by its
+// path through the ordinary open flow.
+component LibraryRowView inherits Rectangle {
+    in property <LibraryRow> item;
+    callback clicked();
+
+    height: max(SoveraTheme.row-height, 40px);
+    background: root.item.selected ? SoveraTheme.bg-selected : transparent;
+    border-color: SoveraTheme.border-subtle;
+    border-width: 1px;
+    accessible-role: AccessibleRole.button;
+    accessible-label: @tr("Library item {}", root.item.name);
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        Text {
+            text: root.item.name;
+            width: 26%;
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.path;
+            width: 36%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.size;
+            width: 12%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.modified;
+            width: 20%;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    area := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The desktop Library view (Explorer slice 4 frontend half): one
+// collection page from the worker query, not a directory listing.
+// Its states stay distinct — loading, listing error (the status
+// line carries the detail sentence too), genuinely empty, and a
+// truncated partial page saying so — so none masquerades as another.
+component LibraryView inherits Rectangle {
+    in property <[LibraryRow]> rows;
+    in property <string> title;
+    in property <bool> loading;
+    in property <string> list-error;
+    in property <bool> truncated;
+    in property <bool> mirrored: false;
+    callback row-clicked(int);
+    callback back-clicked();
+
+    background: SoveraTheme.bg-pane;
+    accessible-role: AccessibleRole.list;
+    accessible-label: @tr("Library view");
+
+    VerticalLayout {
+        spacing: 6px;
+        padding: 12px;
+
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Text {
+                text: root.title;
+                color: SoveraTheme.fg-primary;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-alignment: root.mirrored ? right : left;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Rectangle {
+                width: 88px;
+                height: 32px;
+                border-radius: SoveraTheme.radius;
+                border-width: SoveraTheme.focus-width;
+                border-color: SoveraTheme.border-input;
+                background: area-back.has-hover ? SoveraTheme.bg-selected : transparent;
+                accessible-role: AccessibleRole.button;
+                accessible-label: @tr("Back");
+                Text {
+                    text: @tr("Back");
+                    color: SoveraTheme.fg-primary;
+                    font-size: SoveraTheme.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width - 12px;
+                    overflow: elide;
+                }
+                area-back := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.back-clicked(); }
+                }
+            }
+        }
+
+        if root.loading : Text {
+            text: @tr("Loading…");
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error != "" : Text {
+            text: @tr("Cannot load items");
+            color: SoveraTheme.fg-primary;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error != "" : Text {
+            text: root.list-error;
+            color: SoveraTheme.fg-muted;
+            font-family: "JetBrains Mono";
+            font-size: SoveraTheme.mono-size;
+            overflow: elide;
+        }
+        if !root.loading && root.list-error == "" && root.rows.length == 0 : Text {
+            text: @tr("{} is empty", root.title);
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+        if root.truncated && root.rows.length > 0 : Text {
+            text: @tr("Showing first {} items", root.rows.length);
+            color: SoveraTheme.fg-muted;
+            font-size: SoveraTheme.body-size;
+            overflow: elide;
+        }
+
+        if root.rows.length > 0 : HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            padding-left: 8px;
+            padding-right: 8px;
+            Text { text: @tr("Name"); width: 26%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: @tr("Path"); width: 36%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+            Text { text: @tr("Size"); width: 12%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; horizontal-alignment: right; overflow: elide; }
+            Text { text: @tr("Modified"); width: 20%; color: SoveraTheme.fg-muted; font-size: SoveraTheme.mono-size; overflow: elide; }
+        }
+
+        ListView {
+            for entry[i] in root.rows : LibraryRowView {
+                item: entry;
+                clicked => { root.row-clicked(i); }
+            }
+        }
+    }
+}
+
 // Confirmation for the destructive bin actions and for a
 // delete-from-listing that the recycle policy refused to trash,
 // following the help/palette overlay pattern: instantiated only while
@@ -1657,8 +1911,15 @@ component WorkArea inherits Rectangle {
     in property <[RootRow]> home-quick-access: [];
     in property <[RootRow]> home-partitions: [];
     in property <[RootRow]> home-primary-folders: [];
+    in property <[RootRow]> home-library: [];
     in property <[RootRow]> home-network: [];
     in property <[RootRow]> home-trash: [];
+    in property <bool> library-open: false;
+    in property <[LibraryRow]> library-rows: [];
+    in property <string> library-title: "";
+    in property <bool> library-loading: false;
+    in property <bool> library-truncated: false;
+    in property <string> library-list-error: "";
     in property <bool> trash-open: false;
     in property <[TrashRow]> trash-rows: [];
     in property <bool> trash-loading: false;
@@ -1670,6 +1931,9 @@ component WorkArea inherits Rectangle {
     callback row-clicked(int);
     callback tab-clicked(int);
     callback open-root(string);
+    callback library-opened(string);
+    callback library-row-clicked(int);
+    callback library-back-clicked();
     callback trash-row-clicked(int);
     callback trash-restore-clicked(int);
     callback trash-discard-clicked(int);
@@ -1698,7 +1962,22 @@ component WorkArea inherits Rectangle {
         back-clicked => { root.trash-back-clicked(); }
     }
 
-    if root.pro && !root.rtl && !root.trash-open : HorizontalLayout {
+    // A library collection view replaces the whole work area while
+    // it shows, like the bin; Back returns through the sentinel stack.
+    if root.library-open : LibraryView {
+        width: 100%;
+        height: 100%;
+        mirrored: root.rtl;
+        rows: root.library-rows;
+        title: root.library-title;
+        loading: root.library-loading;
+        list-error: root.library-list-error;
+        truncated: root.library-truncated;
+        row-clicked(index) => { root.library-row-clicked(index); }
+        back-clicked => { root.library-back-clicked(); }
+    }
+
+    if root.pro && !root.rtl && !root.trash-open && !root.library-open : HorizontalLayout {
         width: 100%;
         height: 100%;
         spacing: 1px;
@@ -1724,7 +2003,7 @@ component WorkArea inherits Rectangle {
         }
     }
 
-    if root.pro && root.rtl && !root.trash-open : HorizontalLayout {
+    if root.pro && root.rtl && !root.trash-open && !root.library-open : HorizontalLayout {
         width: 100%;
         height: 100%;
         spacing: 1px;
@@ -1754,20 +2033,22 @@ component WorkArea inherits Rectangle {
 
     // Home replaces the single pane only; the Pro dual-pane branches
     // above keep their file panes (Home in Pro is a later slice).
-    if !root.pro && root.home-open && !root.trash-open : HomeView {
+    if !root.pro && root.home-open && !root.trash-open && !root.library-open : HomeView {
         width: 100%;
         height: 100%;
         quick-access: root.home-quick-access;
         partitions: root.home-partitions;
         primary-folders: root.home-primary-folders;
+        library: root.home-library;
         network: root.home-network;
         trash: root.home-trash;
         open-root(key) => { root.open-root(key); }
+        open-library(key) => { root.library-opened(key); }
         add-network => { root.network-add-clicked(); }
         remove-network(key) => { root.network-remove-clicked(key); }
     }
 
-    if !root.pro && !root.home-open && !root.trash-open : FilePane {
+    if !root.pro && !root.home-open && !root.trash-open && !root.library-open : FilePane {
         width: 100%;
         height: 100%;
         mirrored: root.rtl;
@@ -2079,6 +2360,7 @@ export component AppWindow inherits Window {
     in property <[RootRow]> home-quick-access: [];
     in property <[RootRow]> home-partitions: [];
     in property <[RootRow]> home-primary-folders: [];
+    in property <[RootRow]> home-library: [];
     in property <[RootRow]> home-network: [];
     in property <[RootRow]> home-trash: [];
     in property <[RootRow]> sidebar-bookmarked: [];
@@ -2095,6 +2377,14 @@ export component AppWindow inherits Window {
     in property <string> trash-list-error: "";
     in property <int> trash-confirm-kind: 0;
     in property <string> trash-confirm-name: "";
+    // Desktop Library view state (Explorer slice 4), projected by
+    // the host from the library mirror on every refresh.
+    in property <bool> library-open: false;
+    in property <[LibraryRow]> library-rows: [];
+    in property <string> library-title: "";
+    in property <bool> library-loading: false;
+    in property <bool> library-truncated: false;
+    in property <string> library-list-error: "";
     // Saved network locations (Explorer network slice): sidebar rows,
     // the add-dialog open flag plus its field texts (owned by this
     // tree while the dialog is open; the host clears them on close),
@@ -2190,6 +2480,7 @@ export component AppWindow inherits Window {
                 home-quick-access: root.home-quick-access;
                 home-partitions: root.home-partitions;
                 home-primary-folders: root.home-primary-folders;
+                home-library: root.home-library;
                 home-network: root.home-network;
                 home-trash: root.home-trash;
                 trash-open: root.trash-open;
@@ -2200,9 +2491,18 @@ export component AppWindow inherits Window {
                 trash-can-discard: root.trash-can-discard;
                 trash-can-empty: root.trash-can-empty;
                 trash-list-error: root.trash-list-error;
+                library-open: root.library-open;
+                library-rows: root.library-rows;
+                library-title: root.library-title;
+                library-loading: root.library-loading;
+                library-truncated: root.library-truncated;
+                library-list-error: root.library-list-error;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
                 open-root(key) => { root.request-open-root(key); }
+                library-opened(key) => { root.request-action("library-open:" + key); }
+                library-row-clicked(index) => { root.request-action("library-open-item:" + index); }
+                library-back-clicked => { root.request-action("back"); }
                 trash-row-clicked(index) => { root.request-select(index); }
                 trash-restore-clicked(index) => { root.request-action("trash-restore:" + index); }
                 trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }
@@ -2237,6 +2537,7 @@ export component AppWindow inherits Window {
                 home-quick-access: root.home-quick-access;
                 home-partitions: root.home-partitions;
                 home-primary-folders: root.home-primary-folders;
+                home-library: root.home-library;
                 home-network: root.home-network;
                 home-trash: root.home-trash;
                 trash-open: root.trash-open;
@@ -2247,9 +2548,18 @@ export component AppWindow inherits Window {
                 trash-can-discard: root.trash-can-discard;
                 trash-can-empty: root.trash-can-empty;
                 trash-list-error: root.trash-list-error;
+                library-open: root.library-open;
+                library-rows: root.library-rows;
+                library-title: root.library-title;
+                library-loading: root.library-loading;
+                library-truncated: root.library-truncated;
+                library-list-error: root.library-list-error;
                 row-clicked(index) => { root.request-select(index); }
                 tab-clicked(index) => { root.request-tab(index); }
                 open-root(key) => { root.request-open-root(key); }
+                library-opened(key) => { root.request-action("library-open:" + key); }
+                library-row-clicked(index) => { root.request-action("library-open-item:" + index); }
+                library-back-clicked => { root.request-action("back"); }
                 trash-row-clicked(index) => { root.request-select(index); }
                 trash-restore-clicked(index) => { root.request-action("trash-restore:" + index); }
                 trash-discard-clicked(index) => { root.request-action("trash-discard:" + index); }

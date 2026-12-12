@@ -11,9 +11,13 @@
 //! folder.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
-use sovera_core::{Entry, EntryKind, MountTable, Session, VfsPath};
+use sovera_core::{
+    DesktopLibraryProvider, Entry, EntryKind, LibraryCollection, LibraryPage, LibraryProvider,
+    MountTable, Session, VfsPath, DEFAULT_LIBRARY_PAGE_LIMIT,
+};
 use sovera_preview::{Preview, PreviewKind, extension_of, preview_for_bytes};
 use sovera_theme::ThemeTokens;
 use sovera_vfs::{TrashCaps, TrashId};
@@ -354,6 +358,40 @@ pub type TrashOpOutcome = (
 pub fn trash_op_and_list(command: &TrashCommand) -> TrashOpOutcome {
     let result = trash_op(command);
     (result, trash_listing())
+}
+
+/// Queries one library collection through an injected provider.
+///
+/// The test seam beside [`library_query`]: tests hand in a
+/// `DesktopLibraryProvider` over tempdir fixture roots, exactly as
+/// the trash listing functions above are the worker seam for the bin
+/// mirror. Runs on the caller's (worker) thread — the desktop walk
+/// is synchronous `std::fs` work and must never run on the UI thread.
+pub fn library_query_with_provider(
+    provider: &dyn LibraryProvider,
+    collection: LibraryCollection,
+) -> Result<LibraryPage, String> {
+    // No cancellation source is wired in this slice: the page limit
+    // bounds the query, and the flag is never set.
+    let cancel = AtomicBool::new(false);
+    provider
+        .query(collection, DEFAULT_LIBRARY_PAGE_LIMIT, &cancel)
+        .map_err(|error| error.to_string())
+}
+
+/// Queries one library collection over the discovered roots.
+///
+/// The recent window comes from the on-disk configuration
+/// (`library_recent_window_days`, loaded here on the worker thread
+/// so it can never block a frame; a malformed config falls back to
+/// the core default rather than failing the query).
+pub fn library_query(collection: LibraryCollection) -> Result<LibraryPage, String> {
+    let days = match sovera_core::config::load_or_default(&sovera_core::config::default_path()) {
+        Ok(config) => config.behaviour.library_recent_window_days,
+        Err(_) => sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS,
+    };
+    let provider = DesktopLibraryProvider::from_discovered_with_window(days);
+    library_query_with_provider(&provider, collection)
 }
 
 /// Executes one queued trash command. Worker threads only.

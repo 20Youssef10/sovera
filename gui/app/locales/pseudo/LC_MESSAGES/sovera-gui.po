@@ -374,3 +374,24 @@ msgstr "⟦Rémóvé {}?••••••⟧"
 
 msgid "Only the saved location is removed. Nothing is deleted."
 msgstr "⟦Ónly thé sávéd lócátíón ís rémóvéd. Nóthíng ís délétéd.•••••••••••••••••••••⟧"
+
+msgid "LIBRARY"
+msgstr "⟦LÍBRÁRY•••⟧"
+
+msgid "Library view"
+msgstr "⟦Líbráry víéw••••••⟧"
+
+msgid "Library item {}"
+msgstr "⟦Líbráry ítém {}••••••⟧"
+
+msgid "Open {} library"
+msgstr "⟦Ópén {} líbráry••••••⟧"
+
+msgid "{} is empty"
+msgstr "⟦{} ís émpty••••••⟧"
+
+msgid "Showing first {} items"
+msgstr "⟦Shówíng fírst {} ítéms•••••••••⟧"
+
+msgid "Path"
+msgstr "⟦Páth•••⟧"
