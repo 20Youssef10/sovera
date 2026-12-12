@@ -64,13 +64,12 @@
 //! an empty truncated page without querying, and a flag set during the
 //! (uninterruptible) JNI call discards the page the same way.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sovera_core::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
 use sovera_core::library::{
-    DEFAULT_LIBRARY_PAGE_LIMIT, LibraryCollection, LibraryItem, LibraryPage, LibraryProvider,
+    LibraryCollection, LibraryItem, LibraryPage, LibraryProvider, DEFAULT_LIBRARY_PAGE_LIMIT,
 };
 use sovera_vfs::VfsError;
 
@@ -609,6 +608,7 @@ impl<'a> MediaParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn page(payload: &str, collection: LibraryCollection, limit: usize) -> LibraryPage {
         page_from_payload(payload, collection, limit).expect("well-formed payload")

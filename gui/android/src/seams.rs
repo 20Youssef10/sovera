@@ -330,19 +330,24 @@ pub const PERMISSION_GRANTED: i32 = 0;
 /// Runtime permission names the Explorer Library requests, verbatim from
 /// `MediaBridge` (`Manifest.permission.*` values). Unknown names in a
 /// result batch are ignored by [`MediaPermissions::apply_results`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const MEDIA_PERMISSION_IMAGES: &str = "android.permission.READ_MEDIA_IMAGES";
 /// See [`MEDIA_PERMISSION_IMAGES`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const MEDIA_PERMISSION_VIDEO: &str = "android.permission.READ_MEDIA_VIDEO";
 /// See [`MEDIA_PERMISSION_IMAGES`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const MEDIA_PERMISSION_AUDIO: &str = "android.permission.READ_MEDIA_AUDIO";
 /// API 34+ selected-photos access: grants only the images/videos the user
 /// picked in the permission dialog. The MediaStore provider filters rows
 /// itself under this grant, so it counts as access for the visual
 /// collections; audio has no partial analogue.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const MEDIA_PERMISSION_VISUAL_USER_SELECTED: &str =
     "android.permission.READ_MEDIA_VISUAL_USER_SELECTED";
 /// Pre-API-33 legacy gate for every media collection (declared capped at
 /// `maxSdkVersion="32"`); a grant here sets all three collection flags.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const MEDIA_PERMISSION_LEGACY_READ: &str = "android.permission.READ_EXTERNAL_STORAGE";
 
 /// Cached Library media-permission state, one flag per collection.
@@ -356,6 +361,7 @@ pub const MEDIA_PERMISSION_LEGACY_READ: &str = "android.permission.READ_EXTERNAL
 /// `checkSelfPermission` probe is the only source of truth at start-up
 /// (official partial-access guidance: never store permission state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct MediaPermissions {
     /// Full `READ_MEDIA_IMAGES` grant (or the legacy pre-33 grant).
     pub images: bool,
@@ -371,6 +377,7 @@ pub struct MediaPermissions {
 
 impl MediaPermissions {
     /// Builds a permission cache from its four flags.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub const fn new(images: bool, audio: bool, video: bool, visual_selected: bool) -> Self {
         Self {
             images,
@@ -381,6 +388,7 @@ impl MediaPermissions {
     }
 
     /// No grants known; no claim is made for any collection.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub const fn none() -> Self {
         Self {
             images: false,
@@ -393,6 +401,7 @@ impl MediaPermissions {
     /// Whether any collection has usable access, the
     /// `media_permissions_granted()` answer: a full grant anywhere, or
     /// selected-photos access.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub const fn any_granted(&self) -> bool {
         self.images || self.audio || self.video || self.visual_selected
     }
@@ -405,6 +414,7 @@ impl MediaPermissions {
     /// (if partial) access the face should label honestly rather than
     /// treat as denied. `documents` (the `Files` view) and `recent` (the
     /// union) need any grant at all. Unknown names claim nothing.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn media_permission(&self, collection: &str) -> bool {
         match collection {
             "images" => self.images || self.visual_selected,
@@ -427,6 +437,7 @@ impl MediaPermissions {
     /// gates every collection pre-API-33). Unknown names are ignored, so
     /// an unrelated permission in the same batch cannot disturb the map.
     /// An empty batch (cancelled dialog) changes nothing.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn apply_results(&mut self, permissions: &[String], grant_results: &[i32]) {
         for (index, permission) in permissions.iter().enumerate() {
             let granted = grant_results.get(index) == Some(&PERMISSION_GRANTED);
@@ -453,6 +464,7 @@ impl MediaPermissions {
     /// keeps its previous contents on a malformed seed rather than
     /// guessing grants. The Java emitter folds selected-photos access
     /// into `images`/`video`, so `visual_selected` is left `false` here.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn parse_has_permissions_json(payload: &str) -> Option<Self> {
         Some(Self {
             images: json_bool_value(payload, "images")?,
@@ -466,6 +478,7 @@ impl MediaPermissions {
 /// Extracts `"key":true|false` from a flat JSON object string by scanning
 /// for the quoted key (the emitter is ours and fixed-shape; this parser
 /// only needs to tolerate key order and whitespace, and fails closed).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn json_bool_value(payload: &str, key: &str) -> Option<bool> {
     let quoted_key = format!("\"{key}\"");
     let key_at = payload.find(&quoted_key)?;
