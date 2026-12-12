@@ -1303,10 +1303,9 @@ impl VfsBackend for SafBackend {
             if let Err(error) = self
                 .call("discard_staging", move |jni| jni.discard_staging(&stage_id))
                 .await
+                && first_error.is_none()
             {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                first_error = Some(error);
             }
         }
         match first_error {
