@@ -200,7 +200,7 @@ struct TabSlot {
 /// per destination. Owned behind `Arc<Mutex<_>>` by the callbacks and
 /// the command pump (lock order is always `GuiApp` then this state).
 #[derive(Debug)]
-struct MobileNav {
+pub(crate) struct MobileNav {
     active: MobileTab,
     local: TabSlot,
     library: TabSlot,

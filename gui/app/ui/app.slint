@@ -2196,7 +2196,21 @@ export component MobileWindow inherits Window {
     default-font-family: "Inter";
     default-font-size: SoveraTheme.body-size;
 
+    // x/y restate this layout's implicit geometry as a direct Window
+    // child (position 0,0; size still expands to the window). They are
+    // load-bearing for the compiler, not decoration: `phone` above is
+    // part of a binding loop through this layout's measurement into the
+    // window's preferred width (rail/tab-bar presence sizes the
+    // HorizontalLayout below), and an explicit x/y on a non-layout
+    // child cuts that hop so the window stops sizing itself from this
+    // layout (Slint 1.19 binding-analysis advice). Desktop AppWindow
+    // needs no such cut because it binds width/height, making
+    // root.width an input rather than a layout-produced size;
+    // MobileWindow must not bind window size (the Android backend owns
+    // it), so the cut lives here. Do not remove.
     VerticalLayout {
+        x: 0px;
+        y: 0px;
         padding-top: root.inset-top;
         padding-bottom: max(root.inset-bottom, root.keyboard-height);
         padding-left: root.safe-area-insets.left;
