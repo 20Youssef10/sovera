@@ -951,14 +951,13 @@ impl GuiApp {
     }
 
     /// Root ids in Home visual order (Library collections excluded),
-    /// for callers that only walk catalogue roots.
+    /// for callers that only walk catalogue roots. Built on
+    /// [`GuiApp::home_section_entries`], the one roots-only Home
+    /// projection, so the two can never disagree.
     pub fn home_root_ids(&self) -> Vec<RootId> {
-        self.home_entries()
+        self.home_section_entries()
             .into_iter()
-            .filter_map(|(_, entry)| match entry {
-                HomeEntry::Root(root) => Some(root.id.clone()),
-                HomeEntry::Library(_) => None,
-            })
+            .map(|(_, entry)| entry.id.clone())
             .collect()
     }
 
@@ -2267,7 +2266,7 @@ mod tests {
 
     #[test]
     fn home_activations_place_library_between_primaries_and_network() {
-        let mut app = app_with_roots(vec![
+        let app = app_with_roots(vec![
             root_entry(
                 RootId::Desktop,
                 "Desktop",
