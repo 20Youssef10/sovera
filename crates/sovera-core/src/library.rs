@@ -98,7 +98,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sovera_vfs::{VfsError, VfsPath};
 
 use crate::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
-use crate::roots::{RootAvailability, RootEntry, discover_roots};
+use crate::roots::{discover_roots, RootAvailability, RootEntry};
 
 /// Maximum directory entries inspected by one library query.
 ///
@@ -327,7 +327,9 @@ impl LibraryProvider for DesktopLibraryProvider {
                         .then_with(|| left.path.cmp(&right.path))
                 });
             }
-            _ => items.sort_by_key(|item| &item.path),
+            // Owned keys, cached once per item: `sort_by_key` cannot
+            // borrow `&item.path`. Matches are bounded by the scan cap.
+            _ => items.sort_by_cached_key(|item| item.path.clone()),
         }
         // Overlapping roots (Home contains Pictures) must not
         // report the same file twice.
@@ -545,18 +547,18 @@ impl DesktopScanner<'_> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sovera_vfs::VfsPath;
 
     use super::{
-        DEFAULT_LIBRARY_PAGE_LIMIT, DesktopLibraryProvider, LibraryCollection, LibraryPage,
-        LibraryProvider, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
+        DesktopLibraryProvider, LibraryCollection, LibraryPage, LibraryProvider,
+        DEFAULT_LIBRARY_PAGE_LIMIT, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES,
     };
     use crate::config::DEFAULT_LIBRARY_RECENT_WINDOW_DAYS;
-    use crate::roots::{RootAvailability, RootEntry, RootId, discover_roots};
+    use crate::roots::{discover_roots, RootAvailability, RootEntry, RootId};
 
     /// A throwaway fixture tree under the system temp directory.
     ///
@@ -653,11 +655,10 @@ mod tests {
         );
         assert!(!page.truncated);
         assert_eq!(page.skipped_errors, 0);
-        assert!(
-            page.items
-                .iter()
-                .all(|item| item.collection == LibraryCollection::Images)
-        );
+        assert!(page
+            .items
+            .iter()
+            .all(|item| item.collection == LibraryCollection::Images));
         let first = &page.items[0];
         assert_eq!(first.path, VfsPath::local(tree.path("a.jpg")).to_string());
         assert_eq!(first.size, Some(4));
