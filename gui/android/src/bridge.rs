@@ -31,6 +31,16 @@ use sovera_vfs::{BackendRegistry, SafBackend, SafCaps, SafJni, VfsBackend, VfsEr
 
 use crate::{mobile, seams};
 
+/// Synchronous system-back handler, registered by `mobile.rs` (see
+/// [`FacadeState::set_back_handler`]).
+///
+/// Called on the Android UI thread from inside the JNI back dispatch
+/// (`nativeOnBackPressed`): it must run the mobile `tab_back` chain
+/// synchronously and answer whether the press was consumed. It must be
+/// prompt and must not perform blocking I/O — listings stay on their
+/// existing worker threads, exactly as the header Back button's path does.
+pub(crate) type BackHandler = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Pure-data work item sent from a JNI thread to the Slint UI thread.
 #[derive(Debug)]
 pub(crate) enum UiCommand {
@@ -64,10 +74,11 @@ pub(crate) enum UiCommand {
     },
     /// MediaStore consent-dialog outcome (`kind` is `trash`/`restore`/
     /// `delete`, `success` is `RESULT_OK` only); status surface here.
-    /// Backend consumers re-list through `FacadeState::trash_listing`
-    /// after a success (on `RESULT_OK` the consented operation has
-    /// completely finished, per the official `MediaStore` reference);
-    /// Recycle Bin presentation lands with the frontend slice.
+    /// On a success the mobile Recycle Bin listing is marked stale
+    /// (`mobile::note_trash_consent`) so the pump's refresh re-lists
+    /// through `FacadeState::trash_listing` (on `RESULT_OK` the
+    /// consented operation has completely finished, per the official
+    /// `MediaStore` reference).
     ConsentResult { kind: String, success: bool },
     /// Navigate to an already-validated path.
     Open(String),
@@ -155,6 +166,19 @@ pub(crate) struct FacadeState {
     /// System catalogue snapshot, fetched lazily on first
     /// `system_entries()` call and cached for the session.
     system_entries: Mutex<Option<Vec<seams::SystemEntry>>>,
+    /// Synchronous system-back handler (see [`BackHandler`]), registered
+    /// by `mobile::run_mobile` right after it installs the facade handle
+    /// and builds its `MobileNav` (the `FACADE` precedent in `mobile.rs`).
+    ///
+    /// FRONTEND HOOK POINT: that registration — one
+    /// `bridge.set_back_handler(...)` call in `run_mobile`, capturing the
+    /// controller, nav and UI weak handle and adapting `tab_back` to
+    /// return "consumed" — is the only remaining wiring for system back;
+    /// until it lands, every press honestly answers `false` here and the
+    /// activity finishes, exactly as before this slice. A fresh
+    /// `FacadeState` is built per `bridge::install`, so a handler captured
+    /// against a destroyed Activity's nav/UI can never survive recreation.
+    back_handler: Mutex<Option<BackHandler>>,
     /// Bounded: a JNI burst must never grow the queue without limit.
     tx: mpsc::SyncSender<UiCommand>,
 }
@@ -182,6 +206,7 @@ impl FacadeState {
             media_permissions: Mutex::new(seams::MediaPermissions::none()),
             installed_apps: Mutex::new(None),
             system_entries: Mutex::new(None),
+            back_handler: Mutex::new(None),
             tx,
         }
     }
@@ -273,6 +298,47 @@ impl FacadeState {
                 seams::root_storage_key_for_uri(root_uri).as_deref() == Some(root_key)
             })
             .map(|(_, caps)| *caps)
+    }
+
+    /// The `sovera://saf/…` path opening `package`'s
+    /// `Android/data/<package>` folder on the volume mounted at
+    /// `primary_path`, translated through a currently registered SAF
+    /// tree root by the concrete backend — or `None` when no grant
+    /// covering that package on that volume is held.
+    ///
+    /// This is the per-app counterpart of the picker flow: app taps
+    /// with a grant held must open this path (which the listing worker
+    /// routes to the SAF backend by scheme), never the plain volume
+    /// path, which scoped storage refuses on API 30+ even when a grant
+    /// exists. `None` is the signal to launch the seeded grant picker
+    /// or report the denied state; it must not fall back to the local
+    /// path. The translation is derived from the registered roots at
+    /// call time (whole-area roots gain a `!<package>` trail,
+    /// per-package roots are returned themselves), so a rebuild or
+    /// revocation is reflected immediately — there is no alias table
+    /// to keep in sync. See `SafBackend::saf_path_for_android_data`.
+    pub fn saf_path_for_android_data(&self, primary_path: &str, package: &str) -> Option<String> {
+        self.backend()
+            .and_then(|backend| backend.saf_path_for_android_data(primary_path, package))
+    }
+
+    /// The `Android/obb` counterpart of
+    /// [`Self::saf_path_for_android_data`]; the translation rules are
+    /// identical, only the area segment differs.
+    pub fn saf_path_for_android_obb(&self, primary_path: &str, package: &str) -> Option<String> {
+        self.backend()
+            .and_then(|backend| backend.saf_path_for_android_obb(primary_path, package))
+    }
+
+    /// Translates any `<primary>/Android/data|obb/<pkg>[/…]` volume
+    /// path to its `sovera://saf/…` form through the currently
+    /// registered roots (see `SafBackend::saf_path_for_local_android_path`),
+    /// or `None` when no held grant covers it. Prefer the per-package
+    /// helpers above for app taps; this general form serves deeper
+    /// local sub-paths built from a seed path.
+    pub fn saf_path_for_local_android_path(&self, local_path: &str) -> Option<String> {
+        self.backend()
+            .and_then(|backend| backend.saf_path_for_local_android_path(local_path))
     }
 
     /// Whether any Library media collection currently has usable access,
@@ -643,7 +709,13 @@ impl FacadeState {
     ///
     /// `SafBackend` has no unregister operation: a revoked grant must be
     /// dropped by replacing the backend (and the allow-list shared with its
-    /// clones) rather than by forgetting a flag.
+    /// clones) rather than by forgetting a flag. Registration here is also
+    /// the whole of the per-app `Android/data`/`obb` wiring: the backend
+    /// derives each package's SAF path from these registered roots at
+    /// call time, so this rebuild (and the in-place `register_root` in
+    /// the `SafRoot` arm below) automatically starts and stops covering
+    /// per-package paths as grants arrive and are revoked — no separate
+    /// alias registration exists to synchronise.
     fn rebuild_saf_backend(&self, caps: SafCaps, roots: &BTreeSet<String>) {
         let backend = SafBackend::new(Arc::clone(&self.saf_jni), caps);
         for uri in roots {
@@ -768,6 +840,65 @@ impl FacadeState {
                 self.note_auto_pick_requested();
                 true
             }
+        }
+    }
+
+    /// Registers (or replaces) the synchronous system-back handler.
+    ///
+    /// Called once by `mobile::run_mobile` after the nav and UI handle
+    /// exist (see the `back_handler` field for the exact hook point and
+    /// snippet). Replacement is intentional, mirroring `set_facade`: an
+    /// activity recreation installs a fresh facade bound to the new UI,
+    /// and the new handler must win over any stale closure. The handler
+    /// runs on the Android UI thread during JNI back dispatch, so it may
+    /// touch `GuiApp`/`MobileNav` state directly — the one place in this
+    /// bridge where that is sound — but it must answer promptly and never
+    /// block on I/O (see [`BackHandler`]).
+    pub(crate) fn set_back_handler(&self, handler: BackHandler) {
+        *self
+            .back_handler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(handler);
+    }
+
+    /// Answers one synchronous system-back query: `true` only when a
+    /// handler is registered *and* it consumed the press.
+    ///
+    /// No handler (frontend registration not yet landed, or a host build)
+    /// is honestly `false` — Java then runs the default chain and the
+    /// activity finishes. There is deliberately no `UiCommand` variant for
+    /// this: an enqueue-only design would have to guess the answer before
+    /// the UI thread ran, lying at the Local landing root. The handler
+    /// `Arc` is cloned out from under the lock so the callback itself runs
+    /// lock-free here (it takes the controller/nav locks, never this one).
+    pub(crate) fn on_back_pressed(&self) -> bool {
+        let handler = self
+            .back_handler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        run_back_handler(handler.as_ref())
+    }
+}
+
+/// Runs one registered back handler, if any, under `catch_unwind`.
+///
+/// A panicking handler reads as "not consumed" (logged data-free) rather
+/// than unwinding into the JNI dispatch or — worse — being reported as
+/// consumed; the JNI entry point guards again at its own boundary, so the
+/// press can never cross into the JVM as an unwind from either layer.
+fn run_back_handler(handler: Option<&BackHandler>) -> bool {
+    let Some(handler) = handler else {
+        return false;
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler())) {
+        Ok(handled) => handled,
+        Err(_) => {
+            eprintln!(
+                "sovera-gui-android: system-back handler panicked; \
+                 treating the press as unhandled"
+            );
+            false
         }
     }
 }
@@ -1164,12 +1295,15 @@ pub(crate) fn apply_command(state: &FacadeState, app: &mut GuiApp, command: UiCo
             }
         }
         UiCommand::ConsentResult { kind, success } => {
-            // Status surface: the honest outcome line. Backend
-            // consumers re-list through `FacadeState::trash_listing`
-            // after a success (RESULT_OK means the consented
-            // operation has already finished); Recycle Bin
-            // presentation/cache wiring is the frontend slice.
+            // Status surface: the honest outcome line. A successful
+            // trash-kind outcome also marks the mobile Recycle Bin
+            // listing stale (`mobile::note_trash_consent`): RESULT_OK
+            // means the consented operation has already finished,
+            // and the command pump's refresh right after this drain
+            // re-lists through the trash worker — never here, and
+            // never synchronously on this thread.
             app.set_status(seams::consent_status(&kind, success));
+            mobile::note_trash_consent(&kind, success);
         }
         UiCommand::StatusHint(text) => app.set_status(text),
         UiCommand::SafPermissions {
@@ -1386,4 +1520,45 @@ impl JniFacade for SoveraJniFacade {
     }
 
     fn on_bridge_attached(&self) {}
+
+    fn on_back_pressed(&self) -> bool {
+        // The synchronous exception to this facade's enqueue-only rule
+        // (see `JniFacade::on_back_pressed` in the contract crate): Java
+        // is blocked in `nativeOnBackPressed` on the Android UI thread
+        // waiting for this answer, and the registered mobile handler runs
+        // the `tab_back` chain right here, on that same UI thread. No
+        // `UiCommand` is enqueued — guessing `true` before the UI thread
+        // ran would trap the user at the Local landing root forever.
+        self.0.on_back_pressed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackHandler, run_back_handler};
+    use std::sync::Arc;
+
+    #[test]
+    fn absent_back_handler_is_unhandled() {
+        // No frontend registration yet: the press must read as not
+        // consumed so Java finishes the activity at the landing root.
+        assert!(!run_back_handler(None));
+    }
+
+    #[test]
+    fn back_handler_result_propagates() {
+        let consumed: BackHandler = Arc::new(|| true);
+        assert!(run_back_handler(Some(&consumed)));
+        let declined: BackHandler = Arc::new(|| false);
+        assert!(!run_back_handler(Some(&declined)));
+    }
+
+    #[test]
+    fn panicking_back_handler_is_unhandled_not_consumed() {
+        let panicking: BackHandler = Arc::new(|| panic!("handler failure"));
+        assert!(
+            !run_back_handler(Some(&panicking)),
+            "a panic must never be reported as a consumed press"
+        );
+    }
 }

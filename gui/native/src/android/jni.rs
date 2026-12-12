@@ -28,16 +28,16 @@
 #![allow(unsafe_code)]
 
 use super::contract::{
-    JniBridgeError, SAF_GRANT_READ, SAF_GRANT_WRITE, SafRequestKind, SafRoot, facade,
-    select_default_root,
+    facade, select_default_root, JniBridgeError, SafRequestKind, SafRoot, SAF_GRANT_READ,
+    SAF_GRANT_WRITE,
 };
+use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
+use jni::sys::{jboolean, jclass, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use jni::JavaVM;
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JThrowable};
-use jni::sys::{jclass, jint};
 use sovera_vfs::saf::{SafBackend, SafCaps, SafChild, SafJni, SafKind, SafMode};
 use sovera_vfs::{BackendRegistry, VfsError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1671,6 +1671,46 @@ pub extern "system" fn Java_com_exapps_sovera_SoveraBridge_nativeDetach(
         detach_java_vm();
         Ok(())
     });
+}
+
+/// Boolean-returning sibling of [`run_guarded`]: same `catch_unwind`
+/// discipline, but the guarded answer crosses back to Java and a panic (or
+/// a missing facade, decided by the caller) reads as `JNI_FALSE` —
+/// "not consumed", the safe default that lets the activity finish.
+fn run_guarded_bool(operation: &str, work: impl FnOnce() -> bool) -> jboolean {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(true) => JNI_TRUE,
+        Ok(false) => JNI_FALSE,
+        Err(_) => {
+            log_bridge_error(
+                operation,
+                JniBridgeError::Jni("panicked; caught at the JNI boundary".into()),
+            );
+            JNI_FALSE
+        }
+    }
+}
+
+/// `SoveraBridge.nativeOnBackPressed() -> boolean`.
+///
+/// The one synchronous Java → Rust entry point (see
+/// [`super::contract::JniFacade::on_back_pressed`]): called on the Android
+/// UI thread from the host activity's back callback while dispatch is
+/// blocked on the answer. `true` is returned only when the installed
+/// facade consumed the press (the mobile `tab_back` chain); no facade, an
+/// unhandled press and a panic all read as `false` so Java runs the
+/// default chain and the activity finishes — never a guessed `true`.
+/// No `JNIEnv` work is needed: the facade answers from plain Rust state.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_exapps_sovera_SoveraBridge_nativeOnBackPressed(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jclass,
+) -> jboolean {
+    run_guarded_bool("nativeOnBackPressed", || {
+        facade()
+            .map(|bridge| bridge.on_back_pressed())
+            .unwrap_or(false)
+    })
 }
 
 fn read_grant_flags(env: &mut JNIEnv<'_>, array: JObject<'static>) -> Vec<jint> {

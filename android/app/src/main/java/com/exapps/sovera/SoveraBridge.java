@@ -11,6 +11,21 @@ import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.util.Log;
+import android.view.ActionMode;
+import android.view.KeyEvent;
+import android.view.KeyboardShortcutGroup;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.MotionEvent;
+import android.view.SearchEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.OnBackPressedDispatcher;
+import androidx.activity.OnBackPressedDispatcherOwner;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -26,6 +41,28 @@ import java.util.Locale;
  * {@code android.app.NativeActivity} and {@code android_main} calls
  * {@link #init(Activity)} through JNI. This class stores the Activity only as
  * a global reference on the Rust side and never keeps GUI state in Java.
+ *
+ * <p>System back is the one place that rule needs care: the host is the
+ * framework {@code NativeActivity}, not an AndroidX {@code ComponentActivity},
+ * so it has no {@code getOnBackPressedDispatcher()} of its own to register on
+ * (verified against the official back-navigation guide and the
+ * {@code OnBackPressedDispatcher} reference, which describe the dispatcher as
+ * handling {@code ComponentActivity.onBackPressed} "via composition").
+ * {@link #installBackHandlingOnUiThread(Activity)} therefore builds the
+ * AndroidX dispatcher chain itself — the host's own dispatcher when it ever
+ * implements {@code OnBackPressedDispatcherOwner}, otherwise a standalone
+ * dispatcher whose fallback is the framework default ({@code finish()}) —
+ * feeds it from the platform {@code OnBackInvokedDispatcher} on API 33+
+ * (predictive back; {@code setOnBackInvokedDispatcher} was added in
+ * AndroidX Activity 1.6.0, and this app pins 1.9.3), and feeds the legacy
+ * button/key path on every API level through a delegating
+ * {@code Window.Callback} wrapper (the interface the platform reserves for
+ * intercepting key dispatch, since a plain activity cannot override
+ * {@code onBackPressed}). The single callback asks Rust synchronously
+ * ({@link #nativeOnBackPressed()}); only an unhandled press reaches the
+ * default chain. No manifest change is needed: the AndroidX callback keeps
+ * working whether or not predictive back is enabled for the activity, and
+ * the key feed covers the predictive-disabled case.
  */
 public final class SoveraBridge {
 
@@ -39,6 +76,16 @@ public final class SoveraBridge {
 
     private static Activity activity;
     private static boolean attached;
+
+    // System-back installation (see the class doc): these are written
+    // under the class lock on the UI thread by the posted installer and
+    // cleared synchronously by dispose(), mirroring the Activity-identity
+    // guard above so a recreated host can never inherit a stale chain.
+    private static OnBackPressedDispatcher backDispatcher;
+    private static OnBackPressedCallback backCallback;
+    private static Activity backHost;
+    private static BackWindowCallback backWindowCallback;
+    private static Window.Callback backDelegate;
 
     private SoveraBridge() {
     }
@@ -77,11 +124,13 @@ public final class SoveraBridge {
         // see dispose()). MediaStore queries themselves need no Activity
         // beyond the resolver, via MediaBridge.host().
         MediaBridge.init(host);
+        installBackHandling(host);
         attached = true;
     }
 
     /** Releases Java-side helpers and clears every cached Rust JNI ref. */
     public static synchronized void dispose() {
+        uninstallBackHandling();
         A11yBridge.reset();
         MediaBridge.dispose();
         SafBridge.dispose();
@@ -524,6 +573,422 @@ public final class SoveraBridge {
     }
 
     // ---------------------------------------------------------------------
+    // System back (Java Activity -> AndroidX dispatcher -> Rust)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Posts the system-back installation to the UI thread.
+     *
+     * <p>Posted, not run inline, for the same reason as
+     * {@code SafBridge.init}: {@link #init} runs on the android-activity
+     * native thread while the main thread is blocked in the resume
+     * handshake, and dispatcher/callback/window mutations are main-thread
+     * work ({@code addCallback} and {@code remove()} are {@code @MainThread}
+     * in the AndroidX reference).
+     */
+    private static synchronized void installBackHandling(Activity host) {
+        host.runOnUiThread(() -> installBackHandlingOnUiThread(host));
+    }
+
+    /**
+     * UI-thread half of {@link #installBackHandling(Activity)}.
+     *
+     * <p>Dispatcher choice (official guide, "Provide custom back
+     * navigation"): {@code ComponentActivity} hosts an
+     * {@code OnBackPressedDispatcher} retrievable via
+     * {@code getOnBackPressedDispatcher()}, callbacks taking a
+     * {@code LifecycleOwner} are enabled only from {@code STARTED}, and
+     * callbacks run last-added-first as a chain of responsibility. This
+     * host is a plain framework {@code NativeActivity} (see the class doc),
+     * so unless it implements {@code OnBackPressedDispatcherOwner} we
+     * compose a standalone dispatcher instead — same callback class, same
+     * chain semantics — with {@code fallbackOnBackPressed} set to the
+     * framework default for a plain activity, {@code finish()}. The
+     * standalone dispatcher exists since AndroidX Activity 1.0.0 and works
+     * on every API level this app supports (minSdk 26): it is ordinary
+     * library code, not a platform call.
+     *
+     * <p>Two feeds then drive that one dispatcher, because the platform
+     * changed how back arrives in API 33 (predictive back guide):
+     * gesture/button back on a predictive-enabled activity is delivered
+     * through {@code OnBackInvokedDispatcher} and never as a key event,
+     * while pre-33 devices (and the predictive-disabled fallback) deliver
+     * {@code KEYCODE_BACK}. {@link #registerPlatformBackDispatcher} covers
+     * the first, {@link #installLegacyKeyFeed} the second; they are
+     * alternative system deliveries of the same press, not two presses.
+     *
+     * <p>Guards mirror {@link #init}: a posted install whose host was
+     * disposed or replaced before it ran aborts on Activity identity, and
+     * a second install for the same host is a no-op. Failure is logged
+     * data-free and leaves default back behaviour untouched — back
+     * wiring must never break the SAF/a11y bridges attached alongside it.
+     */
+    private static synchronized void installBackHandlingOnUiThread(Activity host) {
+        if (host == null || activity != host) {
+            return;
+        }
+        if (backCallback != null && backHost == host) {
+            return;
+        }
+        try {
+            OnBackPressedDispatcher dispatcher = null;
+            if (host instanceof OnBackPressedDispatcherOwner owner) {
+                dispatcher = owner.getOnBackPressedDispatcher();
+            }
+            boolean standalone = dispatcher == null;
+            if (standalone) {
+                dispatcher = new OnBackPressedDispatcher(() -> host.finish());
+            }
+            final OnBackPressedDispatcher activeDispatcher = dispatcher;
+            OnBackPressedCallback callback = new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                    handleSystemBack(activeDispatcher, this);
+                }
+            };
+            dispatcher.addCallback(callback);
+            // Fields land before the feeds so a failure below still leaves
+            // a teardown-able installation (dispose removes this callback).
+            backDispatcher = dispatcher;
+            backCallback = callback;
+            backHost = host;
+            installLegacyKeyFeed(host, dispatcher);
+            if (standalone) {
+                // After the fields land, so a platform delivery racing the
+                // rest of installation still finds the callback via the
+                // dispatcher itself (never via these statics).
+                registerPlatformBackDispatcher(host, dispatcher);
+            }
+        } catch (RuntimeException failure) {
+            Log.w("SoveraBridge", "installBackHandling failed ("
+                    + failure.getClass().getSimpleName()
+                    + "); system back uses default behaviour");
+        }
+    }
+
+    /**
+     * Bridges the platform predictive-back dispatcher (API 33+) into a
+     * standalone AndroidX dispatcher: {@code setOnBackInvokedDispatcher}
+     * (AndroidX Activity 1.6.0+, {@code @RequiresApi(33)}) registers the
+     * platform {@code OnBackInvokedCallback} adapter that forwards
+     * started/progressed/cancelled/commit to the AndroidX callback chain.
+     *
+     * <p>The API-33 branch lives inside this helper — never in a ternary at
+     * a call site — mirroring {@link #installedApplications(PackageManager)}:
+     * {@code Activity.getOnBackInvokedDispatcher()} does not exist below
+     * API 33 (minSdk 26), so the call must sit behind the version check.
+     * A {@code null} platform dispatcher (no predictive support wired for
+     * this window) simply leaves the legacy key feed as the only path.
+     * Only called for a standalone dispatcher: a host that owns its
+     * dispatcher already bridges the platform one itself.
+     */
+    private static void registerPlatformBackDispatcher(Activity host,
+            OnBackPressedDispatcher dispatcher) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            android.window.OnBackInvokedDispatcher invoker = host.getOnBackInvokedDispatcher();
+            if (invoker != null) {
+                dispatcher.setOnBackInvokedDispatcher(invoker);
+            }
+        }
+    }
+
+    /**
+     * The legacy feed: wraps the window's {@code Window.Callback} so a
+     * {@code KEYCODE_BACK} release reaches the dispatcher before the
+     * activity's own key handling (which would finish the activity).
+     * {@code Window.Callback} is the platform's designated key-dispatch
+     * interception point for exactly this situation — a plain activity
+     * that cannot override {@code onBackPressed} (the predictive-back
+     * guide lists {@code onBackPressed}/{@code KEYCODE_BACK} interception
+     * as the unsupported pre-33 APIs this replaces on modern releases).
+     *
+     * <p>The release (ACTION_UP) is the intercept point, not the press:
+     * the framework runs its default back handling from the key-up, so
+     * consuming the up is what swallows the press (see
+     * {@link BackWindowCallback#dispatchKeyEvent}), while the down still
+     * delegates untouched. A cancelled up (a predictive gesture the user
+     * abandoned) delegates too, so Rust is never consulted for a press
+     * that did not happen. Runs on the UI thread (posted installer).
+     */
+    private static void installLegacyKeyFeed(Activity host, OnBackPressedDispatcher dispatcher) {
+        Window window = host.getWindow();
+        if (window == null) {
+            Log.w("SoveraBridge",
+                    "no window for legacy back feed; predictive back path only");
+            return;
+        }
+        Window.Callback delegate = window.getCallback();
+        if (delegate == null) {
+            Log.w("SoveraBridge",
+                    "no window callback for legacy back feed; predictive back path only");
+            return;
+        }
+        if (delegate instanceof BackWindowCallback) {
+            // A stale wrapper from a superseded install: leave it (its
+            // uninstall restoration is identity-guarded) rather than
+            // wrapping a wrapper.
+            Log.w("SoveraBridge",
+                    "window callback already wrapped for back feed; keeping existing chain");
+            return;
+        }
+        BackWindowCallback wrapper = new BackWindowCallback(delegate, dispatcher);
+        window.setCallback(wrapper);
+        backDelegate = delegate;
+        backWindowCallback = wrapper;
+    }
+
+    /**
+     * Synchronous answer for one committed back press: Rust decides.
+     *
+     * <p>{@code true} from {@link #nativeOnBackPressed()} means the mobile
+     * back chain consumed the press (a trail pop, a landing-to-Local
+     * switch, or a shared-machine back) and the callback simply returns —
+     * the dispatcher treats the press as handled and the activity stays.
+     * {@code false} disables this callback and re-dispatches:
+     * {@code setEnabled(false)} (the officially recommended temporary
+     * toggle, preferred over {@code remove()} which would unregister the
+     * Rust handler for every later press) guarantees the inner dispatch
+     * cannot re-enter this callback, the rest of the chain then runs
+     * (later callbacks, then the dispatcher's fallback — {@code finish()}
+     * for the standalone dispatcher, the owner's default chain otherwise),
+     * and the callback is re-enabled in {@code finally} so it survives a
+     * fallback that does not finish the activity. A native failure reads
+     * as {@code false} here just as the Rust side reads its own panics:
+     * default behaviour is the only safe answer to a broken query.
+     */
+    private static void handleSystemBack(OnBackPressedDispatcher dispatcher,
+            OnBackPressedCallback callback) {
+        boolean handled;
+        try {
+            handled = nativeOnBackPressed();
+        } catch (RuntimeException failure) {
+            Log.w("SoveraBridge", "nativeOnBackPressed failed ("
+                    + failure.getClass().getSimpleName()
+                    + "); treating press as unhandled");
+            handled = false;
+        }
+        if (handled) {
+            return;
+        }
+        callback.setEnabled(false);
+        try {
+            dispatcher.onBackPressed();
+        } finally {
+            callback.setEnabled(true);
+        }
+    }
+
+    /**
+     * Tears the installation down (called from {@link #dispose()}).
+     *
+     * <p>Fields clear synchronously under the class lock (so a stale
+     * posted uninstall/reinstall pair resolves by identity, below), while
+     * the {@code @MainThread} {@code callback.remove()} and the window
+     * callback restoration are posted to the UI thread, mirroring
+     * {@code SafBridge.dispose}. Restoration is identity-guarded twice:
+     * the window callback is only replaced when it is still our wrapper,
+     * and not at all when a newer install for the same host has already
+     * superseded this teardown (its fields would otherwise be clobbered).
+     * Removing the callback leaves the platform {@code OnBackInvoked}
+     * adapter registered on a standalone dispatcher with no enabled
+     * callbacks, whose only remaining action is its {@code finish()}
+     * fallback — the correct default for a disposing activity.
+     */
+    private static synchronized void uninstallBackHandling() {
+        Activity host = backHost;
+        OnBackPressedCallback callback = backCallback;
+        BackWindowCallback wrapper = backWindowCallback;
+        Window.Callback delegate = backDelegate;
+        backDispatcher = null;
+        backCallback = null;
+        backWindowCallback = null;
+        backDelegate = null;
+        backHost = null;
+        if (host == null) {
+            return;
+        }
+        host.runOnUiThread(() -> {
+            try {
+                if (callback != null) {
+                    callback.remove();
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort teardown; a stale callback on a dead
+                // dispatcher is dropped with the next install.
+            }
+            try {
+                synchronized (SoveraBridge.class) {
+                    if (backHost == host) {
+                        return; // superseded by a newer install; leave its chain alone
+                    }
+                }
+                Window window = host.getWindow();
+                if (window != null && wrapper != null && window.getCallback() == wrapper) {
+                    window.setCallback(delegate);
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort detach, as in SafBridge.dispose.
+            }
+        });
+    }
+
+    /**
+     * Delegating {@code Window.Callback} wrapper: every method forwards to
+     * the original callback (the host activity) except
+     * {@link #dispatchKeyEvent}, which intercepts a non-cancelled
+     * {@code KEYCODE_BACK} release (ACTION_UP) into the back dispatcher
+     * and consumes that one event. The press (ACTION_DOWN) delegates
+     * untouched, matching where the framework runs default back handling;
+     * consuming only the up is what makes "swallow" mean the activity is
+     * not finished, because the dispatcher chain (including its
+     * {@code finish()} fallback when Rust declines) has already run by
+     * the time this method returns {@code true}.
+     */
+    private static final class BackWindowCallback implements Window.Callback {
+
+        private final Window.Callback delegate;
+        private final OnBackPressedDispatcher dispatcher;
+
+        BackWindowCallback(Window.Callback delegate, OnBackPressedDispatcher dispatcher) {
+            this.delegate = delegate;
+            this.dispatcher = dispatcher;
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event != null
+                    && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                    && event.getAction() == KeyEvent.ACTION_UP
+                    && !event.isCanceled()) {
+                dispatcher.onBackPressed();
+                return true;
+            }
+            return delegate.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            return delegate.dispatchTouchEvent(event);
+        }
+
+        @Override
+        public boolean dispatchTrackballEvent(MotionEvent event) {
+            return delegate.dispatchTrackballEvent(event);
+        }
+
+        @Override
+        public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+            return delegate.dispatchKeyShortcutEvent(event);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent event) {
+            return delegate.dispatchGenericMotionEvent(event);
+        }
+
+        @Override
+        public boolean dispatchPopulateAccessibilityEvent(AccessibilityEvent event) {
+            return delegate.dispatchPopulateAccessibilityEvent(event);
+        }
+
+        @Override
+        public View onCreatePanelView(int featureId) {
+            return delegate.onCreatePanelView(featureId);
+        }
+
+        @Override
+        public boolean onCreatePanelMenu(int featureId, Menu menu) {
+            return delegate.onCreatePanelMenu(featureId, menu);
+        }
+
+        @Override
+        public boolean onPreparePanel(int featureId, View view, Menu menu) {
+            return delegate.onPreparePanel(featureId, view, menu);
+        }
+
+        @Override
+        public boolean onMenuOpened(int featureId, Menu menu) {
+            return delegate.onMenuOpened(featureId, menu);
+        }
+
+        @Override
+        public boolean onMenuItemSelected(int featureId, MenuItem item) {
+            return delegate.onMenuItemSelected(featureId, item);
+        }
+
+        @Override
+        public void onPanelClosed(int featureId, Menu menu) {
+            delegate.onPanelClosed(featureId, menu);
+        }
+
+        @Override
+        public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) {
+            delegate.onWindowAttributesChanged(attrs);
+        }
+
+        @Override
+        public void onContentChanged() {
+            delegate.onContentChanged();
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean hasFocus) {
+            delegate.onWindowFocusChanged(hasFocus);
+        }
+
+        @Override
+        public void onAttachedToWindow() {
+            delegate.onAttachedToWindow();
+        }
+
+        @Override
+        public void onDetachedFromWindow() {
+            delegate.onDetachedFromWindow();
+        }
+
+        @Override
+        public void onPointerCaptureChanged(boolean hasCapture) {
+            delegate.onPointerCaptureChanged(hasCapture);
+        }
+
+        @Override
+        public boolean onSearchRequested() {
+            return delegate.onSearchRequested();
+        }
+
+        @Override
+        public boolean onSearchRequested(SearchEvent searchEvent) {
+            return delegate.onSearchRequested(searchEvent);
+        }
+
+        @Override
+        public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+            return delegate.onWindowStartingActionMode(callback);
+        }
+
+        @Override
+        public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
+            return delegate.onWindowStartingActionMode(callback, type);
+        }
+
+        @Override
+        public void onActionModeStarted(ActionMode mode) {
+            delegate.onActionModeStarted(mode);
+        }
+
+        @Override
+        public void onActionModeFinished(ActionMode mode) {
+            delegate.onActionModeFinished(mode);
+        }
+
+        @Override
+        public void onProvideKeyboardShortcuts(List<KeyboardShortcutGroup> data, Menu menu,
+                int deviceId) {
+            delegate.onProvideKeyboardShortcuts(data, menu, deviceId);
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Java -> Rust. Implemented in gui/native/src/android/jni.rs.
     // ---------------------------------------------------------------------
 
@@ -535,4 +1000,18 @@ public final class SoveraBridge {
 
     /** Clears the cached JavaVM, SafBridge class and Activity refs in Rust. */
     static native void nativeDetach();
+
+    /**
+     * Asks Rust, synchronously, whether it consumed one system back press.
+     *
+     * <p>Called only from {@link #handleSystemBack} on the UI thread while
+     * back dispatch is in flight. {@code true} = the mobile back chain in
+     * Rust handled it (swallow); {@code false} = not handled (run the
+     * default chain). On the Rust side a missing facade, an unhandled
+     * press and a caught panic all read as {@code false} — never a guessed
+     * {@code true}, which would strand the user at the landing root.
+     * JNI signature: {@code ()Z}, exported as
+     * {@code Java_com_exapps_sovera_SoveraBridge_nativeOnBackPressed}.
+     */
+    static native boolean nativeOnBackPressed();
 }

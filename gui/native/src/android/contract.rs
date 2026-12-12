@@ -29,10 +29,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// JNI request-code constants. `SafBridge.java` and Rust must agree on these;
 /// they are the only discriminator carried back through the Activity Result
@@ -140,7 +140,9 @@ pub enum JniBridgeError {
 ///
 /// Every method is called on the JNI callback thread. Implementations must do
 /// nothing but enqueue work (typically `slint::invoke_from_event_loop`) and
-/// must never touch GUI state directly (ADR-0016 D2, SAF-5).
+/// must never touch GUI state directly (ADR-0016 D2, SAF-5) — with the sole
+/// exception of [`JniFacade::on_back_pressed`], whose synchronous
+/// consumed/not-consumed answer is the whole point of the call (see there).
 pub trait JniFacade: Send + Sync + 'static {
     /// Java delivered SAF picker results as `content://` URI strings.
     fn on_saf_result(&self, request: SafRequestKind, uris: &[String]);
@@ -193,6 +195,29 @@ pub trait JniFacade: Send + Sync + 'static {
 
     /// `SoveraBridge.init` attached the JavaVM and cached the GlobalRefs.
     fn on_bridge_attached(&self) {}
+
+    /// The Android system back press arrived (Java → Rust, synchronous).
+    ///
+    /// Delivered by `SoveraBridge.nativeOnBackPressed` from the host
+    /// Activity's `OnBackPressedCallback` (AndroidX dispatcher; see
+    /// `SoveraBridge.java`). Unlike every other method here this one must
+    /// answer *synchronously*, on the calling thread: that thread is the
+    /// Android UI thread inside the back dispatch, Java is blocked waiting
+    /// for the return value, and the press cannot be enqueued-and-guessed
+    /// at. `true` means the press was consumed in Rust (the mobile
+    /// `tab_back` chain popped a trail, switched a landing back to Local,
+    /// or moved the shared machine) and Java must swallow it;
+    /// `false` means Java runs the default chain (activity finish).
+    /// Enqueueing a command and unconditionally returning `true` would lie
+    /// at the Local landing root, where the activity must be allowed to
+    /// finish, so implementations with a back handler must run it here,
+    /// promptly and without blocking I/O (the handler runs UI-state
+    /// mutations only; listings stay on their worker threads). The default
+    /// `false` keeps older facade implementations compiling and behaving
+    /// exactly as before this entry point existed.
+    fn on_back_pressed(&self) -> bool {
+        false
+    }
 }
 
 static FACADE: RwLock<Option<Arc<dyn JniFacade>>> = RwLock::new(None);
@@ -444,12 +469,20 @@ pub enum JniEvent {
     A11yInjected(bool),
     SafRoot(SafRoot),
     BridgeAttached,
+    /// One synchronous system-back query; `handled` is the value the fake
+    /// returned to its caller (the configured result, `false` by default).
+    BackPressed {
+        handled: bool,
+    },
 }
 
 /// Host-testable [`JniFacade`] that records calls instead of marshalling.
 #[derive(Debug, Default)]
 pub struct FakeJni {
     events: Mutex<Vec<JniEvent>>,
+    /// Configured answer for `on_back_pressed`; `false` (unhandled, the
+    /// trait default) until a test arms it.
+    back_pressed_result: AtomicBool,
 }
 
 impl FakeJni {
@@ -463,6 +496,18 @@ impl FakeJni {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Arms the value `on_back_pressed` will next return (`true` = the
+    /// press is consumed in Rust). Tests use this to prove the synchronous
+    /// answer propagates instead of always reading as unhandled.
+    pub fn set_back_pressed_result(&self, handled: bool) {
+        self.back_pressed_result.store(handled, Ordering::SeqCst);
+    }
+
+    /// The currently armed `on_back_pressed` answer.
+    pub fn back_pressed_result(&self) -> bool {
+        self.back_pressed_result.load(Ordering::SeqCst)
     }
 }
 
@@ -543,6 +588,15 @@ impl JniFacade for FakeJni {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(JniEvent::BridgeAttached);
+    }
+
+    fn on_back_pressed(&self) -> bool {
+        let handled = self.back_pressed_result.load(Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(JniEvent::BackPressed { handled });
+        handled
     }
 }
 
@@ -700,6 +754,61 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn back_press_defaults_to_unhandled_and_is_recorded() {
+        let fake = FakeJni::new();
+        assert!(!fake.back_pressed_result());
+        // Unarmed, the fake mirrors the trait default: not consumed, so
+        // Java would run the default chain (activity finish).
+        assert!(!fake.on_back_pressed());
+        assert_eq!(
+            fake.events(),
+            vec![JniEvent::BackPressed { handled: false }]
+        );
+    }
+
+    #[test]
+    fn back_press_configured_result_propagates_and_is_recorded() {
+        let fake = FakeJni::new();
+        fake.set_back_pressed_result(true);
+        assert!(fake.back_pressed_result());
+        assert!(
+            fake.on_back_pressed(),
+            "an armed consumed answer must reach the synchronous caller"
+        );
+        fake.set_back_pressed_result(false);
+        assert!(!fake.on_back_pressed());
+        assert_eq!(
+            fake.events(),
+            vec![
+                JniEvent::BackPressed { handled: true },
+                JniEvent::BackPressed { handled: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn default_facade_back_press_is_unhandled() {
+        /// Minimal facade relying on every default method; proves an older
+        /// implementation that predates `on_back_pressed` still compiles
+        /// and answers "not consumed" instead of failing to build.
+        struct LegacyFacade;
+
+        impl JniFacade for LegacyFacade {
+            fn on_saf_result(&self, _request: SafRequestKind, _uris: &[String]) {}
+
+            fn on_saf_permissions_changed(&self, _uris: &[String], _granted_flags: &[i32]) {}
+
+            fn on_saf_failure(&self, _request: SafRequestKind, _message: &str) {}
+
+            fn on_a11y_action(&self, _action: A11yAction) {}
+
+            fn on_a11y_injected(&self, _injected: bool) {}
+        }
+
+        assert!(!LegacyFacade.on_back_pressed());
     }
 
     #[test]
